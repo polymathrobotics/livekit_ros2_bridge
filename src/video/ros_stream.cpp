@@ -101,7 +101,8 @@ void logRawLayoutChange(const StreamSpec & spec, const RawLayout & previous, con
     event.field("previous_stride", previous.stride).field("stride", layout.stride);
   }
   if (previous.format != layout.format) {
-    event.fieldEnum("previous_format", previous.format).fieldEnum("format", layout.format);
+    event.field("previous_format", gst_video_format_to_string(previous.format))
+      .field("format", gst_video_format_to_string(layout.format));
   }
   event.info();
 }
