@@ -25,6 +25,7 @@
 
 #include "audio/audio_output_sink.hpp"
 #include "gtest/gtest.h"
+#include "support/detached_task.hpp"
 #include "support/ros_test_support.hpp"
 #include "utils/gstreamer_resources.hpp"
 
@@ -55,6 +56,9 @@ std::vector<std::int16_t> makeSamples(std::size_t count)
 
 // The fragment names a real sink element so pipeline start succeeds in CI.
 constexpr char kTestSinkFragment[] = "fakesink sync=false";
+
+// How long a call that could deadlock gets before the test gives up on it.
+constexpr auto kHangTimeout = std::chrono::seconds(10);
 
 std::vector<bool> collectSinkSync(GstElement * pipeline)
 {
@@ -169,16 +173,36 @@ TEST_F(AudioOutputSinkTest, SilenceThroughDoesNotDisturbTheClaim)
   EXPECT_FALSE(sink.bind(2, 48000, 1));
 }
 
-TEST_F(AudioOutputSinkTest, UnbindStopsThePipeline)
+// Unbind must stop the pipeline, and stopping one that never got a frame must keep returning.
+// The real hang only shows under heavy CPU load, so a pass on a quiet machine does not prove the
+// fix; this guards against the stop path blocking or leaking state.
+TEST_F(AudioOutputSinkTest, RepeatedBindAndUnbindWithoutFramesDoesNotHang)
 {
-  AudioOutputSink sink(kTestSinkFragment);
+  constexpr std::uint64_t kCycleCount = 100;
+  const auto sink = std::make_shared<AudioOutputSink>(kTestSinkFragment);
+  const auto completed_cycles = std::make_shared<std::atomic<std::uint64_t>>(0);
+  // Only read after the task has finished, so the task's writes are visible.
+  const auto failure = std::make_shared<std::string>();
 
-  ASSERT_TRUE(sink.bind(1, 48000, 1));
-  EXPECT_TRUE(sink.hasActivePipeline());
+  const auto run_cycles = [sink, completed_cycles, failure]() {
+    for (std::uint64_t cycle = 1; cycle <= kCycleCount; ++cycle) {
+      if (!sink->bind(cycle, 48000, 1) || !sink->hasActivePipeline()) {
+        *failure = "cycle " + std::to_string(cycle) + ": bind did not start the pipeline";
+        return;
+      }
+      // Reader finalize must release the audio.out.sink device, not just the claim.
+      sink->unbind(cycle);
+      if (sink->hasActivePipeline()) {
+        *failure = "cycle " + std::to_string(cycle) + ": unbind left the pipeline running";
+        return;
+      }
+      completed_cycles->store(cycle);
+    }
+  };
 
-  // Reader finalize must release the audio.out.sink device, not just the claim.
-  sink.unbind(1);
-  EXPECT_FALSE(sink.hasActivePipeline());
+  ASSERT_TRUE(test_support::finishesWithin(kHangTimeout, run_cycles))
+    << "bind/unbind did not return after " << completed_cycles->load() << " completed cycles.";
+  EXPECT_EQ(*failure, "");
 }
 
 TEST_F(AudioOutputSinkTest, HandoverStartsAFreshPipelineWithNewCaps)
