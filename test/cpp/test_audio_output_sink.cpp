@@ -173,10 +173,9 @@ TEST_F(AudioOutputSinkTest, SilenceThroughDoesNotDisturbTheClaim)
   EXPECT_FALSE(sink.bind(2, 48000, 1));
 }
 
-// Unbind must stop the pipeline, and stopping one that never received a frame must keep
-// returning, cycle after cycle. A hang when stopping an empty appsrc is rare and only shows under
-// heavy CPU load, so this passing on a quiet machine does not prove the hang is fixed; it guards
-// against the stop path blocking or leaking state.
+// Unbind must stop the pipeline, and stopping one that never got a frame must keep returning.
+// The real hang only shows under heavy CPU load, so a pass on a quiet machine does not prove the
+// fix; this guards against the stop path blocking or leaking state.
 TEST_F(AudioOutputSinkTest, RepeatedBindAndUnbindWithoutFramesDoesNotHang)
 {
   constexpr std::uint64_t kCycleCount = 100;
