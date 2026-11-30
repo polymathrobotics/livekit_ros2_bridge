@@ -110,7 +110,10 @@ macro(livekit_ros2_bridge_configure_sdk)
     URL "${_sdk_url}"
     URL_HASH SHA256=${_sdk_sha256}
   )
+  # debhelper configures with FETCHCONTENT_FULLY_DISCONNECTED=ON, which would skip the download in Debian package builds.
+  set(FETCHCONTENT_FULLY_DISCONNECTED OFF)
   fetchcontent_populate(livekit_sdk)
+  unset(FETCHCONTENT_FULLY_DISCONNECTED)
   list(APPEND CMAKE_PREFIX_PATH "${livekit_sdk_SOURCE_DIR}")
   find_package(LiveKit REQUIRED)
 
