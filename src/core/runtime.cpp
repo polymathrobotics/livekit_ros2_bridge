@@ -15,6 +15,7 @@
 #include "core/runtime.hpp"
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
@@ -225,11 +226,17 @@ void Runtime::onUserPacketReceived(const livekit::UserDataPacketEvent & event)
     return;
   }
 
+  const std::size_t pending = unsupported_topic_throttle_.record();
+  if (pending == 0U) {
+    return;
+  }
+
   LogEvent(logger_, "livekit_packet_dropped")
     .field("reason", "unsupported_topic")
     .fieldOrQuoted("topic", topic)
     .fieldOr("requester_identity", requester)
-    .warnThrottle(*clock_, std::chrono::seconds(5));
+    .fieldIf(pending > 1U, "count", pending)
+    .warn();
 }
 
 void Runtime::onConnectionStateChanged(livekit::ConnectionState state)

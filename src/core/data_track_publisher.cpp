@@ -36,6 +36,7 @@
 #include "rclcpp/qos.hpp"
 #include "rclcpp/serialized_message.hpp"
 #include "utils/callback_gate.hpp"
+#include "utils/event_throttle.hpp"
 #include "utils/log_event.hpp"
 
 namespace livekit_ros2_bridge
@@ -147,13 +148,19 @@ public:
         return;
       }
 
+      const std::size_t pending = push_failed_throttle_.record();
+      if (pending == 0U) {
+        return;
+      }
+
       const auto & error = result.error();
       LogEvent(kLogger, "data_track_push_failed")
         .field("resource", ros_topic_)
         .field("track_name", track_name_)
         .fieldEnum("sdk_error_code", error.code)
         .fieldOrQuoted("error", error.message)
-        .warnThrottle(*clock_, kLogThrottle);
+        .fieldIf(pending > 1U, "count", pending)
+        .warn();
     }
 
     void unpublish()
@@ -176,6 +183,10 @@ public:
     std::string ros_topic_;
     std::string track_name_;
     std::shared_ptr<livekit::LocalDataTrack> track_;
+
+    // Per publication, so a failing topic is counted on its own. push() runs from this topic's ROS
+    // subscription callback; EventThrottle is thread-safe regardless.
+    EventThrottle push_failed_throttle_{kLogThrottle};
 
     mutable std::mutex state_mutex_;
     int interval_ms_ = 0;
