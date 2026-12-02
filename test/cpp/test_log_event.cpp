@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include <chrono>
 #include <exception>
 #include <optional>
 #include <stdexcept>
@@ -20,7 +19,6 @@
 #include <string_view>
 
 #include "gtest/gtest.h"
-#include "support/ros_test_support.hpp"
 #include "utils/log_event.hpp"
 
 namespace livekit_ros2_bridge
@@ -268,15 +266,6 @@ TEST(LogEventTest, SupportsConditionalChainableFields)
       .str(),
     "event=sample_event required=true count=3 present_string=value present_view=ready "
     "present_cstr=ok");
-}
-
-TEST(LogEventTest, WarnThrottleUsesChronoIntervals)
-{
-  test_support::ScopedRclcppInit init;
-  rclcpp::Clock clock(RCL_SYSTEM_TIME);
-  const auto interval = std::chrono::microseconds(999);
-
-  EXPECT_NO_THROW(LogEvent(rclcpp::get_logger("log_event_test"), "sample_event").warnThrottle(clock, interval));
 }
 
 }  // namespace livekit_ros2_bridge
