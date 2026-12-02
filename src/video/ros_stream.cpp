@@ -248,10 +248,7 @@ void RosStream::onPipelineFailure(const std::string & reason)
   if (!failure_handler_.schedule()) {
     return;
   }
-  const std::size_t pending = [this]() {
-    std::lock_guard<std::mutex> lock(recovery_log_mutex_);
-    return recovery_log_throttle_.record();
-  }();
+  const std::size_t pending = recovery_log_throttle_.record();
   if (pending == 0U) {
     return;
   }

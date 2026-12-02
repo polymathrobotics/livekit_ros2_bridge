@@ -60,10 +60,8 @@ private:
   GStreamerPipeline pipeline_;
   std::mutex mutex_;
   std::atomic<bool> is_shutdown_{false};
-  // A source that stays broken fails every restart delay; log it once per interval. The mutex
-  // guards only the throttle and is never held across GStreamer calls. Both are declared before
-  // failure_handler_, so they outlive its worker, which uses them.
-  std::mutex recovery_log_mutex_;
+  // A source that stays broken fails every restart delay; log it once per interval. Declared
+  // before failure_handler_ so it outlives its worker, which uses it.
   EventThrottle recovery_log_throttle_{kLogThrottle};
   utils::PipelineFailureHandler failure_handler_;
 };

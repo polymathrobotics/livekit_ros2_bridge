@@ -118,9 +118,8 @@ private:
   std::atomic<std::uint64_t> pipeline_generation_{1};
   std::atomic<std::uint64_t> failed_generation_{0};
   // Each frame rebuilds a failed pipeline, so a transform that fails on every start would warn
-  // on every frame; warn once per interval instead. Declared before failure_handler_ so they
-  // outlive its worker; the mutex guards only the throttle, never across GStreamer calls.
-  std::mutex recovery_log_mutex_;
+  // on every frame; warn once per interval instead. Declared before failure_handler_ so it
+  // outlives its worker.
   EventThrottle recovery_log_throttle_{kLogThrottle};
   utils::PipelineFailureHandler failure_handler_;
 };
