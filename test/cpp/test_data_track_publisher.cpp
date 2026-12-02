@@ -68,7 +68,6 @@ std::shared_ptr<DataTrackPublisher> createDataTrackPublisher(
     batteryStateInterfaceType(),
     node.get_node_topics_interface(),
     node.get_node_graph_interface(),
-    node.get_clock(),
     room_connection,
     nullptr);
 }

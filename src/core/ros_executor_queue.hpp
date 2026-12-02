@@ -28,7 +28,6 @@
 #include <type_traits>
 #include <utility>
 
-#include "rclcpp/clock.hpp"
 #include "rclcpp/logger.hpp"
 #include "rclcpp/logging.hpp"
 #include "rclcpp/node_interfaces/node_base_interface.hpp"
@@ -49,7 +48,7 @@ public:
   using NodeInterfaces = rclcpp::node_interfaces::
     NodeInterfaces<rclcpp::node_interfaces::NodeBaseInterface, rclcpp::node_interfaces::NodeWaitablesInterface>;
 
-  RosExecutorQueue(NodeInterfaces interfaces, rclcpp::Clock::SharedPtr clock);
+  explicit RosExecutorQueue(NodeInterfaces interfaces);
   ~RosExecutorQueue();
 
   // Enqueues work in FIFO order. If shutdown() wins before drain() claims the
@@ -123,13 +122,8 @@ private:
 
   struct State
   {
-    explicit State(rclcpp::Clock::SharedPtr clock)
-    : log_clock(std::move(clock))
-    {}
-
     std::mutex mutex;
     std::queue<Task> tasks;
-    rclcpp::Clock::SharedPtr log_clock;
     EventThrottle rejected_log_throttle{kLogThrottle};
 
     bool shutdown = false;

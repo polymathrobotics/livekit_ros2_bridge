@@ -48,20 +48,17 @@ const auto kLogger = rclcpp::get_logger("topic_publisher");
 RosTopicPublisher::RosTopicPublisher(
   rclcpp::node_interfaces::NodeTopicsInterface::SharedPtr topics,
   rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
-  rclcpp::Clock::SharedPtr clock,
   AccessPolicy policy)
-: RosTopicPublisher(std::move(topics), std::move(graph), std::move(clock), std::move(policy), kDefaultMaxTopics)
+: RosTopicPublisher(std::move(topics), std::move(graph), std::move(policy), kDefaultMaxTopics)
 {}
 
 RosTopicPublisher::RosTopicPublisher(
   rclcpp::node_interfaces::NodeTopicsInterface::SharedPtr topics,
   rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
-  rclcpp::Clock::SharedPtr clock,
   AccessPolicy policy,
   std::size_t max_topics)
 : topics_(std::move(topics))
 , graph_(std::move(graph))
-, clock_(std::move(clock))
 , policy_(std::move(policy))
 , max_topics_(max_topics)
 {}

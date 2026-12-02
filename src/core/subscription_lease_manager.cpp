@@ -107,7 +107,6 @@ SubscriptionLeaseManager::SubscriptionLeaseManager(
   rclcpp::node_interfaces::NodeParametersInterface::SharedPtr parameters,
   rclcpp::node_interfaces::NodeTopicsInterface::SharedPtr topics,
   rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
-  rclcpp::Clock::SharedPtr clock,
   RoomConnection & room_connection,
   AccessPolicy access_policy,
   const SubscriptionQosConfig * qos_config,
@@ -115,7 +114,6 @@ SubscriptionLeaseManager::SubscriptionLeaseManager(
   const audio::StreamConfig * audio_stream_config,
   Clock::duration heartbeat_lease_duration)
 : node_interfaces_(std::move(parameters), std::move(topics), std::move(graph))
-, clock_(std::move(clock))
 , room_connection_(room_connection)
 , access_policy_(std::move(access_policy))
 , qos_config_(qos_config)
@@ -560,7 +558,6 @@ SubscriptionStatus SubscriptionLeaseManager::create(
         demand.interface_type,
         node_interfaces_.get_node_topics_interface(),
         node_interfaces_.get_node_graph_interface(),
-        clock_,
         room_connection_,
         qos_config_);
       publisher->setIntervalMs(minimumIntervalMs(leases));
