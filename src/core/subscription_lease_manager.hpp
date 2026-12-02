@@ -30,7 +30,6 @@
 #include "core/access_policy.hpp"
 #include "protocol/echo_once.hpp"
 #include "protocol/subscriptions.hpp"
-#include "rclcpp/clock.hpp"
 #include "rclcpp/node_interfaces/node_base_interface.hpp"
 #include "rclcpp/node_interfaces/node_graph_interface.hpp"
 #include "rclcpp/node_interfaces/node_interfaces.hpp"
@@ -71,7 +70,6 @@ public:
     rclcpp::node_interfaces::NodeParametersInterface::SharedPtr parameters,
     rclcpp::node_interfaces::NodeTopicsInterface::SharedPtr topics,
     rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
-    rclcpp::Clock::SharedPtr clock,
     RoomConnection & room_connection,
     AccessPolicy access_policy,
     const SubscriptionQosConfig * qos_config = nullptr,
@@ -146,7 +144,6 @@ private:
     rclcpp::node_interfaces::NodeTopicsInterface,
     rclcpp::node_interfaces::NodeGraphInterface>
     node_interfaces_;
-  rclcpp::Clock::SharedPtr clock_;
   RoomConnection & room_connection_;
   AccessPolicy access_policy_;
   const SubscriptionQosConfig * qos_config_;

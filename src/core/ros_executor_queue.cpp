@@ -139,8 +139,8 @@ private:
   rclcpp::GuardCondition::SharedPtr guard_;
 };
 
-RosExecutorQueue::RosExecutorQueue(RosExecutorQueue::NodeInterfaces interfaces, rclcpp::Clock::SharedPtr clock)
-: state_(std::make_shared<State>(std::move(clock)))
+RosExecutorQueue::RosExecutorQueue(RosExecutorQueue::NodeInterfaces interfaces)
+: state_(std::make_shared<State>())
 , waitables_(interfaces.get_node_waitables_interface())
 {
   const auto base = interfaces.get_node_base_interface();

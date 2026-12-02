@@ -170,7 +170,6 @@ SubscriptionLeaseManager makeLeaseManager(
     node.get_node_parameters_interface(),
     node.get_node_topics_interface(),
     node.get_node_graph_interface(),
-    node.get_clock(),
     session,
     std::move(access_policy),
     nullptr,

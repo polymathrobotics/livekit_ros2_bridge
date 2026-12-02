@@ -26,7 +26,6 @@
 
 #include "core/access_policy.hpp"
 #include "protocol/topic_publish.hpp"
-#include "rclcpp/clock.hpp"
 #include "rclcpp/generic_publisher.hpp"
 #include "rclcpp/node_interfaces/node_graph_interface.hpp"
 #include "rclcpp/node_interfaces/node_topics_interface.hpp"
@@ -41,12 +40,10 @@ public:
   RosTopicPublisher(
     rclcpp::node_interfaces::NodeTopicsInterface::SharedPtr topics,
     rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
-    rclcpp::Clock::SharedPtr clock,
     AccessPolicy policy);
   RosTopicPublisher(
     rclcpp::node_interfaces::NodeTopicsInterface::SharedPtr topics,
     rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
-    rclcpp::Clock::SharedPtr clock,
     AccessPolicy policy,
     std::size_t max_topics);
   ~RosTopicPublisher();
@@ -72,7 +69,6 @@ private:
 
   rclcpp::node_interfaces::NodeTopicsInterface::SharedPtr topics_;
   rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph_;
-  rclcpp::Clock::SharedPtr clock_;
   AccessPolicy policy_;
   std::atomic<bool> is_shutdown_{false};
   std::size_t max_topics_;
