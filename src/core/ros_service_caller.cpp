@@ -72,7 +72,7 @@ constexpr std::size_t kMaxCachedServiceClients = 256U;
 constexpr char kAnyServiceLogValue[] = "*";
 constexpr char kInflightLimitReachedError[] = "Requester identity service call limit reached.";
 constexpr int kReadyEntityId = 0;
-const auto kLogger = rclcpp::get_logger("ros_service_caller");
+const auto kLogger = rclcpp::get_logger("livekit_ros2_bridge.ros_service_caller");
 
 void logRejectedCall(
   const ServiceCallRequest & request,
