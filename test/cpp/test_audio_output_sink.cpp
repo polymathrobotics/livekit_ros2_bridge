@@ -17,6 +17,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -27,6 +28,7 @@
 #include "gtest/gtest.h"
 #include "support/detached_task.hpp"
 #include "support/ros_test_support.hpp"
+#include "support/scoped_log_capture.hpp"
 #include "utils/gstreamer_resources.hpp"
 
 namespace livekit_ros2_bridge::audio
@@ -269,6 +271,29 @@ TEST_F(AudioOutputSinkTest, LiveFramesReArmBoundedRestarts)
   }
 
   EXPECT_GE(sink.pipelineStartAttempts(), 2U);
+}
+
+TEST_F(AudioOutputSinkTest, RepeatedRestartFailuresAreLoggedAtMostOncePerWindowWithCount)
+{
+  // The empty fragment fails every start; wait for several restarts, so the throttle sees repeats.
+  test_support::ScopedLogCapture logs;
+  AudioOutputSink sink("");
+  const auto started_at = std::chrono::steady_clock::now();
+  ASSERT_TRUE(sink.bind(1, 48000, 1));
+
+  ASSERT_TRUE(test_support::waitUntil(
+    [&]() {
+      sink.push(1, makeSamples(480).data(), 480);
+      return sink.pipelineStartAttempts() >= 4U;
+    },
+    kHangTimeout));
+
+  const std::vector<std::string> counts = logs.fieldValues({"audio_out_sink_restart_failed"}, "count");
+  const auto elapsed = std::chrono::steady_clock::now() - started_at;
+  const std::size_t max_lines = 1U + static_cast<std::size_t>(elapsed / std::chrono::seconds(5));
+  ASSERT_FALSE(counts.empty());
+  EXPECT_EQ(counts.front(), "1");
+  EXPECT_LE(counts.size(), max_lines);
 }
 
 TEST_F(AudioOutputSinkTest, NoRestartAfterUnbind)

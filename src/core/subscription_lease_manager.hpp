@@ -163,8 +163,14 @@ private:
   // Canonical target (`kind:name`) to the data or video runtime shared by live requesters.
   Subscriptions subscriptions_;
 
+  // One throttle per log site, so a flood of one failure never hides another. Every site runs on the ROS
+  // executor through RosExecutorQueue, one drain at a time.
+  EventThrottle invalid_heartbeat_throttle_{kLogThrottle};
+  EventThrottle anonymous_heartbeat_throttle_{kLogThrottle};
   EventThrottle conflict_throttle_{kLogThrottle};
   EventThrottle unsupported_kind_throttle_{kLogThrottle};
+  EventThrottle echo_once_send_failed_throttle_{kLogThrottle};
+  EventThrottle status_publish_failed_throttle_{kLogThrottle};
 
   void handleHeartbeat(const std::string & requester_identity, const SubscriptionHeartbeat & heartbeat);
   std::optional<std::string> resolveIdentity(

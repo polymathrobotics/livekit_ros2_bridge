@@ -14,7 +14,6 @@
 
 #include "core/ros_topic_publisher.hpp"
 
-#include <chrono>
 #include <cstddef>
 #include <exception>
 #include <memory>
@@ -42,7 +41,6 @@ namespace
 
 constexpr std::size_t kPublisherDepth = 10U;
 constexpr std::size_t kDefaultMaxTopics = 50U;
-constexpr auto kLogThrottle = std::chrono::seconds(5);
 const auto kLogger = rclcpp::get_logger("livekit_ros2_bridge.ros_topic_publisher");
 
 }  // namespace
@@ -76,23 +74,31 @@ RosTopicPublisher::~RosTopicPublisher()
 void RosTopicPublisher::handlePayload(const std::string & requester_identity, const std::vector<std::uint8_t> & payload)
 {
   if (requester_identity.empty()) {
-    LogEvent(kLogger, "livekit_packet_rejected")
-      .field("reason", "missing_requester_identity")
-      .warnThrottle(*clock_, kLogThrottle);
+    if (const std::size_t pending = missing_requester_identity_throttle_.record(); pending > 0U) {
+      LogEvent(kLogger, "livekit_packet_rejected")
+        .field("reason", "missing_requester_identity")
+        .field("count", pending)
+        .warn();
+    }
     return;
   }
 
   try {
     publish(requester_identity, protocol::topic_publish::parse(payload));
   } catch (const std::exception & exc) {
+    const std::size_t pending = invalid_publish_request_throttle_.record();
+    if (pending == 0U) {
+      return;
+    }
+
     const auto * validation = dynamic_cast<const protocol::ValidationError *>(&exc);
     LogEvent(kLogger, "livekit_packet_rejected")
       .field("reason", "invalid_publish_request")
       .fieldOr("requester_identity", requester_identity)
       .fieldOr("request_field", validation == nullptr ? std::string_view{} : validation->field())
       .fieldQuoted("error", exc.what())
-      .warnThrottle(*clock_, kLogThrottle);
-    return;
+      .field("count", pending)
+      .warn();
   }
 }
 
@@ -106,22 +112,28 @@ void RosTopicPublisher::publish(const std::string & requester_identity, const Ro
   try {
     topic = topics_->resolve_topic_name(request.ros_topic);
   } catch (const std::exception & exc) {
-    LogEvent(kLogger, "topic_publish_request_rejected")
-      .field("reason", "invalid_request")
-      .fieldOr("topic", request.ros_topic)
-      .fieldOr("requester_identity", requester_identity)
-      .fieldQuoted("error", exc.what())
-      .warnThrottle(*clock_, kLogThrottle);
+    if (const std::size_t pending = unresolvable_topic_throttle_.record(); pending > 0U) {
+      LogEvent(kLogger, "topic_publish_request_rejected")
+        .field("reason", "invalid_request")
+        .fieldOr("topic", request.ros_topic)
+        .fieldOr("requester_identity", requester_identity)
+        .fieldQuoted("error", exc.what())
+        .field("count", pending)
+        .warn();
+    }
 
     return;
   }
 
   if (!policy_.allows(AccessOperation::Publish, topic)) {
-    LogEvent(kLogger, "topic_publish_request_rejected")
-      .field("reason", "forbidden")
-      .fieldOr("topic", topic)
-      .fieldOr("requester_identity", requester_identity)
-      .warnThrottle(*clock_, kLogThrottle);
+    if (const std::size_t pending = forbidden_throttle_.record(); pending > 0U) {
+      LogEvent(kLogger, "topic_publish_request_rejected")
+        .field("reason", "forbidden")
+        .fieldOr("topic", topic)
+        .fieldOr("requester_identity", requester_identity)
+        .field("count", pending)
+        .warn();
+    }
 
     return;
   }
@@ -137,12 +149,15 @@ void RosTopicPublisher::publish(const std::string & requester_identity, const Ro
         type = entry->second.type;
         publisher = entry->second.publisher;
       } else if (publishers_.size() >= max_topics_) {
-        LogEvent(kLogger, "topic_publish_request_rejected")
-          .field("reason", "publisher_cache_full")
-          .fieldOr("topic", topic)
-          .fieldOr("requester_identity", requester_identity)
-          .field("max_topics", max_topics_)
-          .warnThrottle(*clock_, kLogThrottle);
+        if (const std::size_t pending = cache_full_throttle_.record(); pending > 0U) {
+          LogEvent(kLogger, "topic_publish_request_rejected")
+            .field("reason", "publisher_cache_full")
+            .fieldOr("topic", topic)
+            .fieldOr("requester_identity", requester_identity)
+            .field("max_topics", max_topics_)
+            .field("count", pending)
+            .warn();
+        }
         return;
       }
     }
@@ -155,13 +170,16 @@ void RosTopicPublisher::publish(const std::string & requester_identity, const Ro
       throw std::invalid_argument("type mismatch expected=" + type + " got=" + request.interface_type);
     }
   } catch (const std::exception & exc) {
-    LogEvent(kLogger, "topic_publish_request_rejected")
-      .field("reason", "invalid_request")
-      .fieldOr("topic", topic)
-      .fieldOr("requester_identity", requester_identity)
-      .fieldOr("interface_type", request.interface_type)
-      .fieldQuoted("error", exc.what())
-      .warnThrottle(*clock_, kLogThrottle);
+    if (const std::size_t pending = invalid_request_throttle_.record(); pending > 0U) {
+      LogEvent(kLogger, "topic_publish_request_rejected")
+        .field("reason", "invalid_request")
+        .fieldOr("topic", topic)
+        .fieldOr("requester_identity", requester_identity)
+        .fieldOr("interface_type", request.interface_type)
+        .fieldQuoted("error", exc.what())
+        .field("count", pending)
+        .warn();
+    }
 
     return;
   }

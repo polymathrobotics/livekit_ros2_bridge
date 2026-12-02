@@ -15,6 +15,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <string>
@@ -43,6 +44,7 @@
 #include "rclcpp/publisher.hpp"
 #include "rclcpp/timer.hpp"
 #include "utils/callback_gate.hpp"
+#include "utils/event_throttle.hpp"
 
 namespace livekit_ros2_bridge
 {
@@ -80,6 +82,8 @@ private:
   void publishDiagnostics();
   RoomEventCallbacks makeRoomCallbacks();
 
+  static constexpr auto kLogThrottle = std::chrono::seconds(5);
+
   rclcpp::Clock::SharedPtr clock_;
   rclcpp::Logger logger_;
   RuntimeConfig config_;
@@ -95,6 +99,9 @@ private:
   std::atomic<livekit::ConnectionState> connection_state_{livekit::ConnectionState::Disconnected};
   rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diagnostics_publisher_;
   rclcpp::TimerBase::SharedPtr diagnostics_timer_;
+
+  // Packets arrive on LiveKit SDK delegate threads, which the bridge cannot assume are serialized.
+  EventThrottle unsupported_topic_throttle_{kLogThrottle};
 };
 
 }  // namespace livekit_ros2_bridge

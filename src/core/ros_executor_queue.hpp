@@ -35,6 +35,7 @@
 #include "rclcpp/node_interfaces/node_interfaces.hpp"
 #include "rclcpp/node_interfaces/node_waitables_interface.hpp"
 #include "rclcpp/waitable.hpp"
+#include "utils/event_throttle.hpp"
 #include "utils/log_event.hpp"
 
 namespace livekit_ros2_bridge
@@ -86,9 +87,11 @@ public:
     std::unique_lock<std::mutex> lock(state->mutex);
     if (state->shutdown) {
       lock.unlock();
-      LogEvent(logger_, "executor_task_rejected")
-        .field("reason", "shutdown")
-        .warnThrottle(*state->log_clock, kLogThrottle);
+      // submit() runs on any caller thread (SDK callbacks, RPC handlers), so this throttle is shared
+      // across threads.
+      if (const std::size_t pending = state->rejected_log_throttle.record(); pending > 0U) {
+        LogEvent(logger_, "executor_task_rejected").field("reason", "shutdown").field("count", pending).warn();
+      }
       task.cancel();
       return future;
     }
@@ -113,6 +116,8 @@ private:
     std::function<void()> cancel;
   };
 
+  static constexpr auto kLogThrottle = std::chrono::seconds(5);
+
   struct State
   {
     explicit State(rclcpp::Clock::SharedPtr clock)
@@ -122,6 +127,7 @@ private:
     std::mutex mutex;
     std::queue<Task> tasks;
     rclcpp::Clock::SharedPtr log_clock;
+    EventThrottle rejected_log_throttle{kLogThrottle};
 
     bool shutdown = false;
 
@@ -132,7 +138,6 @@ private:
     std::thread::id drain_owner{};
   };
 
-  static constexpr auto kLogThrottle = std::chrono::seconds(5);
   inline static const auto logger_ = rclcpp::get_logger("livekit_ros2_bridge.ros_executor_queue");
 
   std::shared_ptr<State> state_;

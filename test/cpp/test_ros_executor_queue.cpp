@@ -25,6 +25,7 @@
 #include "gtest/gtest.h"
 #include "rclcpp/executors/single_threaded_executor.hpp"
 #include "support/ros_test_support.hpp"
+#include "support/scoped_log_capture.hpp"
 
 namespace livekit_ros2_bridge
 {
@@ -78,6 +79,21 @@ TEST(RosExecutorQueueTest, RejectsNewWorkAfterShutdown)
   auto future = queue.submit([]() {});
 
   expectRuntimeError(future, "ROS executor queue is shut down.");
+}
+
+TEST(RosExecutorQueueTest, LogsRejectedWorkAfterShutdownOncePerWindowWithCount)
+{
+  test_support::ScopedRclcppInit init;
+  auto node = makeNode("ros_executor_queue_rejection_log_test");
+  RosExecutorQueue queue{RosExecutorQueue::NodeInterfaces(*node)};
+  queue.shutdown();
+  test_support::ScopedLogCapture logs;
+
+  // The rejection itself is asserted by RejectsNewWorkAfterShutdown; the log is written during submit().
+  queue.submit([]() {});
+  queue.submit([]() {});
+
+  EXPECT_EQ(logs.fieldValues({"executor_task_rejected", "reason=shutdown"}, "count"), std::vector<std::string>{"1"});
 }
 
 TEST(RosExecutorQueueTest, ContinuesDrainingQueuedWorkAfterTaskThrows)
