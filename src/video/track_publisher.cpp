@@ -527,7 +527,7 @@ void TrackPublisher::awaitKeyFrameLocked()
 
   awaiting_key_frame_ = true;
   // The first discarded frame requests a keyframe immediately; later requests stay throttled.
-  key_frame_request_throttle_ = EventThrottle(kKeyFrameRequestInterval);
+  key_frame_request_throttle_.reset();
 }
 
 bool TrackPublisher::keyFrameRequestDueLocked()
