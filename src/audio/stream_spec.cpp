@@ -31,7 +31,7 @@ namespace
 
 constexpr char kOtherAudioKeyPrefix[] = "other_audio";
 constexpr char kOtherTrackPrefix[] = "lkros.audio.other.";
-const auto kLogger = rclcpp::get_logger("audio_stream_spec");
+const auto kLogger = rclcpp::get_logger("livekit_ros2_bridge.audio_stream_spec");
 
 }  // namespace
 

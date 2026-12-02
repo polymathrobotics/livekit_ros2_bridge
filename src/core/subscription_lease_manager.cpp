@@ -46,7 +46,7 @@ namespace livekit_ros2_bridge
 namespace
 {
 
-const auto kLogger = rclcpp::get_logger("subscription_lease_manager");
+const auto kLogger = rclcpp::get_logger("livekit_ros2_bridge.subscription_lease_manager");
 constexpr auto kPruneInterval = std::chrono::seconds(1);
 constexpr const char * kLeaseExpiredReason = "lease_expired";
 

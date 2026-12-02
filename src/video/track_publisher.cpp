@@ -43,7 +43,7 @@ namespace livekit_ros2_bridge::video
 namespace
 {
 
-const auto kLogger = rclcpp::get_logger("video_track_publisher");
+const auto kLogger = rclcpp::get_logger("livekit_ros2_bridge.video_track_publisher");
 constexpr auto kBitrateWindow = std::chrono::seconds(3);
 
 void tryUnpublish(RoomConnection & connection, const std::shared_ptr<livekit::LocalVideoTrack> & track) noexcept

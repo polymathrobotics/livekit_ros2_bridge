@@ -133,7 +133,7 @@ private:
   };
 
   static constexpr auto kLogThrottle = std::chrono::seconds(5);
-  inline static const auto logger_ = rclcpp::get_logger("ros_executor_queue");
+  inline static const auto logger_ = rclcpp::get_logger("livekit_ros2_bridge.ros_executor_queue");
 
   std::shared_ptr<State> state_;
   // The node may keep the waitable while its executor is still spinning. The
