@@ -141,7 +141,7 @@ void SubscriptionLeaseManager::handleHeartbeatPayload(
     if (const auto * validation = dynamic_cast<const protocol::ValidationError *>(&exc); validation != nullptr) {
       event.field("request_field", validation->field());
     }
-    event.field("error", exc.what()).warnThrottle(*clock_, kLogThrottle);
+    event.fieldQuoted("error", exc.what()).warnThrottle(*clock_, kLogThrottle);
     return;
   }
 
@@ -189,7 +189,7 @@ std::optional<std::string> SubscriptionLeaseManager::resolveIdentity(
     if (it == session_leases_.end()) {
       LogEvent(kLogger, "heartbeat_dropped")
         .field("reason", "anonymous_requester_without_resolvable_client_session")
-        .fieldOr("session_id", session_id, "<absent>")
+        .fieldOrQuoted("session_id", session_id, "<absent>")
         .warnThrottle(*clock_, kLogThrottle);
 
       return std::nullopt;
@@ -207,7 +207,7 @@ std::optional<std::string> SubscriptionLeaseManager::resolveIdentity(
     if (const std::size_t pending = conflict_throttle_.record(); pending > 0U) {
       LogEvent(kLogger, "heartbeat_client_session_conflict")
         .field("requester_identity", requester_identity)
-        .fieldOr("session_id", session_id, "<absent>")
+        .fieldOrQuoted("session_id", session_id, "<absent>")
         .field("existing_requester_identity", it->second.requester_identity)
         .field("count", pending)
         .warn();
@@ -440,7 +440,7 @@ EchoOnceResult SubscriptionLeaseManager::dispatchEchoOnce(
     LogEvent(kLogger, "echo_once_send_failed")
       .field("resource", snapshot->name)
       .field("requester_identity", requester_identity)
-      .field("error", exc.what())
+      .fieldQuoted("error", exc.what())
       .warnThrottle(*clock_, kLogThrottle);
     return EchoOnceResult::None;
   }
@@ -467,8 +467,8 @@ void SubscriptionLeaseManager::publishStatusReport(
   } catch (const std::exception & exc) {
     LogEvent(kLogger, "subscription_status_publish_failed")
       .field("requester_identity", requester_identity)
-      .fieldOr("session_id", session_id, "<absent>")
-      .field("error", exc.what())
+      .fieldOrQuoted("session_id", session_id, "<absent>")
+      .fieldQuoted("error", exc.what())
       .warnThrottle(*clock_, kLogThrottle);
   }
 }

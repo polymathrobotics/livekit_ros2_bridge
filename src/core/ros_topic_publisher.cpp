@@ -90,7 +90,7 @@ void RosTopicPublisher::handlePayload(const std::string & requester_identity, co
       .field("reason", "invalid_publish_request")
       .fieldOr("requester_identity", requester_identity)
       .fieldOr("request_field", validation == nullptr ? std::string_view{} : validation->field())
-      .field("error", exc.what())
+      .fieldQuoted("error", exc.what())
       .warnThrottle(*clock_, kLogThrottle);
     return;
   }
@@ -108,9 +108,9 @@ void RosTopicPublisher::publish(const std::string & requester_identity, const Ro
   } catch (const std::exception & exc) {
     LogEvent(kLogger, "topic_publish_request_rejected")
       .field("reason", "invalid_request")
-      .fieldOr("topic", request.ros_topic)
+      .fieldOrQuoted("topic", request.ros_topic)
       .fieldOr("requester_identity", requester_identity)
-      .field("error", exc.what())
+      .fieldQuoted("error", exc.what())
       .warnThrottle(*clock_, kLogThrottle);
 
     return;
@@ -119,7 +119,7 @@ void RosTopicPublisher::publish(const std::string & requester_identity, const Ro
   if (!policy_.allows(AccessOperation::Publish, topic)) {
     LogEvent(kLogger, "topic_publish_request_rejected")
       .field("reason", "forbidden")
-      .fieldOr("topic", topic)
+      .fieldOrQuoted("topic", topic)
       .fieldOr("requester_identity", requester_identity)
       .warnThrottle(*clock_, kLogThrottle);
 
@@ -139,7 +139,7 @@ void RosTopicPublisher::publish(const std::string & requester_identity, const Ro
       } else if (publishers_.size() >= max_topics_) {
         LogEvent(kLogger, "topic_publish_request_rejected")
           .field("reason", "publisher_cache_full")
-          .fieldOr("topic", topic)
+          .fieldOrQuoted("topic", topic)
           .fieldOr("requester_identity", requester_identity)
           .field("max_topics", max_topics_)
           .warnThrottle(*clock_, kLogThrottle);
@@ -157,10 +157,10 @@ void RosTopicPublisher::publish(const std::string & requester_identity, const Ro
   } catch (const std::exception & exc) {
     LogEvent(kLogger, "topic_publish_request_rejected")
       .field("reason", "invalid_request")
-      .fieldOr("topic", topic)
+      .fieldOrQuoted("topic", topic)
       .fieldOr("requester_identity", requester_identity)
-      .fieldOr("interface_type", request.interface_type)
-      .field("error", exc.what())
+      .fieldOrQuoted("interface_type", request.interface_type)
+      .fieldQuoted("error", exc.what())
       .warnThrottle(*clock_, kLogThrottle);
 
     return;
@@ -196,10 +196,10 @@ void RosTopicPublisher::publish(const std::string & requester_identity, const Ro
     }
   } catch (const std::exception & exc) {
     LogEvent(kLogger, "topic_publish_request_failed")
-      .fieldOr("topic", topic)
+      .fieldOrQuoted("topic", topic)
       .fieldOr("requester_identity", requester_identity)
       .fieldOr("interface_type", type)
-      .field("error", exc.what())
+      .fieldQuoted("error", exc.what())
       .error();
   }
 }
