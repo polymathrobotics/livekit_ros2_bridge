@@ -94,7 +94,7 @@ void GStreamerStream::onPipelineFailure(const std::string & reason)
 
   LogEvent(kLogger, "audio_stream_pipeline_recovery_scheduled")
     .field("stream_key", spec_.stream_key)
-    .field("reason", reason)
+    .fieldQuoted("reason", reason)
     .field("restart_delay_ms", kRestartDelay.count())
     .field("count", pending)
     .warn();

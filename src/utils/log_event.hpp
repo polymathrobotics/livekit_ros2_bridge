@@ -260,6 +260,40 @@ public:
     return std::move(*this);
   }
 
+  // Quoted counterpart of fieldOr for free-text strings such as library error messages: an
+  // empty value renders the unquoted fallback, anything else is quoted and escaped.
+  LogEvent & fieldOrQuoted(
+    std::string_view key, std::string_view value, std::string_view fallback = kUnknownFieldValue) &
+  {
+    if (value.empty()) {
+      message_ << " " << key << "=" << fallback;
+      return *this;
+    }
+    return fieldQuoted(key, value);
+  }
+
+  LogEvent && fieldOrQuoted(
+    std::string_view key, std::string_view value, std::string_view fallback = kUnknownFieldValue) &&
+  {
+    static_cast<LogEvent &>(*this).fieldOrQuoted(key, value, fallback);
+    return std::move(*this);
+  }
+
+  // Needed beside the string_view overloads: a std::string argument would otherwise be
+  // ambiguous with the std::optional<std::string> overload below.
+  LogEvent & fieldOrQuoted(
+    std::string_view key, const std::string & value, std::string_view fallback = kUnknownFieldValue) &
+  {
+    return fieldOrQuoted(key, std::string_view(value), fallback);
+  }
+
+  LogEvent && fieldOrQuoted(
+    std::string_view key, const std::string & value, std::string_view fallback = kUnknownFieldValue) &&
+  {
+    static_cast<LogEvent &>(*this).fieldOrQuoted(key, std::string_view(value), fallback);
+    return std::move(*this);
+  }
+
   // Quoting variants of fieldOr: a present optional always renders its value (even empty,
   // as `""`), so the log can never diverge from what the client was told.
   LogEvent & fieldOrQuoted(
@@ -325,7 +359,8 @@ public:
     try {
       std::rethrow_exception(error);
     } catch (const std::exception & exc) {
-      field(key, exc.what());
+      // Exception text is free text and can contain client input, so it is quoted.
+      fieldQuoted(key, exc.what());
     } catch (...) {
       field(key, kUnknownExceptionValue);
     }

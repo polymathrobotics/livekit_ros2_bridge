@@ -90,7 +90,7 @@ void RosTopicPublisher::handlePayload(const std::string & requester_identity, co
       .field("reason", "invalid_publish_request")
       .fieldOr("requester_identity", requester_identity)
       .fieldOr("request_field", validation == nullptr ? std::string_view{} : validation->field())
-      .field("error", exc.what())
+      .fieldQuoted("error", exc.what())
       .warnThrottle(*clock_, kLogThrottle);
     return;
   }
@@ -110,7 +110,7 @@ void RosTopicPublisher::publish(const std::string & requester_identity, const Ro
       .field("reason", "invalid_request")
       .fieldOr("topic", request.ros_topic)
       .fieldOr("requester_identity", requester_identity)
-      .field("error", exc.what())
+      .fieldQuoted("error", exc.what())
       .warnThrottle(*clock_, kLogThrottle);
 
     return;
@@ -160,7 +160,7 @@ void RosTopicPublisher::publish(const std::string & requester_identity, const Ro
       .fieldOr("topic", topic)
       .fieldOr("requester_identity", requester_identity)
       .fieldOr("interface_type", request.interface_type)
-      .field("error", exc.what())
+      .fieldQuoted("error", exc.what())
       .warnThrottle(*clock_, kLogThrottle);
 
     return;
@@ -199,7 +199,7 @@ void RosTopicPublisher::publish(const std::string & requester_identity, const Ro
       .fieldOr("topic", topic)
       .fieldOr("requester_identity", requester_identity)
       .fieldOr("interface_type", type)
-      .field("error", exc.what())
+      .fieldQuoted("error", exc.what())
       .error();
   }
 }

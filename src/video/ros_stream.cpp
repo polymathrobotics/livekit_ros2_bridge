@@ -258,7 +258,7 @@ void RosStream::onPipelineFailure(const std::string & reason)
 
   LogEvent(kLogger, "video_stream_pipeline_recovery_disabled")
     .field("stream_key", spec_.stream_key)
-    .field("reason", reason)
+    .fieldQuoted("reason", reason)
     .field("count", pending)
     .warn();
 }

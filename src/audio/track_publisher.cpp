@@ -159,7 +159,7 @@ void TrackPublisher::logTransientFailure(const char * event_name, const std::str
   LogEvent(kLogger, event_name)
     .fieldOr("stream_key", spec_.stream_key)
     .fieldOr("track_name", spec_.track_name)
-    .fieldOr("error", error)
+    .fieldOrQuoted("error", error)
     .warn();
 }
 
@@ -199,7 +199,7 @@ void TrackPublisher::onSampleUnpackFailed(const std::string & error)
 
   LogEvent(kLogger, "audio_stream_sample_unpack_failed")
     .fieldOr("stream_key", spec_.stream_key)
-    .fieldOr("error", error)
+    .fieldOrQuoted("error", error)
     .warn();
 }
 
@@ -212,7 +212,7 @@ void TrackPublisher::onCaptureFailed(const std::string & error)
 
   LogEvent(kLogger, "audio_stream_capture_failed")
     .fieldOr("stream_key", spec_.stream_key)
-    .fieldOr("error", error)
+    .fieldOrQuoted("error", error)
     .warn();
 }
 
@@ -230,7 +230,7 @@ void TrackPublisher::onRestartFailed(const std::string & error)
 
   LogEvent(kLogger, "audio_stream_restart_failed")
     .fieldOr("stream_key", spec_.stream_key)
-    .fieldOr("error", error)
+    .fieldOrQuoted("error", error)
     .field("count", pending)
     .warn();
 }

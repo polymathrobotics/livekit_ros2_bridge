@@ -133,6 +133,23 @@ TEST(LogEventTest, FieldOrQuotedKeepsEmptyStringDistinctFromMissing)
     "event=sample_event missing=<absent> empty=\"\" hostile=\"x y=z\"");
 }
 
+TEST(LogEventTest, FieldOrQuotedQuotesFreeTextAndFallsBackWhenEmpty)
+{
+  const std::string hostile = "pipeline error: bad \"caps\"\nnext=line";
+  const std::string empty_string;
+
+  EXPECT_EQ(
+    LogEvent(rclcpp::get_logger("log_event_test"), "sample_event")
+      .fieldOrQuoted("hostile_string", hostile)
+      .fieldOrQuoted("hostile_view", std::string_view{hostile})
+      .fieldOrQuoted("empty_string", empty_string)
+      .fieldOrQuoted("empty_view", std::string_view{}, "<missing>")
+      .str(),
+    "event=sample_event hostile_string=\"pipeline error: bad \\\"caps\\\"\\nnext=line\" "
+    "hostile_view=\"pipeline error: bad \\\"caps\\\"\\nnext=line\" empty_string=<unknown> "
+    "empty_view=<missing>");
+}
+
 TEST(LogEventTest, UsesMagicEnumNamesForEnumFields)
 {
   const std::optional<SampleLogEnum> missing_value;
@@ -147,15 +164,15 @@ TEST(LogEventTest, UsesMagicEnumNamesForEnumFields)
     "event=sample_event direct=FirstValue missing=<missing> present=SECOND_VALUE");
 }
 
-TEST(LogEventTest, FormatsExceptionMessagesAndFallbacks)
+TEST(LogEventTest, FieldExceptionQuotesMessagesAndKeepsFallbacksPlain)
 {
-  const auto exception = std::make_exception_ptr(std::runtime_error("boom"));
+  const auto exception = std::make_exception_ptr(std::runtime_error("invalid JSON at \"x\"\nline"));
   const auto non_std_exception = std::make_exception_ptr(7);
   const std::exception_ptr missing_exception;
 
   EXPECT_EQ(
     LogEvent(rclcpp::get_logger("log_event_test"), "sample_event").fieldException("error", exception).str(),
-    "event=sample_event error=boom");
+    "event=sample_event error=\"invalid JSON at \\\"x\\\"\\nline\"");
   EXPECT_EQ(
     LogEvent(rclcpp::get_logger("log_event_test"), "sample_event").fieldException("error", non_std_exception).str(),
     "event=sample_event error=unknown_exception");

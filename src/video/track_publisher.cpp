@@ -433,7 +433,7 @@ void TrackPublisher::logThrottledFailureLocked(EventThrottle & throttle, const c
 
   LogEvent(kLogger, event)
     .fieldOr("stream_key", spec_.stream_key)
-    .fieldOr("error", error)
+    .fieldOrQuoted("error", error)
     .field("count", pending)
     .warn();
 }
@@ -615,7 +615,7 @@ void TrackPublisher::onSampleUnpackFailed(const std::string & error)
 
   LogEvent(kLogger, "video_stream_sample_unpack_failed")
     .fieldOr("stream_key", spec_.stream_key)
-    .fieldOr("error", error)
+    .fieldOrQuoted("error", error)
     .warn();
 }
 
@@ -628,7 +628,7 @@ void TrackPublisher::onCaptureFailed(const std::string & error)
 
   LogEvent(kLogger, "video_stream_capture_failed")
     .fieldOr("stream_key", spec_.stream_key)
-    .fieldOr("error", error)
+    .fieldOrQuoted("error", error)
     .warn();
 }
 
@@ -646,7 +646,7 @@ void TrackPublisher::onRestartFailed(const std::string & error)
 
   LogEvent(kLogger, "video_stream_restart_failed")
     .fieldOr("stream_key", spec_.stream_key)
-    .fieldOr("error", error)
+    .fieldOrQuoted("error", error)
     .field("count", pending)
     .warn();
 }
@@ -658,7 +658,10 @@ void TrackPublisher::onAppsrcPushFailed(const std::string & error)
     return;
   }
 
-  LogEvent(kLogger, "video_stream_push_failed").fieldOr("stream_key", spec_.stream_key).fieldOr("error", error).warn();
+  LogEvent(kLogger, "video_stream_push_failed")
+    .fieldOr("stream_key", spec_.stream_key)
+    .fieldOrQuoted("error", error)
+    .warn();
 }
 
 }  // namespace livekit_ros2_bridge::video

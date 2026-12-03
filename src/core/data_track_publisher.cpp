@@ -152,7 +152,7 @@ public:
         .field("resource", ros_topic_)
         .field("track_name", track_name_)
         .fieldEnum("sdk_error_code", error.code)
-        .fieldOr("error", error.message)
+        .fieldOrQuoted("error", error.message)
         .warnThrottle(*clock_, kLogThrottle);
     }
 

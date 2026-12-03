@@ -206,7 +206,10 @@ public:
     try {
       participant->unregisterRpcMethod(method);
     } catch (const std::exception & exc) {
-      LogEvent(kLogger, "rpc_method_unregistration_failed").field("method", method).field("error", exc.what()).error();
+      LogEvent(kLogger, "rpc_method_unregistration_failed")
+        .field("method", method)
+        .fieldQuoted("error", exc.what())
+        .error();
       return false;
     }
     return true;
@@ -242,7 +245,7 @@ public:
       LogEvent(kLogger, "data_track_publish_failed")
         .fieldOr("track_name", name)
         .fieldEnum("sdk_error_code", error.code)
-        .fieldOr("error", error.message)
+        .fieldOrQuoted("error", error.message)
         .warn();
       throw std::runtime_error("Failed to publish data track '" + name + "': " + result.error().message);
     }
@@ -468,7 +471,7 @@ public:
       LogEvent(kLogger, "remote_track_subscribe_failed")
         .fieldOr("participant_identity", participant_identity)
         .fieldOr("track_sid", track_sid)
-        .field("error", exception.what())
+        .fieldQuoted("error", exception.what())
         .warn();
       return false;
     }
@@ -1113,7 +1116,10 @@ private:
           }
         });
     } catch (const std::exception & exc) {
-      LogEvent(kLogger, "rpc_method_registration_failed").field("method", method).field("error", exc.what()).error();
+      LogEvent(kLogger, "rpc_method_registration_failed")
+        .field("method", method)
+        .fieldQuoted("error", exc.what())
+        .error();
       return false;
     }
     return true;
