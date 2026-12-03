@@ -85,8 +85,8 @@ void logRejectedCall(
   const std::string & logged_type = interface_type.empty() ? request.interface_type : interface_type;
   LogEvent event(kLogger, "service_call_rejected");
   event.field("reason", reason)
-    .fieldOr("service", request.name)
-    .fieldOr("interface_type", logged_type)
+    .fieldOrQuoted("service", request.name)
+    .fieldOrQuoted("interface_type", logged_type)
     .fieldOr("requester_identity", requester);
   if (log_error) {
     event.fieldQuoted("error", exc.what());
@@ -845,8 +845,8 @@ std::future<RosServiceCaller::Response> RosServiceCaller::call(
     } catch (const std::exception & exc) {
       LogEvent(kLogger, "service_call_failed")
         .field("reason", "start_failed")
-        .fieldOr("service", request.name)
-        .fieldOr("interface_type", interface_type)
+        .fieldOrQuoted("service", request.name)
+        .fieldOrQuoted("interface_type", interface_type)
         .fieldOr("requester_identity", requester)
         .fieldQuoted("error", exc.what())
         .error();

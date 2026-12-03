@@ -227,7 +227,7 @@ void Runtime::onUserPacketReceived(const livekit::UserDataPacketEvent & event)
 
   LogEvent(logger_, "livekit_packet_dropped")
     .field("reason", "unsupported_topic")
-    .fieldOr("topic", topic)
+    .fieldOrQuoted("topic", topic)
     .fieldOr("requester_identity", requester)
     .warnThrottle(*clock_, std::chrono::seconds(5));
 }

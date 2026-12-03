@@ -108,7 +108,7 @@ void RosTopicPublisher::publish(const std::string & requester_identity, const Ro
   } catch (const std::exception & exc) {
     LogEvent(kLogger, "topic_publish_request_rejected")
       .field("reason", "invalid_request")
-      .fieldOr("topic", request.ros_topic)
+      .fieldOrQuoted("topic", request.ros_topic)
       .fieldOr("requester_identity", requester_identity)
       .fieldQuoted("error", exc.what())
       .warnThrottle(*clock_, kLogThrottle);
@@ -119,7 +119,7 @@ void RosTopicPublisher::publish(const std::string & requester_identity, const Ro
   if (!policy_.allows(AccessOperation::Publish, topic)) {
     LogEvent(kLogger, "topic_publish_request_rejected")
       .field("reason", "forbidden")
-      .fieldOr("topic", topic)
+      .fieldOrQuoted("topic", topic)
       .fieldOr("requester_identity", requester_identity)
       .warnThrottle(*clock_, kLogThrottle);
 
@@ -139,7 +139,7 @@ void RosTopicPublisher::publish(const std::string & requester_identity, const Ro
       } else if (publishers_.size() >= max_topics_) {
         LogEvent(kLogger, "topic_publish_request_rejected")
           .field("reason", "publisher_cache_full")
-          .fieldOr("topic", topic)
+          .fieldOrQuoted("topic", topic)
           .fieldOr("requester_identity", requester_identity)
           .field("max_topics", max_topics_)
           .warnThrottle(*clock_, kLogThrottle);
@@ -157,9 +157,9 @@ void RosTopicPublisher::publish(const std::string & requester_identity, const Ro
   } catch (const std::exception & exc) {
     LogEvent(kLogger, "topic_publish_request_rejected")
       .field("reason", "invalid_request")
-      .fieldOr("topic", topic)
+      .fieldOrQuoted("topic", topic)
       .fieldOr("requester_identity", requester_identity)
-      .fieldOr("interface_type", request.interface_type)
+      .fieldOrQuoted("interface_type", request.interface_type)
       .fieldQuoted("error", exc.what())
       .warnThrottle(*clock_, kLogThrottle);
 
@@ -196,7 +196,7 @@ void RosTopicPublisher::publish(const std::string & requester_identity, const Ro
     }
   } catch (const std::exception & exc) {
     LogEvent(kLogger, "topic_publish_request_failed")
-      .fieldOr("topic", topic)
+      .fieldOrQuoted("topic", topic)
       .fieldOr("requester_identity", requester_identity)
       .fieldOr("interface_type", type)
       .fieldQuoted("error", exc.what())
