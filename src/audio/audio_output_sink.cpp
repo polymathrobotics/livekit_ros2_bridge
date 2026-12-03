@@ -147,7 +147,7 @@ bool AudioOutputSink::bind(std::uint64_t reader_id, int sample_rate, int num_cha
       startPipelineLocked();
     } catch (const std::exception & exception) {
       // Keep the claim; the owner's frames retry the start (see push()).
-      LogEvent(kLogger, "audio_out_sink_start_failed").fieldQuoted("error", exception.what()).warn();
+      LogEvent(kLogger, "audio_out_sink_start_failed").fieldOrQuoted("error", exception.what()).warn();
       stopPipelineLocked();
     }
   }
@@ -299,7 +299,7 @@ void AudioOutputSink::restartPipeline()
   } catch (const std::exception & exception) {
     // No retry cap; restarts continue only while frames arrive.
     LogEvent(kLogger, "audio_out_sink_restart_failed")
-      .fieldQuoted("error", exception.what())
+      .fieldOrQuoted("error", exception.what())
       .warnThrottle(log_clock_, kRestartFailureLogThrottle);
   }
 }
