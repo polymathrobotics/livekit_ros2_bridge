@@ -46,7 +46,7 @@ namespace
 
 constexpr std::size_t kSubscriptionDepth = 2U;
 constexpr auto kLogThrottle = std::chrono::seconds(5);
-const auto kLogger = rclcpp::get_logger("data_track_publisher");
+const auto kLogger = rclcpp::get_logger("livekit_ros2_bridge.data_track_publisher");
 
 std::string makeTrackName(const std::string & ros_topic)
 {

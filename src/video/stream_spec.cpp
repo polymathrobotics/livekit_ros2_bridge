@@ -38,7 +38,7 @@ constexpr char kRosTopicKeyPrefix[] = "topic";
 constexpr char kOtherVideoKeyPrefix[] = "other_video";
 constexpr char kRosTopicTrackPrefix[] = "lkros.video.";
 constexpr char kOtherTrackPrefix[] = "lkros.video.other.";
-const auto kLogger = rclcpp::get_logger("video_stream_spec");
+const auto kLogger = rclcpp::get_logger("livekit_ros2_bridge.video_stream_spec");
 
 // ROS-topic track names retain the lossy legacy mapping; stream_key carries exact identity.
 std::string makeRosTopicTrackSuffix(std::string_view topic)
