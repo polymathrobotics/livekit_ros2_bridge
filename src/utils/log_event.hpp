@@ -109,12 +109,7 @@ public:
           message_ << "\\t";
           break;
         default:
-          if (static_cast<unsigned char>(character) < 0x20U) {
-            // Other control characters would corrupt single-line log parsing.
-            message_ << "\\x" << std::hex << static_cast<int>(character) << std::dec;
-          } else {
-            message_ << character;
-          }
+          appendQuotedCharacter(character);
           break;
       }
     }
@@ -444,6 +439,20 @@ public:
   }
 
 private:
+  // Control characters (below 0x20, plus DEL) would corrupt single-line log parsing, so they
+  // are written as a fixed two-digit \xNN escape. Bytes of 0x80 and above, i.e. non-ASCII UTF-8,
+  // pass through unchanged so international text stays readable.
+  void appendQuotedCharacter(char character)
+  {
+    constexpr char kHexDigits[] = "0123456789abcdef";
+    const auto byte = static_cast<unsigned char>(character);
+    if (byte >= 0x20U && byte != 0x7FU) {
+      message_ << character;
+      return;
+    }
+    message_ << "\\x" << kHexDigits[byte >> 4U] << kHexDigits[byte & 0x0FU];
+  }
+
   rclcpp::Logger logger_;
   std::ostringstream message_;
 };
