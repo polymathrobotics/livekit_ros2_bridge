@@ -121,11 +121,43 @@ TEST(LogEventTest, FieldQuotedEscapesClientControlledStrings)
     "event=sample_event value=\"a b=c\\nd \\\"quoted\\\" \\\\ back\\ttab\" empty=\"\" plain=\"ok\"");
 }
 
-TEST(LogEventTest, FieldQuotedEscapesControlCharacters)
+TEST(LogEventTest, FieldQuotedEscapesHostileBytesAndKeepsNonAsciiRaw)
 {
-  EXPECT_EQ(
-    LogEvent(rclcpp::get_logger("log_event_test"), "sample_event").fieldQuoted("value", std::string("a\x01b")).str(),
-    "event=sample_event value=\"a\\x1b\"");
+  struct Case
+  {
+    std::string_view name;
+    std::string_view input;
+    std::string_view expected_value;
+  };
+
+  // Hex escapes are two fixed digits, so a control byte followed by a hex-digit letter stays
+  // distinct from the byte that letters would spell (0x01 then 'b' is not ESC, 0x1b).
+  const Case cases[] = {
+    {"carriage_return", "a\rb", "a\\rb"},
+    {"tab", "a\tb", "a\\tb"},
+    {"control_before_hex_digit",
+     "a\x01"
+     "b",
+     "a\\x01b"},
+    {"escape",
+     "a\x1b"
+     "b",
+     "a\\x1bb"},
+    {"delete",
+     "a\x7f"
+     "b",
+     "a\\x7fb"},
+    {"embedded_nul", std::string_view("a\0b", 3), "a\\x00b"},
+    {"non_ascii_utf8", "caf\xc3\xa9 \xe2\x9c\x93", "caf\xc3\xa9 \xe2\x9c\x93"},
+  };
+
+  for (const auto & test_case : cases) {
+    SCOPED_TRACE(std::string(test_case.name));
+    const auto message =
+      LogEvent(rclcpp::get_logger("log_event_test"), "sample_event").fieldQuoted("value", test_case.input).str();
+    EXPECT_EQ(message, "event=sample_event value=\"" + std::string(test_case.expected_value) + "\"");
+    EXPECT_EQ(message.find('\n'), std::string::npos);
+  }
 }
 
 TEST(LogEventTest, FieldOrQuotedKeepsEmptyStringDistinctFromMissing)
