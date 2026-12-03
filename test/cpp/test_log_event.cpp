@@ -35,6 +35,16 @@ enum class SampleLogEnum
   SECOND_VALUE,
 };
 
+// Exception whose what() returns a null pointer, which std::exception permits in practice.
+class NullWhatException : public std::exception
+{
+public:
+  const char * what() const noexcept override
+  {
+    return nullptr;
+  }
+};
+
 }  // namespace
 
 TEST(LogEventTest, BuildsStructuredMessageWithFallbacksInFieldOrder)
@@ -150,6 +160,29 @@ TEST(LogEventTest, FieldOrQuotedQuotesFreeTextAndFallsBackWhenEmpty)
     "empty_view=<missing>");
 }
 
+TEST(LogEventTest, QuotedFieldsAcceptLiteralsAndCStringsIncludingNull)
+{
+  const char * const present_cstr = "has space";
+  const char * const empty_cstr = "";
+  const char * const null_cstr = nullptr;
+
+  EXPECT_EQ(
+    LogEvent(rclcpp::get_logger("log_event_test"), "sample_event")
+      .fieldQuoted("literal", "a b")
+      .fieldQuoted("present", present_cstr)
+      .fieldQuoted("empty", empty_cstr)
+      .fieldQuoted("null", null_cstr)
+      .fieldOrQuoted("or_literal", "a b")
+      .fieldOrQuoted("or_present", present_cstr)
+      .fieldOrQuoted("or_empty", empty_cstr, "<missing>")
+      .fieldOrQuoted("or_null", null_cstr, "<missing>")
+      .fieldOrQuoted("or_nullptr", nullptr)
+      .str(),
+    "event=sample_event literal=\"a b\" present=\"has space\" empty=\"\" null=<null> "
+    "or_literal=\"a b\" or_present=\"has space\" or_empty=<missing> or_null=<missing> "
+    "or_nullptr=<unknown>");
+}
+
 TEST(LogEventTest, UsesMagicEnumNamesForEnumFields)
 {
   const std::optional<SampleLogEnum> missing_value;
@@ -168,8 +201,12 @@ TEST(LogEventTest, FieldExceptionQuotesMessagesAndKeepsFallbacksPlain)
 {
   const auto exception = std::make_exception_ptr(std::runtime_error("invalid JSON at \"x\"\nline"));
   const auto non_std_exception = std::make_exception_ptr(7);
+  const auto null_what_exception = std::make_exception_ptr(NullWhatException());
   const std::exception_ptr missing_exception;
 
+  EXPECT_EQ(
+    LogEvent(rclcpp::get_logger("log_event_test"), "sample_event").fieldException("error", null_what_exception).str(),
+    "event=sample_event error=<null>");
   EXPECT_EQ(
     LogEvent(rclcpp::get_logger("log_event_test"), "sample_event").fieldException("error", exception).str(),
     "event=sample_event error=\"invalid JSON at \\\"x\\\"\\nline\"");

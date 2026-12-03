@@ -41,8 +41,11 @@ constexpr std::string_view kUnknownFieldValue = "<unknown>";
 constexpr std::string_view kUnknownExceptionValue = "unknown_exception";
 
 // Builds event=<name> plus ordered key=value fields; keys and values must be log-parser-safe.
-// Client-controlled string values must go through fieldQuoted, which quotes and escapes them
-// so they cannot break key=value parsing or inject additional log lines.
+// Free-text values (exception and library error text, client-supplied topic names, interface
+// types and session ids) go through fieldQuoted/fieldOrQuoted, which quote and escape them so
+// they cannot break key=value parsing or inject additional log lines. Identifiers such as
+// participant identities, track sids and request ids are currently logged bare with
+// field/fieldOr, so they are only as safe as the code that produces them.
 class LogEvent
 {
 public:
@@ -84,7 +87,7 @@ public:
   }
 
   // Quotes and escapes a string value so key=value log parsing stays intact regardless of
-  // the string's contents. Use for any value built from client-controlled input.
+  // the string's contents. Use for free text such as error messages and client-supplied names.
   LogEvent & fieldQuoted(std::string_view key, std::string_view value) &
   {
     message_ << " " << key << "=\"";
@@ -120,6 +123,23 @@ public:
   }
 
   LogEvent && fieldQuoted(std::string_view key, std::string_view value) &&
+  {
+    static_cast<LogEvent &>(*this).fieldQuoted(key, value);
+    return std::move(*this);
+  }
+
+  // A null pointer cannot become a std::string_view, so it renders the unquoted `<null>`
+  // like field(const char *). This overload also keeps string literals unambiguous.
+  LogEvent & fieldQuoted(std::string_view key, const char * value) &
+  {
+    if (value == nullptr) {
+      message_ << " " << key << "=<null>";
+      return *this;
+    }
+    return fieldQuoted(key, std::string_view(value));
+  }
+
+  LogEvent && fieldQuoted(std::string_view key, const char * value) &&
   {
     static_cast<LogEvent &>(*this).fieldQuoted(key, value);
     return std::move(*this);
@@ -279,8 +299,8 @@ public:
     return std::move(*this);
   }
 
-  // Needed beside the string_view overloads: a std::string argument would otherwise be
-  // ambiguous with the std::optional<std::string> overload below.
+  // A std::string argument would otherwise be ambiguous between the std::string_view overload
+  // above and the std::optional<std::string> overload below.
   LogEvent & fieldOrQuoted(
     std::string_view key, const std::string & value, std::string_view fallback = kUnknownFieldValue) &
   {
@@ -291,6 +311,23 @@ public:
     std::string_view key, const std::string & value, std::string_view fallback = kUnknownFieldValue) &&
   {
     static_cast<LogEvent &>(*this).fieldOrQuoted(key, std::string_view(value), fallback);
+    return std::move(*this);
+  }
+
+  // String literals, const char * and nullptr resolve here instead of being ambiguous between
+  // the overloads above and below; a null or empty pointer renders the unquoted fallback.
+  LogEvent & fieldOrQuoted(std::string_view key, const char * value, std::string_view fallback = kUnknownFieldValue) &
+  {
+    if (value == nullptr) {
+      message_ << " " << key << "=" << fallback;
+      return *this;
+    }
+    return fieldOrQuoted(key, std::string_view(value), fallback);
+  }
+
+  LogEvent && fieldOrQuoted(std::string_view key, const char * value, std::string_view fallback = kUnknownFieldValue) &&
+  {
+    static_cast<LogEvent &>(*this).fieldOrQuoted(key, value, fallback);
     return std::move(*this);
   }
 
