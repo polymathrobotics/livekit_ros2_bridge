@@ -35,12 +35,13 @@ ROS logging configuration, for example `RCUTILS_CONSOLE_OUTPUT_FORMAT`.
 
 ### Quoting
 
-Free text from exceptions and libraries, and a few other strings, are quoted and escaped. They appear
-as `key="…"` in the [events table](#events):
+Free text from exceptions and libraries, and strings that a client can send, are quoted and
+escaped, so they cannot break `key=value` parsing or add lines to the log. They appear as `key="…"`
+in the [events table](#events):
 
 - `error` on every event that has it. It holds the text of an exception, SDK error or library error.
   If the exception is not a `std::exception`, the value is the plain word `unknown_exception`
-  instead.
+  instead, without quotes.
 - `reason` on `audio_out_sink_restart_scheduled`, `audio_stream_pipeline_recovery_scheduled`,
   `video_stream_pipeline_recovery_scheduled` and `video_stream_pipeline_recovery_disabled`, where
   it carries the text of a pipeline failure. Every other `reason` is a fixed word and is bare.
@@ -48,25 +49,41 @@ as `key="…"` in the [events table](#events):
   and `remote_track_unpublished`
 - `kind` and `name` on `unsupported_heartbeat_kind`
 - `hint` and `offered_caps`
+- `topic` on `livekit_packet_dropped`, `topic_publish_request_rejected` and
+  `topic_publish_request_failed`
+- `interface_type` on `topic_publish_request_rejected`, `service_call_failed` and
+  `service_call_rejected`
+- `service` on `rpc_request_failed`, `rpc_request_rejected`, `service_call_failed` and
+  `service_call_rejected`
+- `resource` on `rpc_request_rejected`
+- `session_id` on `heartbeat_dropped`, `heartbeat_client_session_conflict` and
+  `subscription_status_publish_failed`
 
 Inside the quotes, `\`, `"`, newline, carriage return and tab become `\\`, `\"`, `\n`, `\r` and
-`\t`, and any other control character below 0x20 becomes `\x` followed by its hexadecimal value.
+`\t`. Every other control character below 0x20, and DEL (0x7f), becomes `\x` followed by exactly two
+lowercase hexadecimal digits, such as `\x01` or `\x7f`. Bytes of non-ASCII UTF-8 text pass through
+unchanged.
 
 Every other value is bare: it is written as is, without quotes or escaping. That includes
-identifiers that come from clients or the ROS graph, such as `requester_identity`,
-`participant_identity`, `topic`, `service`, `resource`, `session_id`, `request_id` and `stream_key`,
-so a bare value can contain spaces.
+identities and ids, such as `requester_identity`, `participant_identity`, `destination_identity`,
+`existing_requester_identity`, `request_id`, `track_sid` and `stream_key`. A bare value can contain
+spaces. The same key can be quoted on one event and bare on another. For example `topic` is bare on
+`byte_stream_send_failed` and the video stream events, `resource` is bare on every event except
+`rpc_request_rejected`, and `service` and `interface_type` are bare on `service_response_dropped`.
+The events table shows which.
 
 ### Fallback values
 
-A few fields have a stand-in for a missing value, and it is always written bare:
+A few fields have a stand-in for a missing value. A fallback is always written bare, without quotes:
 
 - `<unknown>` is written when a value that is normally present is empty or unavailable, for
-  example an empty `request_id`, `requester_identity` or `track_sid`. Some quoted fields use it too:
-  an empty `error` or `reason` is written as `<unknown>` on the events that provide the fallback,
-  and as `""` on the others.
+  example an empty `request_id`, `requester_identity` or `track_sid`. Some quoted fields use it
+  too: an empty `error`, `reason`, `topic`, `interface_type`, `service` or `resource` is written as
+  `<unknown>` on the events that provide the fallback, and as `""` (an empty quoted value) on the
+  others.
 - `<absent>` is written for `session_id`, and for the quoted `name` of `unsupported_heartbeat_kind`,
-  when the client did not send one
+  when the client did not send one. A `session_id` or `name` that was sent but is empty is not
+  absent: it is written as `""`.
 - `<null>` is written for a null C string
 
 ## Loggers
@@ -196,10 +213,10 @@ says which case is which.
 | `executor_task_failed` | error | `ros_executor_queue` | `error="…"` |  | A queued ROS task threw. |
 | `executor_task_rejected` | warn | `ros_executor_queue` | `reason`, `count`? | 5 s, `count` if above 1 | Work was submitted to the ROS executor queue after shutdown and rejected (`reason=shutdown`). |
 | `executor_wake_failed` | error | `ros_executor_queue` | `error="…"` |  | Waking the ROS executor queue threw; the queue shuts down. |
-| `heartbeat_client_session_conflict` | warn | `subscription_lease_manager` | `requester_identity`, `session_id`, `existing_requester_identity`, `count` | 5 s, `count` | A heartbeat reused a `session_id` that is already leased to a different requester; the heartbeat is ignored. |
-| `heartbeat_dropped` | warn | `subscription_lease_manager` | `reason`, `session_id`, `count`? | 5 s, `count` if above 1 | A heartbeat without a requester identity could not be tied to a live client session and was dropped. |
+| `heartbeat_client_session_conflict` | warn | `subscription_lease_manager` | `requester_identity`, `session_id="…"`, `existing_requester_identity`, `count` | 5 s, `count` | A heartbeat reused a `session_id` that is already leased to a different requester; the heartbeat is ignored. |
+| `heartbeat_dropped` | warn | `subscription_lease_manager` | `reason`, `session_id="…"`, `count`? | 5 s, `count` if above 1 | A heartbeat without a requester identity could not be tied to a live client session and was dropped. |
 | `livekit_initialize_failed` | error | `room_connection` |  |  | Initializing the LiveKit SDK failed; the bridge does not connect. |
-| `livekit_packet_dropped` | warn | `(node)` | `reason`, `topic`, `requester_identity`, `count`? | 5 s, `count` if above 1 | A data packet arrived on an unsupported topic (`reason=unsupported_topic`). |
+| `livekit_packet_dropped` | warn | `(node)` | `reason`, `topic="…"`, `requester_identity`, `count`? | 5 s, `count` if above 1 | A data packet arrived on an unsupported topic (`reason=unsupported_topic`). |
 | `livekit_packet_rejected` | warn | `ros_topic_publisher`, `subscription_lease_manager` | `reason`, `count`?, `requester_identity`?, `request_field`?, `error="…"`? | 5 s, `count` if above 1 | A data packet was rejected. `reason` is `missing_requester_identity` or `invalid_publish_request` (publish topic) or `invalid_heartbeat` (heartbeat topic). |
 | `node_config_load_failed` | error | `runtime_config` | `stage`, `error="…"` |  | Loading the node's parameters failed at `stage`; the exception is rethrown and the node does not start. |
 | `node_shutdown_start` | info | `(node)` |  |  | The runtime began shutting down. |
@@ -219,10 +236,10 @@ says which case is which.
 | `room_sid_changed` | info | `room_connection` | `room_sid` |  | The room's SID changed while connected. |
 | `rpc_method_registration_failed` | error | `room_connection` | `method`, `error="…"` |  | Registering an RPC method with LiveKit threw. |
 | `rpc_method_unregistration_failed` | error | `room_connection` | `method`, `error="…"` |  | Unregistering an RPC method threw. |
-| `rpc_request_failed` | error | `room_connection`, `rpc_router` | `method`, `request_id`, `requester_identity`, `error="…"`, `service`? |  | An RPC handler failed with an exception that is not a request validation error; the client receives an internal error. |
-| `rpc_request_rejected` | warn | `rpc_router` | `method`, `request_id`, `requester_identity`, `reason`, `service`?, `resource`?, `request_field`?, `error="…"`? |  | An RPC request was refused. `reason` is `unauthorized` (no caller identity), `forbidden` (access policy; `service` or `resource` is set), or `invalid_request` (validation; `request_field` names the offending field when known). |
-| `service_call_failed` | error | `ros_service_caller` | `reason`, `service`, `interface_type`, `requester_identity`, `error="…"` |  | Starting a service call failed after it was accepted (`reason=start_failed`). |
-| `service_call_rejected` | warn | `ros_service_caller` | `reason`, `service`, `interface_type`, `requester_identity`, `error="…"`? |  | A service call was refused. `reason` is `shutdown`, `missing_requester_identity`, `interface_type_resolution_failed` (carries `error`), or `requester_inflight_limit_reached`. |
+| `rpc_request_failed` | error | `room_connection`, `rpc_router` | `method`, `request_id`, `requester_identity`, `error="…"`, `service="…"`? |  | An RPC handler failed with an exception that is not a request validation error; the client receives an internal error. |
+| `rpc_request_rejected` | warn | `rpc_router` | `method`, `request_id`, `requester_identity`, `reason`, `service="…"`?, `resource="…"`?, `request_field`?, `error="…"`? |  | An RPC request was refused. `reason` is `unauthorized` (no caller identity), `forbidden` (access policy; `service` or `resource` is set), or `invalid_request` (validation; `request_field` names the offending field when known). |
+| `service_call_failed` | error | `ros_service_caller` | `reason`, `service="…"`, `interface_type="…"`, `requester_identity`, `error="…"` |  | Starting a service call failed after it was accepted (`reason=start_failed`). |
+| `service_call_rejected` | warn | `ros_service_caller` | `reason`, `service="…"`, `interface_type="…"`, `requester_identity`, `error="…"`? |  | A service call was refused. `reason` is `shutdown`, `missing_requester_identity`, `interface_type_resolution_failed` (carries `error`), or `requester_inflight_limit_reached`. |
 | `service_calls_settled` | info / warn | `ros_service_caller` | `reason`, `count`, `requester_identity`? |  | Pending service calls were failed in bulk. `reason=timeout` is logged at warn; `requester_disconnected` (with `requester_identity`) and `shutdown` at info. `count` is the number of calls. |
 | `service_response_dropped` | warn | `ros_service_caller` | `reason`, `service`, `interface_type`, `count` | 5 s, `count` | A service response arrived with no matching pending call (`reason=late_or_unknown_pending_call`). |
 | `subscription_create_failed` | warn | `subscription_lease_manager` | `resource`, `kind`, `requester_identity`, `error="…"` |  | Creating a subscription for a requester's demand threw. |
@@ -231,9 +248,9 @@ says which case is which.
 | `subscription_qos_resolved` | info | `data_track_publisher`, `ros_video_stream` | `resource`, `interface_type`, `publisher_count`, `source`, `reliability`, `durability`, `mixed_reliability`?, `mixed_durability`?, `override_id`? |  | A ROS topic subscription used a QoS other than the default fallback, or publishers disagreed on reliability or durability. Fired by the data-track and video ROS-topic paths. |
 | `subscription_registry_shutdown_begin` | info | `subscription_lease_manager` | `subscription_count` |  | The subscription registry began shutting down with subscriptions still active. |
 | `subscription_renew_failed` | warn | `subscription_lease_manager` | `resource`, `kind`, `requester_identity`, `error="…"` |  | Renewing a requester's lease on an existing subscription threw. |
-| `subscription_status_publish_failed` | warn | `subscription_lease_manager` | `requester_identity`, `session_id`, `error="…"`, `count`? | 5 s, `count` if above 1 | Sending a `lkros.status` packet to a requester failed. |
-| `topic_publish_request_failed` | error | `ros_topic_publisher` | `topic`, `requester_identity`, `interface_type`, `error="…"` |  | A validated and authorized topic publish threw while creating the publisher or publishing. |
-| `topic_publish_request_rejected` | warn | `ros_topic_publisher` | `reason`, `topic`, `requester_identity`, `error="…"`?, `count`?, `max_topics`?, `interface_type`? | 5 s, `count` if above 1 | A topic publish request was refused. `reason` is `invalid_request`, `forbidden`, or `publisher_cache_full` (with `max_topics`). |
+| `subscription_status_publish_failed` | warn | `subscription_lease_manager` | `requester_identity`, `session_id="…"`, `error="…"`, `count`? | 5 s, `count` if above 1 | Sending a `lkros.status` packet to a requester failed. |
+| `topic_publish_request_failed` | error | `ros_topic_publisher` | `topic="…"`, `requester_identity`, `interface_type`, `error="…"` |  | A validated and authorized topic publish threw while creating the publisher or publishing. |
+| `topic_publish_request_rejected` | warn | `ros_topic_publisher` | `reason`, `topic="…"`, `requester_identity`, `error="…"`?, `count`?, `max_topics`?, `interface_type="…"`? | 5 s, `count` if above 1 | A topic publish request was refused. `reason` is `invalid_request`, `forbidden`, or `publisher_cache_full` (with `max_topics`). |
 | `topic_publisher_state_changed` | info | `ros_topic_publisher` | `reason`, `cached_publishers` |  | The topic publisher cache was cleared at shutdown (`reason=shutdown`) with `cached_publishers` entries. |
 | `unsupported_heartbeat_kind` | warn | `subscription_lease_manager` | `kind="…"`, `name="…"`, `requester_identity`, `count`? | 5 s, `count` if above 1 | A heartbeat named a subscription kind the bridge does not support. |
 | `video_pipeline_callback_failed` | error | `gstreamer_video_pipeline` | `callback`, `error="…"` |  | A GStreamer callback of a video stream pipeline threw; the exception was contained. |
