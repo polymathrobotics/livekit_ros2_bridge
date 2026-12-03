@@ -34,7 +34,6 @@ namespace
 
 const auto kLogger = rclcpp::get_logger("livekit_ros2_bridge.audio_out_sink");
 constexpr auto kRestartDelay = std::chrono::milliseconds(250);
-constexpr auto kRestartFailureLogThrottle = std::chrono::seconds(5);
 
 void disableSyncIfSink(GstElement * element)
 {
@@ -147,7 +146,7 @@ bool AudioOutputSink::bind(std::uint64_t reader_id, int sample_rate, int num_cha
       startPipelineLocked();
     } catch (const std::exception & exception) {
       // Keep the claim; the owner's frames retry the start (see push()).
-      LogEvent(kLogger, "audio_out_sink_start_failed").fieldOr("error", exception.what()).warn();
+      LogEvent(kLogger, "audio_out_sink_start_failed").fieldOrQuoted("error", exception.what()).warn();
       stopPipelineLocked();
     }
   }
@@ -272,7 +271,7 @@ void AudioOutputSink::onBusMessage(GstMessage * message)
   }
 
   LogEvent(kLogger, "audio_out_sink_restart_scheduled")
-    .fieldOr("reason", reason)
+    .fieldOrQuoted("reason", reason)
     .field("restart_delay_ms", kRestartDelay.count())
     .warn();
 }
@@ -298,9 +297,15 @@ void AudioOutputSink::restartPipeline()
     startPipelineLocked();
   } catch (const std::exception & exception) {
     // No retry cap; restarts continue only while frames arrive.
+    const std::size_t pending = restart_failure_log_throttle_.record();
+    if (pending == 0U) {
+      return;
+    }
+
     LogEvent(kLogger, "audio_out_sink_restart_failed")
-      .fieldOr("error", exception.what())
-      .warnThrottle(log_clock_, kRestartFailureLogThrottle);
+      .fieldOrQuoted("error", exception.what())
+      .fieldIf(pending > 1U, "count", pending)
+      .warn();
   }
 }
 

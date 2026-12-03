@@ -38,6 +38,7 @@
 #include "sensor_msgs/msg/image.hpp"
 #include "support/fake_room_connection.hpp"
 #include "support/ros_test_support.hpp"
+#include "support/scoped_log_capture.hpp"
 
 namespace livekit_ros2_bridge
 {
@@ -169,7 +170,6 @@ SubscriptionLeaseManager makeLeaseManager(
     node.get_node_parameters_interface(),
     node.get_node_topics_interface(),
     node.get_node_graph_interface(),
-    node.get_clock(),
     session,
     std::move(access_policy),
     nullptr,
@@ -444,6 +444,19 @@ TEST_F(SubscriptionLeaseManagerHeartbeatTest, InvalidHeartbeatPayloadIsDroppedWi
 
   EXPECT_EQ(state_->publish_data_call_count, 0);
   EXPECT_TRUE(state_->published_data_track_names.empty());
+}
+
+TEST_F(SubscriptionLeaseManagerHeartbeatTest, LogsHostileSessionIdAsQuotedSingleLineValue)
+{
+  auto manager = makeManager(access_policy_);
+  const auto bind_heartbeat = makeHeartbeat({}, std::string("bad\"id\nx"));
+  sendHeartbeat(manager, *state_, "requester-1", bind_heartbeat);
+
+  test_support::ScopedLogCapture logs;
+  sendHeartbeat(manager, *state_, "requester-2", bind_heartbeat);
+
+  EXPECT_EQ(logs.countLines({"event=heartbeat_client_session_conflict", " session_id=\"bad\\\"id\\nx\""}), 1U);
+  EXPECT_EQ(logs.countLines({"bad\"id"}), 0U);
 }
 
 TEST_F(SubscriptionLeaseManagerHeartbeatTest, UnsupportedKindEntryIsAnsweredWithRemainingTargetsHandled)

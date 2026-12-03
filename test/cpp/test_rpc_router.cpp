@@ -193,7 +193,7 @@ class RpcRouterHarness
 public:
   explicit RpcRouterHarness(const AccessPolicy & policy = AccessPolicy(), CapabilityFeatures features = {})
   : node(std::make_shared<rclcpp::Node>(nextNodeName("rpc_router_test_node")))
-  , queue(RosExecutorQueue::NodeInterfaces(*node), node->get_clock())
+  , queue(RosExecutorQueue::NodeInterfaces(*node))
   , caller(node->get_node_base_interface(), node->get_node_graph_interface(), node->get_node_waitables_interface())
   // The lease manager owns the per-topic cache; it allows all subscribes so a test can populate the
   // cache regardless of the router's (separately supplied) access policy.
@@ -201,7 +201,6 @@ public:
       node->get_node_parameters_interface(),
       node->get_node_topics_interface(),
       node->get_node_graph_interface(),
-      node->get_clock(),
       connection,
       makeSubscribePolicy({"*"}))
   , router(node->get_node_graph_interface(), policy, queue, caller, lease_manager, std::move(features))
@@ -392,7 +391,7 @@ TEST_F(RpcRouterTest, ResourceListRpcsMapNonPositiveLimitToInvalidRequest)
 TEST_F(RpcRouterTest, RegisterRpcsIsBestEffortAndUnregistersAllEntrypoints)
 {
   auto node = std::make_shared<rclcpp::Node>(nextNodeName("rpc_router_registration_node"));
-  RosExecutorQueue queue(RosExecutorQueue::NodeInterfaces(*node), node->get_clock());
+  RosExecutorQueue queue{RosExecutorQueue::NodeInterfaces(*node)};
   RosServiceCaller caller(
     node->get_node_base_interface(), node->get_node_graph_interface(), node->get_node_waitables_interface());
   FakeRoomConnection connection;
@@ -401,7 +400,6 @@ TEST_F(RpcRouterTest, RegisterRpcsIsBestEffortAndUnregistersAllEntrypoints)
     node->get_node_parameters_interface(),
     node->get_node_topics_interface(),
     node->get_node_graph_interface(),
-    node->get_clock(),
     connection,
     makeSubscribePolicy({"*"}));
 

@@ -113,7 +113,7 @@ void GStreamerStream::onPipelineFailure(
 
   LogEvent event(kLogger, "video_stream_pipeline_recovery_scheduled");
   event.field("stream_key", spec_.stream_key)
-    .field("reason", reason)
+    .fieldQuoted("reason", reason)
     .field("restart_delay_ms", kRestartDelay.count())
     .field("count", pending);
   if (caps_mismatch) {

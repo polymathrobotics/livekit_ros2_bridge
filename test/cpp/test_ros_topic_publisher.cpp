@@ -177,7 +177,6 @@ public:
     return RosTopicPublisher(
       publisher_node_->get_node_topics_interface(),
       publisher_node_->get_node_graph_interface(),
-      publisher_node_->get_clock(),
       std::move(access_policy));
   }
 
@@ -186,7 +185,6 @@ public:
     return RosTopicPublisher(
       publisher_node_->get_node_topics_interface(),
       publisher_node_->get_node_graph_interface(),
-      publisher_node_->get_clock(),
       std::move(access_policy),
       max_topics);
   }

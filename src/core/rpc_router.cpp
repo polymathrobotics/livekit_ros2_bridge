@@ -81,9 +81,9 @@ constexpr std::array<const char *, 6> kMethods{
   }
 
   if (service) {
-    event.fieldOr("service", *service);
+    event.fieldOrQuoted("service", *service);
   }
-  event.field("error", exc.what());
+  event.fieldQuoted("error", exc.what());
 
   if (internal) {
     event.error();
@@ -234,7 +234,7 @@ std::optional<std::string> RpcRouter::callService(const livekit::RpcInvocationDa
         .fieldOr("request_id", invocation.request_id)
         .fieldOr("requester_identity", invocation.caller_identity)
         .field("reason", "forbidden")
-        .fieldOr("service", request.name)
+        .fieldOrQuoted("service", request.name)
         .warn();
       throw livekit::RpcError(protocol::kForbiddenRpcCode, "ROS service '" + request.name + "' not permitted.");
     }
@@ -312,7 +312,7 @@ std::optional<std::string> RpcRouter::requestEchoOnce(const livekit::RpcInvocati
         .fieldOr("request_id", invocation.request_id)
         .fieldOr("requester_identity", invocation.caller_identity)
         .field("reason", "forbidden")
-        .fieldOr("resource", request.name)
+        .fieldOrQuoted("resource", request.name)
         .warn();
       throw livekit::RpcError(protocol::kForbiddenRpcCode, "ROS topic '" + request.name + "' not permitted.");
     }

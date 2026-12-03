@@ -16,10 +16,17 @@
 
 #include <chrono>
 #include <cstddef>
+#include <mutex>
 
 namespace livekit_ros2_bridge
 {
 
+// Rate limits a repeated log event and counts the occurrences folded into each emitted line.
+// Thread-safe, so one instance can serve a call site reached from several threads (SDK callbacks,
+// executor-queue submitters). Not copyable or movable; use reset() to start over.
+//
+// The interval is measured on the steady (wall) clock, not the ROS clock: rate limiting a log must keep
+// working when use_sim_time is set and /clock is stalled or jumps.
 class EventThrottle
 {
 public:
@@ -30,8 +37,9 @@ public:
   // Returns the pending count on the first call and after each interval; otherwise returns 0.
   std::size_t record()
   {
-    ++pending_;
     const auto now = std::chrono::steady_clock::now();
+    const std::lock_guard<std::mutex> lock(mutex_);
+    ++pending_;
     if (next_allowed_at_ == TimePoint{} || now >= next_allowed_at_) {
       const std::size_t pending = pending_;
       pending_ = 0U;
@@ -41,10 +49,19 @@ public:
     return 0U;
   }
 
+  // Forgets pending occurrences and the interval, so the next record() emits immediately.
+  void reset()
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    pending_ = 0U;
+    next_allowed_at_ = TimePoint{};
+  }
+
 private:
   using TimePoint = std::chrono::steady_clock::time_point;
 
-  std::chrono::steady_clock::duration interval_;
+  const std::chrono::steady_clock::duration interval_;
+  std::mutex mutex_;
   std::size_t pending_ = 0U;
   TimePoint next_allowed_at_{};
 };

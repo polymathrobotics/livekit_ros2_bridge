@@ -211,7 +211,7 @@ void AudioOutputManager::onRemoteTrackSubscriptionFailed(const RemoteTrackSubscr
   LogEvent(kLogger, "audio_out_subscription_failed")
     .fieldOr("participant_identity", event.participant_identity)
     .fieldOr("track_sid", event.track_sid)
-    .fieldOr("error", event.error)
+    .fieldOrQuoted("error", event.error)
     .warn();
 
   stopReader(event.track_sid, "subscription_failed");

@@ -17,13 +17,14 @@
 #include <gst/gst.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <mutex>
 #include <string>
 
-#include "rclcpp/clock.hpp"
+#include "utils/event_throttle.hpp"
 #include "utils/gstreamer_resources.hpp"
 #include "utils/pipeline_failure_handler.hpp"
 
@@ -121,6 +122,8 @@ public:
   std::size_t pipelineStartAttempts() const;
 
 private:
+  static constexpr auto kRestartFailureLogThrottle = std::chrono::seconds(5);
+
   void startPipelineLocked();
   void stopPipelineLocked();
   void restartPipeline();
@@ -133,8 +136,9 @@ private:
   // schedule) must stay lock-free against this mutex: the sync bus handler can
   // fire from inside startPipelineLocked() while a caller holds it.
   std::mutex mutex_;
-  // Throttles the ~4/s restart-failure log while the device is gone.
-  rclcpp::Clock log_clock_{RCL_STEADY_TIME};
+  // Throttles the ~4/s restart-failure log while the device is gone. Only restartPipeline() touches it,
+  // under mutex_.
+  EventThrottle restart_failure_log_throttle_{kRestartFailureLogThrottle};
   utils::GstElementPtr pipeline_;
   utils::GstElementPtr appsrc_element_;
   int caps_rate_ = 0;

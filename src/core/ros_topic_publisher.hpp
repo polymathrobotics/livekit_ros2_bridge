@@ -15,6 +15,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -25,10 +26,10 @@
 
 #include "core/access_policy.hpp"
 #include "protocol/topic_publish.hpp"
-#include "rclcpp/clock.hpp"
 #include "rclcpp/generic_publisher.hpp"
 #include "rclcpp/node_interfaces/node_graph_interface.hpp"
 #include "rclcpp/node_interfaces/node_topics_interface.hpp"
+#include "utils/event_throttle.hpp"
 
 namespace livekit_ros2_bridge
 {
@@ -39,12 +40,10 @@ public:
   RosTopicPublisher(
     rclcpp::node_interfaces::NodeTopicsInterface::SharedPtr topics,
     rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
-    rclcpp::Clock::SharedPtr clock,
     AccessPolicy policy);
   RosTopicPublisher(
     rclcpp::node_interfaces::NodeTopicsInterface::SharedPtr topics,
     rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
-    rclcpp::Clock::SharedPtr clock,
     AccessPolicy policy,
     std::size_t max_topics);
   ~RosTopicPublisher();
@@ -66,9 +65,10 @@ private:
     std::shared_ptr<rclcpp::GenericPublisher> publisher;
   };
 
+  static constexpr auto kLogThrottle = std::chrono::seconds(5);
+
   rclcpp::node_interfaces::NodeTopicsInterface::SharedPtr topics_;
   rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph_;
-  rclcpp::Clock::SharedPtr clock_;
   AccessPolicy policy_;
   std::atomic<bool> is_shutdown_{false};
   std::size_t max_topics_;
@@ -76,6 +76,15 @@ private:
   std::mutex mutex_;
   // shared_ptr lets an in-flight publish finish after shutdown() clears the map.
   std::unordered_map<std::string, Entry> publishers_;
+
+  // One throttle per rejection site, so a repeated reason is counted on its own and never hides another.
+  // Sites run on the ROS executor through RosExecutorQueue; EventThrottle is thread-safe regardless.
+  EventThrottle missing_requester_identity_throttle_{kLogThrottle};
+  EventThrottle invalid_publish_request_throttle_{kLogThrottle};
+  EventThrottle unresolvable_topic_throttle_{kLogThrottle};
+  EventThrottle forbidden_throttle_{kLogThrottle};
+  EventThrottle cache_full_throttle_{kLogThrottle};
+  EventThrottle invalid_request_throttle_{kLogThrottle};
 };
 
 }  // namespace livekit_ros2_bridge

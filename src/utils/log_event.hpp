@@ -14,7 +14,6 @@
 
 #pragma once
 
-#include <chrono>
 #include <exception>
 #include <optional>
 #include <ostream>
@@ -31,7 +30,6 @@
   #error "magic_enum header not found"
 #endif
 
-#include "rclcpp/clock.hpp"
 #include "rclcpp/logging.hpp"
 
 namespace livekit_ros2_bridge
@@ -41,8 +39,11 @@ constexpr std::string_view kUnknownFieldValue = "<unknown>";
 constexpr std::string_view kUnknownExceptionValue = "unknown_exception";
 
 // Builds event=<name> plus ordered key=value fields; keys and values must be log-parser-safe.
-// Client-controlled string values must go through fieldQuoted, which quotes and escapes them
-// so they cannot break key=value parsing or inject additional log lines.
+// Free-text values (exception and library error text, client-supplied topic names, interface
+// types and session ids) go through fieldQuoted/fieldOrQuoted, which quote and escape them so
+// they cannot break key=value parsing or inject additional log lines. Identifiers such as
+// participant identities, track sids and request ids are currently logged bare with
+// field/fieldOr, so they are only as safe as the code that produces them.
 class LogEvent
 {
 public:
@@ -84,7 +85,7 @@ public:
   }
 
   // Quotes and escapes a string value so key=value log parsing stays intact regardless of
-  // the string's contents. Use for any value built from client-controlled input.
+  // the string's contents. Use for free text such as error messages and client-supplied names.
   LogEvent & fieldQuoted(std::string_view key, std::string_view value) &
   {
     message_ << " " << key << "=\"";
@@ -106,12 +107,7 @@ public:
           message_ << "\\t";
           break;
         default:
-          if (static_cast<unsigned char>(character) < 0x20U) {
-            // Other control characters would corrupt single-line log parsing.
-            message_ << "\\x" << std::hex << static_cast<int>(character) << std::dec;
-          } else {
-            message_ << character;
-          }
+          appendQuotedCharacter(character);
           break;
       }
     }
@@ -120,6 +116,23 @@ public:
   }
 
   LogEvent && fieldQuoted(std::string_view key, std::string_view value) &&
+  {
+    static_cast<LogEvent &>(*this).fieldQuoted(key, value);
+    return std::move(*this);
+  }
+
+  // A null pointer cannot become a std::string_view, so it renders the unquoted `<null>`
+  // like field(const char *). This overload also keeps string literals unambiguous.
+  LogEvent & fieldQuoted(std::string_view key, const char * value) &
+  {
+    if (value == nullptr) {
+      message_ << " " << key << "=<null>";
+      return *this;
+    }
+    return fieldQuoted(key, std::string_view(value));
+  }
+
+  LogEvent && fieldQuoted(std::string_view key, const char * value) &&
   {
     static_cast<LogEvent &>(*this).fieldQuoted(key, value);
     return std::move(*this);
@@ -260,6 +273,57 @@ public:
     return std::move(*this);
   }
 
+  // Quoted counterpart of fieldOr for free-text strings such as library error messages: an
+  // empty value renders the unquoted fallback, anything else is quoted and escaped.
+  LogEvent & fieldOrQuoted(
+    std::string_view key, std::string_view value, std::string_view fallback = kUnknownFieldValue) &
+  {
+    if (value.empty()) {
+      message_ << " " << key << "=" << fallback;
+      return *this;
+    }
+    return fieldQuoted(key, value);
+  }
+
+  LogEvent && fieldOrQuoted(
+    std::string_view key, std::string_view value, std::string_view fallback = kUnknownFieldValue) &&
+  {
+    static_cast<LogEvent &>(*this).fieldOrQuoted(key, value, fallback);
+    return std::move(*this);
+  }
+
+  // A std::string argument would otherwise be ambiguous between the std::string_view overload
+  // above and the std::optional<std::string> overload below.
+  LogEvent & fieldOrQuoted(
+    std::string_view key, const std::string & value, std::string_view fallback = kUnknownFieldValue) &
+  {
+    return fieldOrQuoted(key, std::string_view(value), fallback);
+  }
+
+  LogEvent && fieldOrQuoted(
+    std::string_view key, const std::string & value, std::string_view fallback = kUnknownFieldValue) &&
+  {
+    static_cast<LogEvent &>(*this).fieldOrQuoted(key, std::string_view(value), fallback);
+    return std::move(*this);
+  }
+
+  // String literals, const char * and nullptr resolve here instead of being ambiguous between
+  // the overloads above and below; a null or empty pointer renders the unquoted fallback.
+  LogEvent & fieldOrQuoted(std::string_view key, const char * value, std::string_view fallback = kUnknownFieldValue) &
+  {
+    if (value == nullptr) {
+      message_ << " " << key << "=" << fallback;
+      return *this;
+    }
+    return fieldOrQuoted(key, std::string_view(value), fallback);
+  }
+
+  LogEvent && fieldOrQuoted(std::string_view key, const char * value, std::string_view fallback = kUnknownFieldValue) &&
+  {
+    static_cast<LogEvent &>(*this).fieldOrQuoted(key, value, fallback);
+    return std::move(*this);
+  }
+
   // Quoting variants of fieldOr: a present optional always renders its value (even empty,
   // as `""`), so the log can never diverge from what the client was told.
   LogEvent & fieldOrQuoted(
@@ -325,7 +389,8 @@ public:
     try {
       std::rethrow_exception(error);
     } catch (const std::exception & exc) {
-      field(key, exc.what());
+      // Exception text is free text and can contain client input, so it is quoted.
+      fieldQuoted(key, exc.what());
     } catch (...) {
       field(key, kUnknownExceptionValue);
     }
@@ -363,15 +428,21 @@ public:
     RCLCPP_ERROR_STREAM(logger_, str());
   }
 
-  template <typename Rep, typename Period>
-  void warnThrottle(rclcpp::Clock & clock, const std::chrono::duration<Rep, Period> & interval) const
+private:
+  // Control characters (below 0x20, plus DEL) would corrupt single-line log parsing, so they
+  // are written as a fixed two-digit \xNN escape. Bytes of 0x80 and above, i.e. non-ASCII UTF-8,
+  // pass through unchanged so international text stays readable.
+  void appendQuotedCharacter(char character)
   {
-    // ROS throttle macros take integer millisecond periods.
-    const auto interval_ms = std::chrono::duration_cast<std::chrono::milliseconds>(interval).count();
-    RCLCPP_WARN_STREAM_THROTTLE(logger_, clock, interval_ms, str());
+    constexpr char kHexDigits[] = "0123456789abcdef";
+    const auto byte = static_cast<unsigned char>(character);
+    if (byte >= 0x20U && byte != 0x7FU) {
+      message_ << character;
+      return;
+    }
+    message_ << "\\x" << kHexDigits[byte >> 4U] << kHexDigits[byte & 0x0FU];
   }
 
-private:
   rclcpp::Logger logger_;
   std::ostringstream message_;
 };
