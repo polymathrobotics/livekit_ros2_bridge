@@ -381,7 +381,7 @@ void AudioOutputSink::startPipelineLocked()
     throw std::runtime_error("Failed to set audio output sink pipeline to PLAYING.");
   }
 
-  LogEvent(kLogger, "audio_out_sink_started").field("caps", caps_string).info();
+  LogEvent(kLogger, "audio_out_sink_started").fieldQuoted("caps", caps_string).info();
 }
 
 void AudioOutputSink::stopPipelineLocked()

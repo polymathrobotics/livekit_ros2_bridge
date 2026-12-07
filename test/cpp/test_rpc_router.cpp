@@ -42,6 +42,7 @@
 #include "std_srvs/srv/set_bool.hpp"
 #include "support/fake_room_connection.hpp"
 #include "support/ros_test_support.hpp"
+#include "support/scoped_log_capture.hpp"
 #include "utils/serialized_message.hpp"
 
 namespace livekit_ros2_bridge
@@ -341,6 +342,23 @@ TEST_F(RpcRouterTest, ServiceCallRpcReturnsForbiddenWhenServiceIsDenied)
     },
     protocol::kForbiddenRpcCode,
     "ROS service '/denied_service' not permitted.");
+}
+
+TEST_F(RpcRouterTest, RejectedRpcLogsHostileRequestIdAsQuotedSingleLineValue)
+{
+  RpcRouterHarness harness(makeServicePolicy({"/allowed_service"}));
+
+  test_support::ScopedLogCapture logs;
+  expectRpcError(
+    [&]() {
+      harness.invokeRpc(
+        protocol::kCallServiceMethod,
+        makeRpcInvocation("participant-1", makeSetBoolRequestPayload("/denied_service"), "bad\"id\nx"));
+    },
+    protocol::kForbiddenRpcCode);
+
+  EXPECT_EQ(logs.countLines({"event=rpc_request_rejected", " reason=forbidden", " request_id=\"bad\\\"id\\nx\""}), 1U);
+  EXPECT_EQ(logs.countLines({"bad\"id"}), 0U);
 }
 
 TEST_F(RpcRouterTest, InterfaceShowRpcMapsUnknownTypeToInternalError)
