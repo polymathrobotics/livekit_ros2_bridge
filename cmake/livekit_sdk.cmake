@@ -18,7 +18,7 @@ if(POLICY CMP0135)
   cmake_policy(SET CMP0135 NEW)
 endif()
 
-set(LIVEKIT_SDK_VERSION "1.13.1")
+set(LIVEKIT_SDK_VERSION "1.13.2")
 set(
   LIVEKIT_SDK_BASE_URL
   "https://github.com/livekit/client-sdk-cpp/releases/download/v${LIVEKIT_SDK_VERSION}"
@@ -62,13 +62,13 @@ macro(livekit_ros2_bridge_configure_sdk)
   if(_sdk_distro STREQUAL "jammy")
     set(_sdk_ubuntu_version "22.04")
 
-    set(_sdk_x64_sha256 "df818eda28c916873efd2cc280c7fcd7cd81bb1be246617946f19ba6a07bb29d")
-    set(_sdk_arm64_sha256 "b82f81baca79c1510962adef65f5611b10ef9545e1d44a664a5fa29aea451fa0")
+    set(_sdk_x64_sha256 "373aebcbcaa24e8a36baeed9403b3293eed9755eaeb29de5be31dd20cd36eef5")
+    set(_sdk_arm64_sha256 "3b787d42a6946edfd895d7cebb1bad1a4878ec5ce040f660cb8041042714e306")
   elseif(_sdk_distro STREQUAL "noble")
     set(_sdk_ubuntu_version "24.04")
 
-    set(_sdk_x64_sha256 "fac895967a8d5dba7c29659b3963b15ac3ce1eb66a2fd267cf1948be67b32405")
-    set(_sdk_arm64_sha256 "e262da42d957996c48d3694f09e330f895a5d1fdbcabc0e783524dfa4cd20340")
+    set(_sdk_x64_sha256 "d98be95c69a344dc1730069fd6dd7663486f9f12fd9ceced4df7e46b5fa6211f")
+    set(_sdk_arm64_sha256 "432b99fccc09fd4a91c7678f1991320256c1ca5f2c7a012360ec22ff18c71896")
   else()
     message(FATAL_ERROR "LIVEKIT_SDK_DISTRO must be 'jammy' or 'noble', got '${_sdk_distro}'.")
   endif()
