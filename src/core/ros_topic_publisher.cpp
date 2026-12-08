@@ -43,7 +43,7 @@ namespace
 constexpr std::size_t kPublisherDepth = 10U;
 constexpr std::size_t kDefaultMaxTopics = 50U;
 constexpr auto kLogThrottle = std::chrono::seconds(5);
-const auto kLogger = rclcpp::get_logger("topic_publisher");
+const auto kLogger = rclcpp::get_logger("livekit_ros2_bridge.ros_topic_publisher");
 
 }  // namespace
 

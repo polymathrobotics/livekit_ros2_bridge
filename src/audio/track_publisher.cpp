@@ -32,7 +32,7 @@ namespace livekit_ros2_bridge::audio
 namespace
 {
 
-const auto kLogger = rclcpp::get_logger("audio_track_publisher");
+const auto kLogger = rclcpp::get_logger("livekit_ros2_bridge.audio_track_publisher");
 // Buffered AudioSource mode. A GStreamer source can deliver variable-size buffers
 // (not fixed 10 ms frames), and buffered mode smooths those for WebRTC. The LiveKit
 // header recommends queue_size_ms == 0 for hardware-paced capture; this is a

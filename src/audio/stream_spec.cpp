@@ -18,8 +18,6 @@
 #include <stdexcept>
 #include <string>
 
-#include "rclcpp/logging.hpp"
-#include "utils/log_event.hpp"
 #include "utils/percent_encode.hpp"
 #include "utils/trim.hpp"
 
@@ -31,7 +29,6 @@ namespace
 
 constexpr char kOtherAudioKeyPrefix[] = "other_audio";
 constexpr char kOtherTrackPrefix[] = "lkros.audio.other.";
-const auto kLogger = rclcpp::get_logger("audio_stream_spec");
 
 }  // namespace
 
