@@ -39,6 +39,7 @@
 #include "sensor_msgs/msg/image.hpp"
 #include "support/fake_room_connection.hpp"
 #include "support/ros_test_support.hpp"
+#include "support/scoped_log_capture.hpp"
 
 namespace livekit_ros2_bridge
 {
@@ -606,6 +607,18 @@ TEST_F(RuntimeTest, UserPacketDropsUnsupportedTopicsWithoutExecutorDispatch)
 
   spinExecutorFor(executor, std::chrono::milliseconds(200));
   EXPECT_FALSE(received_message.has_value());
+}
+
+TEST_F(RuntimeTest, UnsupportedUserPacketTopicIsLoggedOncePerWindowWithCount)
+{
+  auto harness = makeRuntimeHarness(makeStaticTokenOptions());
+  test_support::ScopedLogCapture logs;
+
+  harness.fake_room_connection->emitUserPacket("{}", "unsupported.topic", "participant-1");
+  harness.fake_room_connection->emitUserPacket("{}", "unsupported.topic", "participant-1");
+
+  EXPECT_EQ(
+    logs.fieldValues({"livekit_packet_dropped", "reason=unsupported_topic"}, "count"), std::vector<std::string>{"1"});
 }
 
 TEST_F(RuntimeTest, ParticipantRefreshReusesDataTrackOnNextHeartbeat)

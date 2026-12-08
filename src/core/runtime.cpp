@@ -15,6 +15,7 @@
 #include "core/runtime.hpp"
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
@@ -79,9 +80,9 @@ Runtime::Runtime(Runtime::NodeInterfaces interfaces, std::unique_ptr<RoomConnect
 , logger_(interfaces.get_node_logging_interface()->get_logger())
 , config_(std::move(config))
 , room_connection_(std::move(connection))
-, ros_executor_queue_(interfaces, clock_)
+, ros_executor_queue_(interfaces)
 , ros_topic_publisher_(
-    interfaces.get_node_topics_interface(), interfaces.get_node_graph_interface(), clock_, config_.access_policy)
+    interfaces.get_node_topics_interface(), interfaces.get_node_graph_interface(), config_.access_policy)
 , ros_service_caller_(
     interfaces.get_node_base_interface(),
     interfaces.get_node_graph_interface(),
@@ -90,7 +91,6 @@ Runtime::Runtime(Runtime::NodeInterfaces interfaces, std::unique_ptr<RoomConnect
     interfaces.get_node_parameters_interface(),
     interfaces.get_node_topics_interface(),
     interfaces.get_node_graph_interface(),
-    clock_,
     *room_connection_,
     config_.access_policy,
     &config_.subscription_qos,
@@ -225,11 +225,17 @@ void Runtime::onUserPacketReceived(const livekit::UserDataPacketEvent & event)
     return;
   }
 
+  const std::size_t pending = unsupported_topic_throttle_.record();
+  if (pending == 0U) {
+    return;
+  }
+
   LogEvent(logger_, "livekit_packet_dropped")
     .field("reason", "unsupported_topic")
     .fieldOr("topic", topic)
     .fieldOr("requester_identity", requester)
-    .warnThrottle(*clock_, std::chrono::seconds(5));
+    .field("count", pending)
+    .warn();
 }
 
 void Runtime::onConnectionStateChanged(livekit::ConnectionState state)

@@ -38,6 +38,7 @@
 #include "sensor_msgs/msg/image.hpp"
 #include "support/fake_room_connection.hpp"
 #include "support/ros_test_support.hpp"
+#include "support/scoped_log_capture.hpp"
 
 namespace livekit_ros2_bridge
 {
@@ -169,7 +170,6 @@ SubscriptionLeaseManager makeLeaseManager(
     node.get_node_parameters_interface(),
     node.get_node_topics_interface(),
     node.get_node_graph_interface(),
-    node.get_clock(),
     session,
     std::move(access_policy),
     nullptr,
@@ -1464,6 +1464,41 @@ TEST_F(SubscriptionLeaseManagerHeartbeatTest, PublishControlPacketFailureIsHandl
   EXPECT_EQ(state_->publish_data_call_count, 1);
 }
 
+// Every warning site has its own throttle window: a repeat of one site is folded away while the
+// other sites still log their first line with count=1 in the same window.
+TEST_F(SubscriptionLeaseManagerHeartbeatTest, WarningSitesThrottleIndependentlyWithinOneWindow)
+{
+  test_support::ScopedLogCapture logs;
+  auto manager = makeManager(access_policy_);
+  const auto anonymous_heartbeat = makeHeartbeat({makeTopicDemand("/battery_state", 100)});
+  const auto bind_heartbeat = makeHeartbeat({}, std::string("session-1"));
+  const std::vector<std::string> first_line_count{"1"};
+
+  sendHeartbeat(manager, *state_, "", anonymous_heartbeat);
+  sendHeartbeat(manager, *state_, "", anonymous_heartbeat);
+  EXPECT_EQ(logs.fieldValues({"heartbeat_dropped"}, "count"), first_line_count);
+
+  manager.handleHeartbeatPayload("requester-1", payloadBytes("{"));
+  manager.handleHeartbeatPayload("requester-1", payloadBytes("{"));
+  EXPECT_EQ(logs.fieldValues({"livekit_packet_rejected", "reason=invalid_heartbeat"}, "count"), first_line_count);
+
+  sendHeartbeat(manager, *state_, "requester-1", bind_heartbeat);
+  sendHeartbeat(manager, *state_, "requester-2", bind_heartbeat);
+  sendHeartbeat(manager, *state_, "requester-2", bind_heartbeat);
+  EXPECT_EQ(logs.fieldValues({"heartbeat_client_session_conflict"}, "count"), first_line_count);
+
+  const auto unsupported_kind_payload =
+    payloadBytes(R"({"session_id":"session-1","subscriptions":[{"kind":"service"}]})");
+  manager.handleHeartbeatPayload("requester-1", unsupported_kind_payload);
+  manager.handleHeartbeatPayload("requester-1", unsupported_kind_payload);
+  EXPECT_EQ(logs.fieldValues({"event=unsupported_heartbeat_kind"}, "count"), first_line_count);
+
+  state_->throw_on_publish_data = true;
+  sendHeartbeat(manager, *state_, "requester-1", makeHeartbeat({makeTopicDemand("/nonexistent_topic", 100)}));
+  sendHeartbeat(manager, *state_, "requester-1", makeHeartbeat({makeTopicDemand("/nonexistent_topic", 100)}));
+  EXPECT_EQ(logs.fieldValues({"subscription_status_publish_failed"}, "count"), first_line_count);
+}
+
 TEST_F(SubscriptionLeaseManagerHeartbeatTest, MixedSubscriptionResultsArePublishedInOneEnvelope)
 {
   rclcpp::executors::SingleThreadedExecutor executor;
@@ -1718,8 +1753,13 @@ TEST_F(SubscriptionLeaseManagerEchoOnceTest, DispatchReturnsNoneWhenSendFailsSyn
   // A synchronous dispatch failure is reported as None so the client's retry loop tries again,
   // rather than as Sent — which would wrongly silence retries for a delivery that never left.
   state_->throw_on_send_byte_stream = true;
+  test_support::ScopedLogCapture logs;
   const auto result = manager.dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "requester-1");
   EXPECT_EQ(result, EchoOnceResult::None);
+  EXPECT_EQ(manager.dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "requester-1"), EchoOnceResult::None);
+
+  // Both failures are real, but only the first inside the window is logged.
+  EXPECT_EQ(logs.fieldValues({"echo_once_send_failed"}, "count"), std::vector<std::string>{"1"});
 }
 
 }  // namespace

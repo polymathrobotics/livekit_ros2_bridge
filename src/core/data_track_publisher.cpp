@@ -36,6 +36,7 @@
 #include "rclcpp/qos.hpp"
 #include "rclcpp/serialized_message.hpp"
 #include "utils/callback_gate.hpp"
+#include "utils/event_throttle.hpp"
 #include "utils/log_event.hpp"
 
 namespace livekit_ros2_bridge
@@ -67,14 +68,8 @@ public:
   class State final
   {
   public:
-    State(
-      std::string ros_topic,
-      std::string track_name,
-      int interval_ms,
-      rclcpp::Clock::SharedPtr clock,
-      RoomConnection & room_connection)
-    : clock_(std::move(clock))
-    , room_connection_(room_connection)
+    State(std::string ros_topic, std::string track_name, int interval_ms, RoomConnection & room_connection)
+    : room_connection_(room_connection)
     , ros_topic_(std::move(ros_topic))
     , track_name_(std::move(track_name))
     , track_(room_connection_.publishDataTrack(track_name_))
@@ -147,13 +142,19 @@ public:
         return;
       }
 
+      const std::size_t pending = push_failed_throttle_.record();
+      if (pending == 0U) {
+        return;
+      }
+
       const auto & error = result.error();
       LogEvent(kLogger, "data_track_push_failed")
         .field("resource", ros_topic_)
         .field("track_name", track_name_)
         .fieldEnum("sdk_error_code", error.code)
         .fieldOrQuoted("error", error.message)
-        .warnThrottle(*clock_, kLogThrottle);
+        .field("count", pending)
+        .warn();
     }
 
     void unpublish()
@@ -171,11 +172,13 @@ public:
     }
 
   private:
-    rclcpp::Clock::SharedPtr clock_;
     RoomConnection & room_connection_;
     std::string ros_topic_;
     std::string track_name_;
     std::shared_ptr<livekit::LocalDataTrack> track_;
+
+    // Per publication, so a failing topic is counted on its own.
+    EventThrottle push_failed_throttle_{kLogThrottle};
 
     mutable std::mutex state_mutex_;
     int interval_ms_ = 0;
@@ -191,7 +194,6 @@ public:
     int interval_ms,
     rclcpp::node_interfaces::NodeTopicsInterface::SharedPtr topics,
     rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
-    rclcpp::Clock::SharedPtr clock,
     RoomConnection & room_connection,
     const SubscriptionQosConfig * qos_config)
   : topics_(std::move(topics))
@@ -200,7 +202,7 @@ public:
   , ros_topic_(std::move(ros_topic))
   , interface_type_(std::move(interface_type))
   , track_name_(std::move(track_name))
-  , state_(std::make_shared<State>(ros_topic_, track_name_, interval_ms, std::move(clock), room_connection))
+  , state_(std::make_shared<State>(ros_topic_, track_name_, interval_ms, room_connection))
   {
     try {
       subscribe();
@@ -296,12 +298,10 @@ DataTrackPublisher::DataTrackPublisher(
   std::string interface_type,
   rclcpp::node_interfaces::NodeTopicsInterface::SharedPtr topics,
   rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
-  rclcpp::Clock::SharedPtr clock,
   RoomConnection & room_connection,
   const SubscriptionQosConfig * qos_config)
 : topics_(std::move(topics))
 , graph_(std::move(graph))
-, clock_(std::move(clock))
 , room_connection_(room_connection)
 , qos_config_(qos_config)
 , ros_topic_(std::move(ros_topic))
@@ -319,7 +319,7 @@ void DataTrackPublisher::publish()
 
   try {
     publication_ = std::make_unique<Publication>(
-      ros_topic_, interface_type_, track_name_, interval_ms_, topics_, graph_, clock_, room_connection_, qos_config_);
+      ros_topic_, interface_type_, track_name_, interval_ms_, topics_, graph_, room_connection_, qos_config_);
   } catch (...) {
     // Publish failures are logged at their owning boundary; later publish() calls retry.
   }

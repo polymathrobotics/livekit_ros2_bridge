@@ -34,7 +34,6 @@ namespace
 
 const auto kLogger = rclcpp::get_logger("livekit_ros2_bridge.audio_out_sink");
 constexpr auto kRestartDelay = std::chrono::milliseconds(250);
-constexpr auto kRestartFailureLogThrottle = std::chrono::seconds(5);
 
 void disableSyncIfSink(GstElement * element)
 {
@@ -298,9 +297,15 @@ void AudioOutputSink::restartPipeline()
     startPipelineLocked();
   } catch (const std::exception & exception) {
     // No retry cap; restarts continue only while frames arrive.
+    const std::size_t pending = restart_failure_log_throttle_.record();
+    if (pending == 0U) {
+      return;
+    }
+
     LogEvent(kLogger, "audio_out_sink_restart_failed")
       .fieldOrQuoted("error", exception.what())
-      .warnThrottle(log_clock_, kRestartFailureLogThrottle);
+      .field("count", pending)
+      .warn();
   }
 }
 

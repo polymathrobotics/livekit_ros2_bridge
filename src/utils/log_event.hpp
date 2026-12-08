@@ -14,7 +14,6 @@
 
 #pragma once
 
-#include <chrono>
 #include <exception>
 #include <optional>
 #include <ostream>
@@ -31,7 +30,6 @@
   #error "magic_enum header not found"
 #endif
 
-#include "rclcpp/clock.hpp"
 #include "rclcpp/logging.hpp"
 
 namespace livekit_ros2_bridge
@@ -425,14 +423,6 @@ public:
   void error() const
   {
     RCLCPP_ERROR_STREAM(logger_, str());
-  }
-
-  template <typename Rep, typename Period>
-  void warnThrottle(rclcpp::Clock & clock, const std::chrono::duration<Rep, Period> & interval) const
-  {
-    // ROS throttle macros take integer millisecond periods.
-    const auto interval_ms = std::chrono::duration_cast<std::chrono::milliseconds>(interval).count();
-    RCLCPP_WARN_STREAM_THROTTLE(logger_, clock, interval_ms, str());
   }
 
 private:

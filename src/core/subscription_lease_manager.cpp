@@ -107,7 +107,6 @@ SubscriptionLeaseManager::SubscriptionLeaseManager(
   rclcpp::node_interfaces::NodeParametersInterface::SharedPtr parameters,
   rclcpp::node_interfaces::NodeTopicsInterface::SharedPtr topics,
   rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
-  rclcpp::Clock::SharedPtr clock,
   RoomConnection & room_connection,
   AccessPolicy access_policy,
   const SubscriptionQosConfig * qos_config,
@@ -115,7 +114,6 @@ SubscriptionLeaseManager::SubscriptionLeaseManager(
   const audio::StreamConfig * audio_stream_config,
   Clock::duration heartbeat_lease_duration)
 : node_interfaces_(std::move(parameters), std::move(topics), std::move(graph))
-, clock_(std::move(clock))
 , room_connection_(room_connection)
 , access_policy_(std::move(access_policy))
 , qos_config_(qos_config)
@@ -136,12 +134,17 @@ void SubscriptionLeaseManager::handleHeartbeatPayload(
   try {
     heartbeat = protocol::subscriptions::parse(payload);
   } catch (const std::exception & exc) {
+    const std::size_t pending = invalid_heartbeat_throttle_.record();
+    if (pending == 0U) {
+      return;
+    }
+
     LogEvent event(kLogger, "livekit_packet_rejected");
     event.field("reason", "invalid_heartbeat").fieldOr("requester_identity", requester_identity);
     if (const auto * validation = dynamic_cast<const protocol::ValidationError *>(&exc); validation != nullptr) {
       event.field("request_field", validation->field());
     }
-    event.fieldQuoted("error", exc.what()).warnThrottle(*clock_, kLogThrottle);
+    event.fieldQuoted("error", exc.what()).field("count", pending).warn();
     return;
   }
 
@@ -187,10 +190,13 @@ std::optional<std::string> SubscriptionLeaseManager::resolveIdentity(
     // A live client-session lease can authenticate anonymous heartbeats when LiveKit omits identity.
     const auto it = session_id.has_value() ? session_leases_.find(*session_id) : session_leases_.end();
     if (it == session_leases_.end()) {
-      LogEvent(kLogger, "heartbeat_dropped")
-        .field("reason", "anonymous_requester_without_resolvable_client_session")
-        .fieldOr("session_id", session_id, "<absent>")
-        .warnThrottle(*clock_, kLogThrottle);
+      if (const std::size_t pending = anonymous_heartbeat_throttle_.record(); pending > 0U) {
+        LogEvent(kLogger, "heartbeat_dropped")
+          .field("reason", "anonymous_requester_without_resolvable_client_session")
+          .fieldOr("session_id", session_id, "<absent>")
+          .field("count", pending)
+          .warn();
+      }
 
       return std::nullopt;
     }
@@ -350,7 +356,7 @@ void SubscriptionLeaseManager::appendUnsupportedStatus(
       .fieldQuoted("kind", unsupported.kind)
       .fieldOrQuoted("name", unsupported.name, "<absent>")
       .field("requester_identity", requester_identity)
-      .fieldIf(pending > 1U, "count", pending)
+      .field("count", pending)
       .warn();
   }
 
@@ -437,11 +443,14 @@ EchoOnceResult SubscriptionLeaseManager::dispatchEchoOnce(
   } catch (const std::exception & exc) {
     // The dispatch failed synchronously (e.g. the room dropped between lookup and send). Report None
     // so the client's retry loop tries again rather than assuming a delivery that never left.
-    LogEvent(kLogger, "echo_once_send_failed")
-      .field("resource", snapshot->name)
-      .field("requester_identity", requester_identity)
-      .fieldQuoted("error", exc.what())
-      .warnThrottle(*clock_, kLogThrottle);
+    if (const std::size_t pending = echo_once_send_failed_throttle_.record(); pending > 0U) {
+      LogEvent(kLogger, "echo_once_send_failed")
+        .field("resource", snapshot->name)
+        .field("requester_identity", requester_identity)
+        .fieldQuoted("error", exc.what())
+        .field("count", pending)
+        .warn();
+    }
     return EchoOnceResult::None;
   }
 
@@ -465,11 +474,17 @@ void SubscriptionLeaseManager::publishStatusReport(
   try {
     room_connection_.publishData(payload, true, destinations, protocol::kStatusTopic);
   } catch (const std::exception & exc) {
+    const std::size_t pending = status_publish_failed_throttle_.record();
+    if (pending == 0U) {
+      return;
+    }
+
     LogEvent(kLogger, "subscription_status_publish_failed")
       .field("requester_identity", requester_identity)
       .fieldOr("session_id", session_id, "<absent>")
       .fieldQuoted("error", exc.what())
-      .warnThrottle(*clock_, kLogThrottle);
+      .field("count", pending)
+      .warn();
   }
 }
 
@@ -543,7 +558,6 @@ SubscriptionStatus SubscriptionLeaseManager::create(
         demand.interface_type,
         node_interfaces_.get_node_topics_interface(),
         node_interfaces_.get_node_graph_interface(),
-        clock_,
         room_connection_,
         qos_config_);
       publisher->setIntervalMs(minimumIntervalMs(leases));

@@ -35,6 +35,7 @@
 #include "rosidl_runtime_cpp/traits.hpp"
 #include "sensor_msgs/msg/battery_state.hpp"
 #include "std_msgs/msg/string.hpp"
+#include "support/scoped_log_capture.hpp"
 
 namespace livekit_ros2_bridge
 {
@@ -177,7 +178,6 @@ public:
     return RosTopicPublisher(
       publisher_node_->get_node_topics_interface(),
       publisher_node_->get_node_graph_interface(),
-      publisher_node_->get_clock(),
       std::move(access_policy));
   }
 
@@ -186,7 +186,6 @@ public:
     return RosTopicPublisher(
       publisher_node_->get_node_topics_interface(),
       publisher_node_->get_node_graph_interface(),
-      publisher_node_->get_clock(),
       std::move(access_policy),
       max_topics);
   }
@@ -541,6 +540,89 @@ TEST(TopicPublisherTest, RejectsRequestsForTopicsMissingFromTheGraph)
 
   EXPECT_FALSE(harness.spinUntil(
     [&]() { return harness.observerNode().count_publishers(topic) != 0U; }, std::chrono::milliseconds(200)));
+}
+
+// Each rejection site owns its throttle window, so a different site logging the same event and
+// reason in the same window must still log, while a repeat of one site is folded away.
+TEST(TopicPublisherTest, RejectionSitesThrottleIndependentlyWithinOneWindow)
+{
+  RosTopicPublisherHarness harness;
+  test_support::ScopedLogCapture logs;
+  const std::string unresolvable_topic = "/invalid!topic";
+  const std::string missing_topic = "/battery/throttle_missing";
+  const std::string blocked_topic = "/battery/throttle_blocked";
+  auto publisher = harness.makePublisher(makeAccessPolicy({"/battery/*"}, {blocked_topic}));
+  sensor_msgs::msg::BatteryState message;
+
+  for (int repeat = 0; repeat < 2; ++repeat) {
+    publisher.publish("alice", makeRequest(unresolvable_topic, message));
+    publisher.publish("alice", makeRequest(missing_topic, message));
+    publisher.publish("alice", makeRequest(blocked_topic, message));
+  }
+
+  // Exactly one line per site, so each repeat was folded and none was hidden by another site.
+  const std::vector<std::string> single_line_count{"1"};
+  EXPECT_EQ(
+    logs.fieldValues({"topic_publish_request_rejected", "reason=invalid_request", "topic=/invalid!topic"}, "count"),
+    single_line_count);
+  EXPECT_EQ(
+    logs.fieldValues(
+      {"topic_publish_request_rejected", "reason=invalid_request", "topic=/battery/throttle_missing"}, "count"),
+    single_line_count);
+  EXPECT_EQ(
+    logs.fieldValues(
+      {"topic_publish_request_rejected", "reason=forbidden", "topic=/battery/throttle_blocked"}, "count"),
+    single_line_count);
+}
+
+TEST(TopicPublisherTest, CacheFullAndTypeMismatchRejectionsThrottleSeparately)
+{
+  RosTopicPublisherHarness harness;
+  const std::string cached_topic = "/battery/throttle_cached";
+  const std::string rejected_topic = "/battery/throttle_rejected";
+
+  [[maybe_unused]] const auto subscription = harness.observerNode().create_subscription<sensor_msgs::msg::BatteryState>(
+    cached_topic, rclcpp::QoS(10), [](const sensor_msgs::msg::BatteryState &) {});
+  auto publisher = harness.makePublisher(makeAccessPolicy({"/battery/*"}), 1U);
+  ASSERT_TRUE(harness.waitForTopicType<sensor_msgs::msg::BatteryState>(cached_topic));
+
+  sensor_msgs::msg::BatteryState message;
+  publisher.publish("alice", makeRequest(cached_topic, message));
+
+  test_support::ScopedLogCapture logs;
+  publisher.publish("alice", makeRequest(rejected_topic, message));
+  publisher.publish("alice", makeRequest(rejected_topic, message));
+
+  EXPECT_EQ(
+    logs.fieldValues({"topic_publish_request_rejected", "reason=publisher_cache_full"}, "count"),
+    std::vector<std::string>{"1"});
+
+  // A type mismatch on the cached topic reaches the invalid_request site, a different throttle.
+  publisher.publish("alice", makeRequest(cached_topic, std_msgs::msg::String{}));
+
+  EXPECT_EQ(
+    logs.fieldValues({"topic_publish_request_rejected", "reason=invalid_request"}, "count"),
+    std::vector<std::string>{"1"});
+}
+
+TEST(TopicPublisherTest, RejectedPayloadsAreLoggedOncePerReasonWithCount)
+{
+  RosTopicPublisherHarness harness;
+  test_support::ScopedLogCapture logs;
+  auto publisher = harness.makePublisher(makeAccessPolicy({"/battery/*"}));
+  const auto valid_payload = makePayload("/battery/throttle_payload", sensor_msgs::msg::BatteryState{});
+
+  publisher.handlePayload("alice", payloadBytes("{"));
+  publisher.handlePayload("", valid_payload);
+  publisher.handlePayload("alice", payloadBytes("{"));
+  publisher.handlePayload("", valid_payload);
+
+  EXPECT_EQ(
+    logs.fieldValues({"livekit_packet_rejected", "reason=invalid_publish_request"}, "count"),
+    std::vector<std::string>{"1"});
+  EXPECT_EQ(
+    logs.fieldValues({"livekit_packet_rejected", "reason=missing_requester_identity"}, "count"),
+    std::vector<std::string>{"1"});
 }
 
 TEST(TopicPublisherTest, ShutdownPreventsRosPublisherRecreationAndRepeatedShutdownIsHarmless)

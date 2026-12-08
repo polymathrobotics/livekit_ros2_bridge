@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <functional>
@@ -29,6 +30,7 @@
 #include "sensor_msgs/msg/battery_state.hpp"
 #include "support/fake_room_connection.hpp"
 #include "support/ros_test_support.hpp"
+#include "support/scoped_log_capture.hpp"
 
 namespace livekit_ros2_bridge
 {
@@ -68,7 +70,6 @@ std::shared_ptr<DataTrackPublisher> createDataTrackPublisher(
     batteryStateInterfaceType(),
     node.get_node_topics_interface(),
     node.get_node_graph_interface(),
-    node.get_clock(),
     room_connection,
     nullptr);
 }
@@ -184,6 +185,59 @@ TEST(DataTrackPublisherTest, RecoversFromPublishFailureWithoutStartingSuppressio
 
   ASSERT_TRUE(
     publishUntilFrameCount(executor, publisher, message, room_connection, 1U, std::chrono::milliseconds(120)));
+}
+
+// Each publication owns its throttle, so one failing topic cannot hide another's push failure.
+TEST(DataTrackPublisherTest, PushFailureIsLoggedOncePerPublicationWithCount)
+{
+  ScopedRclcppInit init;
+  auto node = std::make_shared<rclcpp::Node>("data_track_publisher_push_failure_log_test");
+  FakeRoomConnection room_connection;
+  const std::string first_topic = "/battery/push_failure_first";
+  const std::string second_topic = "/battery/push_failure_second";
+  auto first_ros_publisher = node->create_publisher<sensor_msgs::msg::BatteryState>(first_topic, rclcpp::QoS(10));
+  auto second_ros_publisher = node->create_publisher<sensor_msgs::msg::BatteryState>(second_topic, rclcpp::QoS(10));
+
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node);
+  ASSERT_TRUE(waitForTopicType(executor, node, first_topic, batteryStateInterfaceType()));
+  ASSERT_TRUE(waitForTopicType(executor, node, second_topic, batteryStateInterfaceType()));
+
+  auto first_track_publisher = createDataTrackPublisher(*node, room_connection, first_topic);
+  auto second_track_publisher = createDataTrackPublisher(*node, room_connection, second_topic);
+  const std::string first_track_name = first_track_publisher->trackName();
+  std::atomic<int> first_topic_push_attempts{0};
+  room_connection.state->try_push_data_track_handler =
+    [&first_topic_push_attempts, &first_track_name](const std::string & track_name, const livekit::DataTrackFrame &) {
+      if (track_name == first_track_name) {
+        first_topic_push_attempts++;
+      }
+      return livekit::Result<void, livekit::LocalDataTrackTryPushError>::failure(
+        livekit::LocalDataTrackTryPushError{livekit::LocalDataTrackTryPushErrorCode::QUEUE_FULL, "queue full"});
+    };
+  first_track_publisher->publish();
+  second_track_publisher->publish();
+  const auto message = makeBatteryState();
+
+  test_support::ScopedLogCapture logs;
+  const std::string first_resource = "resource=" + first_topic;
+  const std::string second_resource = "resource=" + second_topic;
+  ASSERT_TRUE(publishUntil(executor, first_ros_publisher, message, [&]() {
+    return logs.countLines({"data_track_push_failed", first_resource.c_str()}) == 1U;
+  }));
+  ASSERT_TRUE(publishUntil(executor, second_ros_publisher, message, [&]() {
+    return logs.countLines({"data_track_push_failed", second_resource.c_str()}) == 1U;
+  }));
+  EXPECT_EQ(
+    logs.fieldValues({"data_track_push_failed", first_resource.c_str()}, "count"), std::vector<std::string>{"1"});
+  EXPECT_EQ(
+    logs.fieldValues({"data_track_push_failed", second_resource.c_str()}, "count"), std::vector<std::string>{"1"});
+
+  const int attempts_before_repeat = first_topic_push_attempts.load();
+  ASSERT_TRUE(publishUntil(executor, first_ros_publisher, message, [&]() {
+    return first_topic_push_attempts.load() > attempts_before_repeat;
+  }));
+  EXPECT_EQ(logs.countLines({"data_track_push_failed", first_resource.c_str()}), 1U);
 }
 
 TEST(DataTrackPublisherTest, ReentrantPublishDoesNotStartSuppressionWindow)

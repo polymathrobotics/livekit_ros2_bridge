@@ -30,7 +30,6 @@
 #include "core/access_policy.hpp"
 #include "protocol/echo_once.hpp"
 #include "protocol/subscriptions.hpp"
-#include "rclcpp/clock.hpp"
 #include "rclcpp/node_interfaces/node_base_interface.hpp"
 #include "rclcpp/node_interfaces/node_graph_interface.hpp"
 #include "rclcpp/node_interfaces/node_interfaces.hpp"
@@ -71,7 +70,6 @@ public:
     rclcpp::node_interfaces::NodeParametersInterface::SharedPtr parameters,
     rclcpp::node_interfaces::NodeTopicsInterface::SharedPtr topics,
     rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
-    rclcpp::Clock::SharedPtr clock,
     RoomConnection & room_connection,
     AccessPolicy access_policy,
     const SubscriptionQosConfig * qos_config = nullptr,
@@ -146,7 +144,6 @@ private:
     rclcpp::node_interfaces::NodeTopicsInterface,
     rclcpp::node_interfaces::NodeGraphInterface>
     node_interfaces_;
-  rclcpp::Clock::SharedPtr clock_;
   RoomConnection & room_connection_;
   AccessPolicy access_policy_;
   const SubscriptionQosConfig * qos_config_;
@@ -163,8 +160,14 @@ private:
   // Canonical target (`kind:name`) to the data or video runtime shared by live requesters.
   Subscriptions subscriptions_;
 
+  // One throttle per log site, so a flood of one failure never hides another. Every site runs on the ROS
+  // executor through RosExecutorQueue, one drain at a time.
+  EventThrottle invalid_heartbeat_throttle_{kLogThrottle};
+  EventThrottle anonymous_heartbeat_throttle_{kLogThrottle};
   EventThrottle conflict_throttle_{kLogThrottle};
   EventThrottle unsupported_kind_throttle_{kLogThrottle};
+  EventThrottle echo_once_send_failed_throttle_{kLogThrottle};
+  EventThrottle status_publish_failed_throttle_{kLogThrottle};
 
   void handleHeartbeat(const std::string & requester_identity, const SubscriptionHeartbeat & heartbeat);
   std::optional<std::string> resolveIdentity(
