@@ -83,7 +83,7 @@ constexpr std::array<const char *, 6> kMethods{
   if (service) {
     event.fieldOr("service", *service);
   }
-  event.field("error", exc.what());
+  event.fieldQuoted("error", exc.what());
 
   if (internal) {
     event.error();

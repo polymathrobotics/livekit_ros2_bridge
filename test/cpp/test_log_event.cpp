@@ -35,6 +35,16 @@ enum class SampleLogEnum
   SECOND_VALUE,
 };
 
+// Exception whose what() returns a null pointer, which std::exception permits in practice.
+class NullWhatException : public std::exception
+{
+public:
+  const char * what() const noexcept override
+  {
+    return nullptr;
+  }
+};
+
 }  // namespace
 
 TEST(LogEventTest, BuildsStructuredMessageWithFallbacksInFieldOrder)
@@ -111,11 +121,43 @@ TEST(LogEventTest, FieldQuotedEscapesClientControlledStrings)
     "event=sample_event value=\"a b=c\\nd \\\"quoted\\\" \\\\ back\\ttab\" empty=\"\" plain=\"ok\"");
 }
 
-TEST(LogEventTest, FieldQuotedEscapesControlCharacters)
+TEST(LogEventTest, FieldQuotedEscapesHostileBytesAndKeepsNonAsciiRaw)
 {
-  EXPECT_EQ(
-    LogEvent(rclcpp::get_logger("log_event_test"), "sample_event").fieldQuoted("value", std::string("a\x01b")).str(),
-    "event=sample_event value=\"a\\x1b\"");
+  struct Case
+  {
+    std::string_view name;
+    std::string_view input;
+    std::string_view expected_value;
+  };
+
+  // Hex escapes are two fixed digits, so a control byte followed by a hex-digit letter stays
+  // distinct from the byte that letters would spell (0x01 then 'b' is not ESC, 0x1b).
+  const Case cases[] = {
+    {"carriage_return", "a\rb", "a\\rb"},
+    {"tab", "a\tb", "a\\tb"},
+    {"control_before_hex_digit",
+     "a\x01"
+     "b",
+     "a\\x01b"},
+    {"escape",
+     "a\x1b"
+     "b",
+     "a\\x1bb"},
+    {"delete",
+     "a\x7f"
+     "b",
+     "a\\x7fb"},
+    {"embedded_nul", std::string_view("a\0b", 3), "a\\x00b"},
+    {"non_ascii_utf8", "caf\xc3\xa9 \xe2\x9c\x93", "caf\xc3\xa9 \xe2\x9c\x93"},
+  };
+
+  for (const auto & test_case : cases) {
+    SCOPED_TRACE(std::string(test_case.name));
+    const auto message =
+      LogEvent(rclcpp::get_logger("log_event_test"), "sample_event").fieldQuoted("value", test_case.input).str();
+    EXPECT_EQ(message, "event=sample_event value=\"" + std::string(test_case.expected_value) + "\"");
+    EXPECT_EQ(message.find('\n'), std::string::npos);
+  }
 }
 
 TEST(LogEventTest, FieldOrQuotedKeepsEmptyStringDistinctFromMissing)
@@ -133,6 +175,46 @@ TEST(LogEventTest, FieldOrQuotedKeepsEmptyStringDistinctFromMissing)
     "event=sample_event missing=<absent> empty=\"\" hostile=\"x y=z\"");
 }
 
+TEST(LogEventTest, FieldOrQuotedQuotesFreeTextAndFallsBackWhenEmpty)
+{
+  const std::string hostile = "pipeline error: bad \"caps\"\nnext=line";
+  const std::string empty_string;
+
+  EXPECT_EQ(
+    LogEvent(rclcpp::get_logger("log_event_test"), "sample_event")
+      .fieldOrQuoted("hostile_string", hostile)
+      .fieldOrQuoted("hostile_view", std::string_view{hostile})
+      .fieldOrQuoted("empty_string", empty_string)
+      .fieldOrQuoted("empty_view", std::string_view{}, "<missing>")
+      .str(),
+    "event=sample_event hostile_string=\"pipeline error: bad \\\"caps\\\"\\nnext=line\" "
+    "hostile_view=\"pipeline error: bad \\\"caps\\\"\\nnext=line\" empty_string=<unknown> "
+    "empty_view=<missing>");
+}
+
+TEST(LogEventTest, QuotedFieldsAcceptLiteralsAndCStringsIncludingNull)
+{
+  const char * const present_cstr = "has space";
+  const char * const empty_cstr = "";
+  const char * const null_cstr = nullptr;
+
+  EXPECT_EQ(
+    LogEvent(rclcpp::get_logger("log_event_test"), "sample_event")
+      .fieldQuoted("literal", "a b")
+      .fieldQuoted("present", present_cstr)
+      .fieldQuoted("empty", empty_cstr)
+      .fieldQuoted("null", null_cstr)
+      .fieldOrQuoted("or_literal", "a b")
+      .fieldOrQuoted("or_present", present_cstr)
+      .fieldOrQuoted("or_empty", empty_cstr, "<missing>")
+      .fieldOrQuoted("or_null", null_cstr, "<missing>")
+      .fieldOrQuoted("or_nullptr", nullptr)
+      .str(),
+    "event=sample_event literal=\"a b\" present=\"has space\" empty=\"\" null=<null> "
+    "or_literal=\"a b\" or_present=\"has space\" or_empty=<missing> or_null=<missing> "
+    "or_nullptr=<unknown>");
+}
+
 TEST(LogEventTest, UsesMagicEnumNamesForEnumFields)
 {
   const std::optional<SampleLogEnum> missing_value;
@@ -147,15 +229,19 @@ TEST(LogEventTest, UsesMagicEnumNamesForEnumFields)
     "event=sample_event direct=FirstValue missing=<missing> present=SECOND_VALUE");
 }
 
-TEST(LogEventTest, FormatsExceptionMessagesAndFallbacks)
+TEST(LogEventTest, FieldExceptionQuotesMessagesAndKeepsFallbacksPlain)
 {
-  const auto exception = std::make_exception_ptr(std::runtime_error("boom"));
+  const auto exception = std::make_exception_ptr(std::runtime_error("invalid JSON at \"x\"\nline"));
   const auto non_std_exception = std::make_exception_ptr(7);
+  const auto null_what_exception = std::make_exception_ptr(NullWhatException());
   const std::exception_ptr missing_exception;
 
   EXPECT_EQ(
+    LogEvent(rclcpp::get_logger("log_event_test"), "sample_event").fieldException("error", null_what_exception).str(),
+    "event=sample_event error=<null>");
+  EXPECT_EQ(
     LogEvent(rclcpp::get_logger("log_event_test"), "sample_event").fieldException("error", exception).str(),
-    "event=sample_event error=boom");
+    "event=sample_event error=\"invalid JSON at \\\"x\\\"\\nline\"");
   EXPECT_EQ(
     LogEvent(rclcpp::get_logger("log_event_test"), "sample_event").fieldException("error", non_std_exception).str(),
     "event=sample_event error=unknown_exception");

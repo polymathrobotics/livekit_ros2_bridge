@@ -141,7 +141,7 @@ void SubscriptionLeaseManager::handleHeartbeatPayload(
     if (const auto * validation = dynamic_cast<const protocol::ValidationError *>(&exc); validation != nullptr) {
       event.field("request_field", validation->field());
     }
-    event.field("error", exc.what()).warnThrottle(*clock_, kLogThrottle);
+    event.fieldQuoted("error", exc.what()).warnThrottle(*clock_, kLogThrottle);
     return;
   }
 
@@ -440,7 +440,7 @@ EchoOnceResult SubscriptionLeaseManager::dispatchEchoOnce(
     LogEvent(kLogger, "echo_once_send_failed")
       .field("resource", snapshot->name)
       .field("requester_identity", requester_identity)
-      .field("error", exc.what())
+      .fieldQuoted("error", exc.what())
       .warnThrottle(*clock_, kLogThrottle);
     return EchoOnceResult::None;
   }
@@ -468,7 +468,7 @@ void SubscriptionLeaseManager::publishStatusReport(
     LogEvent(kLogger, "subscription_status_publish_failed")
       .field("requester_identity", requester_identity)
       .fieldOr("session_id", session_id, "<absent>")
-      .field("error", exc.what())
+      .fieldQuoted("error", exc.what())
       .warnThrottle(*clock_, kLogThrottle);
   }
 }

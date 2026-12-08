@@ -83,13 +83,15 @@ void logRejectedCall(
   bool log_error = true)
 {
   const std::string & logged_type = interface_type.empty() ? request.interface_type : interface_type;
-  LogEvent(kLogger, "service_call_rejected")
-    .field("reason", reason)
+  LogEvent event(kLogger, "service_call_rejected");
+  event.field("reason", reason)
     .fieldOr("service", request.name)
     .fieldOr("interface_type", logged_type)
-    .fieldOr("requester_identity", requester)
-    .fieldIf(log_error, "error", exc.what())
-    .warn();
+    .fieldOr("requester_identity", requester);
+  if (log_error) {
+    event.fieldQuoted("error", exc.what());
+  }
+  event.warn();
 }
 
 // Use ClientBase directly because ServiceCallRequest supplies the service type at runtime.
@@ -846,7 +848,7 @@ std::future<RosServiceCaller::Response> RosServiceCaller::call(
         .fieldOr("service", request.name)
         .fieldOr("interface_type", interface_type)
         .fieldOr("requester_identity", requester)
-        .field("error", exc.what())
+        .fieldQuoted("error", exc.what())
         .error();
       throw;
     }
