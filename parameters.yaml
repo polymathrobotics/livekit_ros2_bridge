@@ -32,6 +32,18 @@ livekit_ros2_bridge:
         validation:
           gt_eq<>: [0.0]
 
+  rpc:
+    service_call:
+      default_timeout_seconds:
+        type: double
+        default_value: 2.0
+        description: >-
+          Time a ros2.service.call request without a positive timeout_ms waits for
+          the ROS service's response before it fails with a timeout. Raise it for
+          services that take longer to answer, such as one that starts a recording.
+        validation:
+          gt<>: [0.0]
+
   access:
     rules:
       publish:

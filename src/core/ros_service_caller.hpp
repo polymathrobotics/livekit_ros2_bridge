@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <future>
 #include <memory>
 #include <string>
@@ -32,10 +33,14 @@ class RosServiceCaller final
 public:
   using Response = ServiceCallResponse;
 
+  static constexpr std::chrono::milliseconds kDefaultTimeout{2000};
+
+  // `default_timeout` applies to a request without a positive timeout.
   RosServiceCaller(
     rclcpp::node_interfaces::NodeBaseInterface::SharedPtr base,
     rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
-    rclcpp::node_interfaces::NodeWaitablesInterface::SharedPtr waitables);
+    rclcpp::node_interfaces::NodeWaitablesInterface::SharedPtr waitables,
+    std::chrono::milliseconds default_timeout = kDefaultTimeout);
 
   ~RosServiceCaller();
 

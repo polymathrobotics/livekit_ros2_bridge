@@ -46,8 +46,15 @@ struct RuntimeConfig
     std::string sink_fragment;
   };
 
+  struct Rpc
+  {
+    // Deadline of a ros2.service.call request without a positive timeout_ms.
+    std::chrono::milliseconds service_call_default_timeout{std::chrono::seconds(2)};
+  };
+
   LiveKitConfig livekit;
   Watchdog watchdog;
+  Rpc rpc;
   AccessPolicy access_policy;
   SubscriptionQosConfig subscription_qos;
   video::StreamConfig video_stream;

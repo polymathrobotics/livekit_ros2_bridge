@@ -86,7 +86,8 @@ Runtime::Runtime(Runtime::NodeInterfaces interfaces, std::unique_ptr<RoomConnect
 , ros_service_caller_(
     interfaces.get_node_base_interface(),
     interfaces.get_node_graph_interface(),
-    interfaces.get_node_waitables_interface())
+    interfaces.get_node_waitables_interface(),
+    config_.rpc.service_call_default_timeout)
 , subscription_lease_manager_(
     interfaces.get_node_parameters_interface(),
     interfaces.get_node_topics_interface(),

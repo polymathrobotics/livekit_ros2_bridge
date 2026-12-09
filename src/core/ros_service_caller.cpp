@@ -66,7 +66,6 @@ using ros_interfaces::MessageBuffer;
 using ros_interfaces::ServiceTypeSupport;
 
 constexpr auto kLogThrottle = std::chrono::seconds(5);
-constexpr auto kDefaultTimeout = std::chrono::milliseconds(2000);
 constexpr int kMaxInflightPerRequester = 4;
 constexpr std::size_t kMaxCachedServiceClients = 256U;
 constexpr char kAnyServiceLogValue[] = "*";
@@ -242,7 +241,8 @@ struct RosServiceCaller::Impl
   Impl(
     rclcpp::node_interfaces::NodeBaseInterface::SharedPtr base,
     rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
-    rclcpp::node_interfaces::NodeWaitablesInterface::SharedPtr waitables);
+    rclcpp::node_interfaces::NodeWaitablesInterface::SharedPtr waitables,
+    std::chrono::milliseconds default_timeout);
 
   ClientPtr getClient(const std::string & service, const std::string & interface_type);
   void reserveInflightSlot(const std::string & requester);
@@ -301,6 +301,8 @@ struct RosServiceCaller::Impl
   rclcpp::node_interfaces::NodeBaseInterface::SharedPtr base;
   rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph;
   rclcpp::node_interfaces::NodeWaitablesInterface::SharedPtr waitables;
+  // Deadline of a request without a positive timeout.
+  std::chrono::milliseconds default_timeout;
   rclcpp::CallbackGroup::SharedPtr callback_group;
   std::shared_ptr<ServiceWaitable> waitable;
   std::unordered_map<std::string, ClientPtr> cached_clients;
@@ -744,10 +746,12 @@ private:
 RosServiceCaller::Impl::Impl(
   rclcpp::node_interfaces::NodeBaseInterface::SharedPtr base,
   rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
-  rclcpp::node_interfaces::NodeWaitablesInterface::SharedPtr waitables)
+  rclcpp::node_interfaces::NodeWaitablesInterface::SharedPtr waitables,
+  std::chrono::milliseconds default_timeout)
 : base(std::move(base))
 , graph(std::move(graph))
 , waitables(std::move(waitables))
+, default_timeout(default_timeout)
 , callback_group(this->base->get_default_callback_group())
 {
   waitable = std::make_shared<ServiceWaitable>(*this, this->base->get_context());
@@ -757,8 +761,9 @@ RosServiceCaller::Impl::Impl(
 RosServiceCaller::RosServiceCaller(
   rclcpp::node_interfaces::NodeBaseInterface::SharedPtr base,
   rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
-  rclcpp::node_interfaces::NodeWaitablesInterface::SharedPtr waitables)
-: impl_(std::make_unique<Impl>(std::move(base), std::move(graph), std::move(waitables)))
+  rclcpp::node_interfaces::NodeWaitablesInterface::SharedPtr waitables,
+  std::chrono::milliseconds default_timeout)
+: impl_(std::make_unique<Impl>(std::move(base), std::move(graph), std::move(waitables), default_timeout))
 {}
 
 RosServiceCaller::~RosServiceCaller()
@@ -859,7 +864,7 @@ std::future<RosServiceCaller::Response> RosServiceCaller::call(
 
     const auto timeout = request.timeout.has_value() && *request.timeout > std::chrono::milliseconds::zero()
                            ? *request.timeout
-                           : kDefaultTimeout;
+                           : impl_->default_timeout;
 
     impl_->inflight_calls.emplace(
       key,

@@ -142,10 +142,15 @@ bool waitForService(
     timeout);
 }
 
-RosServiceCaller makeServiceCaller(const std::shared_ptr<rclcpp::Node> & node)
+RosServiceCaller makeServiceCaller(
+  const std::shared_ptr<rclcpp::Node> & node,
+  std::chrono::milliseconds default_timeout = RosServiceCaller::kDefaultTimeout)
 {
   return RosServiceCaller(
-    node->get_node_base_interface(), node->get_node_graph_interface(), node->get_node_waitables_interface());
+    node->get_node_base_interface(),
+    node->get_node_graph_interface(),
+    node->get_node_waitables_interface(),
+    default_timeout);
 }
 
 ServiceCallRequest makeSetBoolRequest(
@@ -290,6 +295,32 @@ TEST_F(RosServiceCallerTest, UsesDefaultAndExplicitTimeoutsWhenServiceUnavailabl
       std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
     EXPECT_GE(elapsed, kExplicitTimeoutLowerBound);
     EXPECT_LT(elapsed, kExplicitTimeoutUpperBound);
+    EXPECT_EQ(expectRuntimeErrorMessage(future), "Service call timed out.");
+  }
+
+  caller.shutdown();
+}
+
+TEST_F(RosServiceCallerTest, UsesTheConfiguredDefaultTimeoutForRequestsWithoutOne)
+{
+  auto caller_node = std::make_shared<rclcpp::Node>("ros_service_caller_configured_timeout_node");
+
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(caller_node);
+
+  constexpr auto kConfiguredTimeout = std::chrono::milliseconds(400);
+  auto caller = makeServiceCaller(caller_node, kConfiguredTimeout);
+
+  for (const int timeout_ms : {0, -5}) {
+    const auto start = std::chrono::steady_clock::now();
+    auto future = caller.call("requester-1", makeSetBoolRequest("/nonexistent_service", timeout_ms));
+
+    ASSERT_TRUE(waitForFutureReady(executor, future, std::chrono::seconds(3)));
+
+    const auto elapsed =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
+    EXPECT_GE(elapsed, kConfiguredTimeout - kDefaultTimeoutSlack);
+    EXPECT_LT(elapsed, std::chrono::milliseconds(kDefaultTimeoutMs));
     EXPECT_EQ(expectRuntimeErrorMessage(future), "Service call timed out.");
   }
 

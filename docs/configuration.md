@@ -10,6 +10,7 @@ If a change affects LiveKit connection settings, access rules, QoS override matc
   - [LiveKit auth](#livekit-auth)
   - [Watchdog](#watchdog)
   - [Diagnostics](#diagnostics)
+  - [Service calls](#service-calls)
   - [Access rules](#access-rules)
   - [Video](#video)
     - [Defaults](#defaults)
@@ -68,6 +69,18 @@ The status is named `livekit_ros2_bridge: connection` and carries a `connection_
 | `Disconnected` | `ERROR` |
 
 Each change also logs a `connection_state_changed` event with the new `state`.
+
+### Service calls
+
+| Parameter | Default | Allowed values | Notes |
+| --- | --- | --- | --- |
+| `rpc.service_call.default_timeout_seconds` | `2.0` | double `> 0.0` | Deadline of a `ros2.service.call` request without a positive `timeout_ms` |
+
+Notes:
+
+- a request's own positive `timeout_ms` always wins
+- raise it when a service takes longer to answer than clients wait for, such as one that starts a recording by
+  subscribing to every topic: the call fails with a timeout and the late response is dropped
 
 ### Access rules
 

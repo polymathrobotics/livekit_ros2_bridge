@@ -14,6 +14,7 @@
 
 #include "core/runtime_config.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <exception>
@@ -137,6 +138,13 @@ RuntimeConfig loadRuntimeConfig(const rclcpp::node_interfaces::NodeParametersInt
     config.watchdog.enabled = params.health.watchdog.enabled;
     config.watchdog.recovery_timeout = std::chrono::duration_cast<std::chrono::milliseconds>(
       std::chrono::duration<double>(params.health.watchdog.recovery_timeout_seconds));
+
+    stage = "rpc_config";
+    // At least 1 ms: a positive deadline, as the validation requires.
+    config.rpc.service_call_default_timeout = std::max(
+      std::chrono::milliseconds(1),
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::duration<double>(params.rpc.service_call.default_timeout_seconds)));
 
     stage = "access_policy";
     config.access_policy = AccessPolicy(AccessPolicyConfig{
