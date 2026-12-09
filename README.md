@@ -91,6 +91,8 @@ For build, test, and release instructions, see [DEVELOPING.md](./DEVELOPING.md).
 
    Wait for `event=room_connected` in the node's log output.
 
+   See [Logging](./docs/logging.md) for the log format and the events the bridge emits.
+
 4. Connect a LiveKit client to the same room and use the resources you allowed.
 
 For a fast first success, allow one service or one small topic path first. Add more rules and video sources after that works.

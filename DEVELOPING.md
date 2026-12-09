@@ -49,6 +49,8 @@ includes:
 - a renamed or removed ROS parameter, or a changed default
 - a renamed or removed track, or a change to what the bridge publishes on ROS topics such as
   `/diagnostics`
+- a breaking change to a log event or its fields, as defined in the
+  [Stability](docs/logging.md#stability) section of the logging guide
 - dropping a supported ROS distro
 
 Before 1.0.0, breaking changes and new features bump the minor version, and fixes bump the patch
