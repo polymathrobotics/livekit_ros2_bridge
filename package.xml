@@ -29,6 +29,7 @@
 
   <!-- LiveKit and optional configured video sources may need the system CA bundle for TLS. -->
   <exec_depend>ca-certificates</exec_depend>
+  <exec_depend>gstreamer1.0-libav</exec_depend>
   <exec_depend>gstreamer1.0-plugins-base</exec_depend>
   <exec_depend>gstreamer1.0-plugins-good</exec_depend>
   <exec_depend>libcurl</exec_depend>
