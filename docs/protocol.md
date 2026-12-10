@@ -648,7 +648,8 @@ This method lets a client obtain message and service definitions before serializ
 - `request.payload_base64` MUST decode to a non-empty byte vector.
 - `interface_type` is optional; if omitted or blank, the bridge MUST require exactly one graph-advertised service type.
 - `timeout_ms`, when present, MUST be an integer.
-- Values `<= 0` MUST NOT disable timeouts; they MUST fall back to the bridge default of `2000` ms.
+- Values `<= 0` MUST NOT disable timeouts; they MUST fall back to the bridge default,
+  `rpc.service_call.default_timeout_seconds` (`2000` ms unless configured).
 - Anonymous calls MUST be rejected (see [Error Model](#error-model)).
 - The bridge MUST check authorization against `access.rules.service.*` after request parsing and before issuing the ROS request.
 - Each `caller_identity` MUST be limited to at most `4` in-flight service calls.

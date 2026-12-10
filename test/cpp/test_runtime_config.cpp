@@ -232,6 +232,30 @@ TEST_F(RuntimeConfigTest, WatchdogDefaultsAndOverridesLoadFromParameters)
   EXPECT_EQ(overridden_config.watchdog.recovery_timeout, std::chrono::milliseconds(12500));
 }
 
+TEST_F(RuntimeConfigTest, ServiceCallDefaultTimeoutLoadsFromParameters)
+{
+  const RuntimeConfig default_config =
+    loadRuntimeConfigForNode("startup_config_service_call_timeout_default", makeStaticTokenOptions());
+
+  EXPECT_EQ(default_config.rpc.service_call_default_timeout, std::chrono::seconds(2));
+
+  auto options = makeStaticTokenOptions();
+  options.append_parameter_override("rpc.service_call.default_timeout_seconds", 7.5);
+
+  const RuntimeConfig overridden_config =
+    loadRuntimeConfigForNode("startup_config_service_call_timeout_override", options);
+
+  EXPECT_EQ(overridden_config.rpc.service_call_default_timeout, std::chrono::milliseconds(7500));
+}
+
+TEST_F(RuntimeConfigTest, RejectsANonPositiveServiceCallDefaultTimeout)
+{
+  auto options = makeStaticTokenOptions();
+  options.append_parameter_override("rpc.service_call.default_timeout_seconds", 0.0);
+
+  expectConfigErrorContains("startup_config_service_call_timeout_zero", options, "default_timeout_seconds");
+}
+
 TEST_F(RuntimeConfigTest, AccessRulesLoadIntoRuntimeAccessPolicy)
 {
   auto options = makeStaticTokenOptions();
