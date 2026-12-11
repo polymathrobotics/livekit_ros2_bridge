@@ -477,6 +477,15 @@ TEST(LogEventTest, EmptyPlainValuesStayBareAndNullMutablePointersRenderNull)
     "null_mutable_if=<null>");
 }
 
+TEST(LogEventTest, NullptrLiteralAndNullCStringRenderNull)
+{
+  const char * const null_cstr = nullptr;
+
+  EXPECT_EQ(
+    makeSampleEvent().field("null_literal", nullptr).field("null_cstr", null_cstr).str(),
+    "event=sample_event null_literal=<null> null_cstr=<null>");
+}
+
 TEST(LogEventTest, FallbacksAreNeverQuotedEvenWhenTheyHoldUnsafeCharacters)
 {
   const char * const null_value = nullptr;

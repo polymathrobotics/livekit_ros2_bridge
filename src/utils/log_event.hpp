@@ -40,9 +40,9 @@ namespace livekit_ros2_bridge
 constexpr std::string_view kUnknownFieldValue = "<unknown>";
 constexpr std::string_view kUnknownExceptionValue = "unknown_exception";
 
-// Builds event=<name> plus ordered key=value fields; keys must be log-parser-safe.
-// Plain string values are bare when safe and quoted when they hold a space, quote, backslash, equals
-// sign or control character. Free text (errors, hints, caps) goes through fieldQuoted/fieldOrQuoted.
+// Builds event=<name> plus ordered key=value fields; keys must be log-parser-safe. Plain string values are
+// bare when safe, quoted when they hold a space, quote, backslash, equals sign or control character.
+// Free text (errors, hints) uses fieldQuoted/fieldOrQuoted, which always quote so `error="` stays searchable.
 class LogEvent
 {
 public:
@@ -372,11 +372,13 @@ private:
   template <typename T>
   static constexpr bool kIsStringLike = std::is_convertible_v<const T &, std::string_view>;
 
-  // Null char pointers render as <null>; paths use their native string so they are escaped like strings.
+  // Null char pointers and nullptr render as <null>; nullptr is not a pointer type but converts to const char *.
   template <typename T>
   void appendValue(const T & value)
   {
-    if constexpr (kIsStringLike<T>) {
+    if constexpr (std::is_null_pointer_v<T>) {
+      message_ << "<null>";
+    } else if constexpr (kIsStringLike<T>) {
       if constexpr (std::is_pointer_v<T>) {
         if (value == nullptr) {
           message_ << "<null>";
