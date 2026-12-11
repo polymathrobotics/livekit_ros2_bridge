@@ -1,0 +1,10 @@
+---
+livekit_ros2_bridge:
+  ros__parameters:
+    # Unreachable on purpose: the test covers startup validation, not connecting.
+    livekit.url: ws://127.0.0.1:9
+    livekit.token: smoke-test
+    access.rules.subscribe.allow: [/smoke_test]
+    video_other_ids: [cabin_pano]
+    # Every element here except avdec_h264 comes from plugins-good. If gstreamer1.0-libav is missing, startup throws.
+    video.other.cabin_pano.source: rtspsrc location=rtsp://127.0.0.1:9/none ! rtph264depay ! avdec_h264

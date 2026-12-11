@@ -188,7 +188,11 @@ target_include_directories(${PROJECT_NAME} PUBLIC
   "$<INSTALL_INTERFACE:include>"
 )
 install(DIRECTORY include/ DESTINATION include)
-install(TARGETS ${PROJECT_NAME})
+install(TARGETS ${PROJECT_NAME}
+  ARCHIVE DESTINATION lib
+  LIBRARY DESTINATION lib
+  RUNTIME DESTINATION bin
+)
 
 if(BUILD_TESTING)
   ament_auto_find_test_dependencies()
@@ -321,6 +325,19 @@ if(BUILD_TESTING)
   )
   set_tests_properties(test_gstreamer_leaks PROPERTIES
     ENVIRONMENT "GST_TRACERS=leaks;GST_DEBUG=GST_TRACER:7"
+  )
+
+  # Runs the installed node with an avdec_h264 source, so a missing GStreamer
+  # runtime dependency fails startup validation here instead of on a robot.
+  find_package(ament_cmake_test REQUIRED)
+  ament_add_test(
+    smoke_test_${PROJECT_NAME}_node
+    GENERATE_RESULT_FOR_RETURN_CODE_ZERO
+    COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/test/smoke/smoke_test_node.sh"
+      ros2 run ${PROJECT_NAME} ${PROJECT_NAME}_node
+      --ros-args --params-file "${CMAKE_CURRENT_SOURCE_DIR}/test/smoke/avdec_source.params.yaml"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+    TIMEOUT 60
   )
 endif()
 
