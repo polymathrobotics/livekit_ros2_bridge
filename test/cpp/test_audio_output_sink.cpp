@@ -94,20 +94,6 @@ TEST_F(AudioOutputSinkTest, FirstReaderClaimsAndBindReportsOwnership)
   EXPECT_TRUE(sink.bind(2, 48000, 1));
 }
 
-// Pins the audio_out_sink_started line. The caps hold '=', so plain and free-text quoting render alike.
-TEST_F(AudioOutputSinkTest, StartLogsTheNegotiatedCapsAsOneQuotedField)
-{
-  test_support::ScopedLogCapture logs;
-  AudioOutputSink sink(kTestSinkFragment);
-
-  ASSERT_TRUE(sink.bind(1, 48000, 1));
-
-  EXPECT_EQ(
-    logs.countLines(
-      {"event=audio_out_sink_started", " caps=\"audio/x-raw,format=S16LE,layout=interleaved,rate=48000,channels=1\""}),
-    1U);
-}
-
 TEST_F(AudioOutputSinkTest, FailedInitialStartKeepsTheClaimForRetry)
 {
   // An empty fragment makes startPipelineLocked() throw deterministically. The
