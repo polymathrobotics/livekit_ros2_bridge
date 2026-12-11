@@ -89,7 +89,7 @@ For build, test, and release instructions, see [DEVELOPING.md](./DEVELOPING.md).
      --params-file $(pwd)/livekit_bridge.params.yaml
    ```
 
-   Wait for `event=room_connected` in the node's log output.
+   Wait for `event=room_connected` in the node's log output; see [Logging](./docs/logging.md) for the format and events.
 
 4. Connect a LiveKit client to the same room and use the resources you allowed.
 
