@@ -446,7 +446,7 @@ TEST_F(SubscriptionLeaseManagerHeartbeatTest, InvalidHeartbeatPayloadIsDroppedWi
   EXPECT_TRUE(state_->published_data_track_names.empty());
 }
 
-TEST_F(SubscriptionLeaseManagerHeartbeatTest, LogsHostileSessionIdAsQuotedSingleLineValue)
+TEST_F(SubscriptionLeaseManagerHeartbeatTest, LogsHostileSessionIdAsQuotedEscapedValue)
 {
   auto manager = makeManager(access_policy_);
   const auto bind_heartbeat = makeHeartbeat({}, std::string("bad\"id\nx"));

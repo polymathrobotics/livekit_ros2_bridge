@@ -526,19 +526,24 @@ TEST_F(RosServiceCallerTest, RejectsEmptyRequesterIdentity)
   caller.shutdown();
 }
 
-TEST_F(RosServiceCallerTest, LogsHostileClientServiceNameAndInterfaceTypeAsQuotedSingleLineValues)
+TEST_F(RosServiceCallerTest, LogsHostileClientServiceNameAndInterfaceTypeAsQuotedEscapedValues)
 {
   auto caller_node = std::make_shared<rclcpp::Node>("ros_service_caller_hostile_log_node");
   auto caller = makeServiceCaller(caller_node);
   const auto request = makeSetBoolRequest("bad\"service\nx", kStandardRequestTimeoutMs, std::string("bad\"type\nx"));
 
   test_support::ScopedLogCapture logs;
-  auto future = caller.call("", request);
+  auto future = caller.call("requester-1", request);
   ASSERT_EQ(future.wait_for(std::chrono::milliseconds(0)), std::future_status::ready);
+  EXPECT_THROW(future.get(), std::runtime_error);
 
   EXPECT_EQ(
     logs.countLines(
-      {"event=service_call_rejected", " service=\"bad\\\"service\\nx\"", " interface_type=\"bad\\\"type\\nx\""}),
+      {"event=service_call_failed",
+       " reason=start_failed",
+       " service=\"bad\\\"service\\nx\"",
+       " interface_type=\"bad\\\"type\\nx\"",
+       " requester_identity=requester-1"}),
     1U);
   EXPECT_EQ(logs.countLines({"bad\"service"}), 0U);
   EXPECT_EQ(logs.countLines({"bad\"type"}), 0U);

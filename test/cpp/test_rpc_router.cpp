@@ -344,7 +344,7 @@ TEST_F(RpcRouterTest, ServiceCallRpcReturnsForbiddenWhenServiceIsDenied)
     "ROS service '/denied_service' not permitted.");
 }
 
-TEST_F(RpcRouterTest, RejectedRpcLogsHostileRequestIdAsQuotedSingleLineValue)
+TEST_F(RpcRouterTest, RejectedRpcLogsHostileRequestIdAsQuotedEscapedValue)
 {
   RpcRouterHarness harness(makeServicePolicy({"/allowed_service"}));
 
