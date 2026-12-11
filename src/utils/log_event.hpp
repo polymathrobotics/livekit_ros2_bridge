@@ -15,7 +15,6 @@
 #pragma once
 
 #include <exception>
-#include <filesystem>
 #include <optional>
 #include <ostream>
 #include <sstream>
@@ -57,8 +56,8 @@ public:
   LogEvent(LogEvent &&) = default;
   LogEvent & operator=(LogEvent &&) = default;
 
-  // Anything convertible to std::string_view (std::string, char *, char arrays, ...) and filesystem
-  // paths take the plain-string path, bare when safe and quoted otherwise; other types are streamed.
+  // Anything convertible to std::string_view (std::string, char *, char arrays, ...) takes the
+  // plain-string path, bare when safe and quoted otherwise; other types are streamed.
   template <typename T>
   LogEvent & field(std::string_view key, const T & value) &
   {
@@ -386,8 +385,6 @@ private:
         }
       }
       appendPlainString(std::string_view(value));
-    } else if constexpr (std::is_same_v<T, std::filesystem::path>) {
-      appendPlainString(value.string());
     } else {
       message_ << value;
     }

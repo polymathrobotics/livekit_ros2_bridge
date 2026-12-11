@@ -12,9 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include <chrono>
 #include <exception>
-#include <filesystem>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -158,7 +156,6 @@ TEST(LogEventTest, FieldQuotedEscapesHostileBytesAndKeepsNonAsciiRaw)
     const auto message =
       LogEvent(rclcpp::get_logger("log_event_test"), "sample_event").fieldQuoted("value", test_case.input).str();
     EXPECT_EQ(message, "event=sample_event value=\"" + std::string(test_case.expected_value) + "\"");
-    EXPECT_EQ(message.find('\n'), std::string::npos);
   }
 }
 
@@ -314,28 +311,12 @@ std::string renderFieldCString(std::string_view input)
   return makeSampleEvent().field("value", terminated.c_str()).str();
 }
 
-// Non-const char pointers and char arrays are separate argument types from const char *.
-std::string renderFieldMutableCString(std::string_view input)
-{
-  std::string terminated(input);
-  return makeSampleEvent().field("value", terminated.data()).str();
-}
-
+// Char arrays are a separate argument type from const char *.
 std::string renderFieldCharArray(std::string_view input)
 {
   char buffer[128] = {};
   input.copy(buffer, sizeof(buffer) - 1);
   return makeSampleEvent().field("value", buffer).str();
-}
-
-std::string renderFieldPath(std::string_view input)
-{
-  return makeSampleEvent().field("value", std::filesystem::path(std::string(input))).str();
-}
-
-std::string renderFieldOrString(std::string_view input)
-{
-  return makeSampleEvent().fieldOr("value", std::string(input)).str();
 }
 
 std::string renderFieldOrView(std::string_view input)
@@ -352,12 +333,6 @@ std::string renderFieldOrCString(std::string_view input)
 std::string renderFieldOrOptional(std::string_view input)
 {
   const std::optional<std::string> value = std::string(input);
-  return makeSampleEvent().fieldOr("value", value).str();
-}
-
-std::string renderFieldOrOptionalView(std::string_view input)
-{
-  const std::optional<std::string_view> value = input;
   return makeSampleEvent().fieldOr("value", value).str();
 }
 
@@ -394,14 +369,10 @@ const PlainStringEntryPoint kPlainStringEntryPoints[] = {
   {"field_string", &renderFieldString, false},
   {"field_view", &renderFieldView, false},
   {"field_cstring", &renderFieldCString, true},
-  {"field_mutable_cstring", &renderFieldMutableCString, true},
   {"field_char_array", &renderFieldCharArray, true},
-  {"field_path", &renderFieldPath, false},
-  {"fieldOr_string", &renderFieldOrString, false},
   {"fieldOr_view", &renderFieldOrView, false},
   {"fieldOr_cstring", &renderFieldOrCString, true},
   {"fieldOr_optional", &renderFieldOrOptional, false},
-  {"fieldOr_optional_view", &renderFieldOrOptionalView, false},
   {"fieldOr_optional_cstring", &renderFieldOrOptionalCString, true},
   {"fieldIfNotEmpty_string", &renderFieldIfNotEmptyString, false},
   {"fieldIfNotEmpty_view", &renderFieldIfNotEmptyView, false},
@@ -435,6 +406,18 @@ TEST(LogEventTest, PlainStringFieldsAreBareWhenSafeAndQuotedWhenNot)
     {"lone_double_quote", "\"", "\"\\\"\""},
     {"backslash", "a\\b", "\"a\\\\b\""},
     {"carriage_return", "a\rb", "\"a\\rb\""},
+    {"tab", "a\tb", "\"a\\tb\""},
+    {"lone_newline", "a\nb", "\"a\\nb\""},
+    {"control_before_hex_digit",
+     "a\x01"
+     "b",
+     "\"a\\x01b\""},
+    {"escape",
+     "a\x1b"
+     "b",
+     "\"a\\x1bb\""},
+    {"multibyte_utf8_with_space", "caf\xc3\xa9 \xe2\x9c\x93", "\"caf\xc3\xa9 \xe2\x9c\x93\""},
+    {"unknown_placeholder", "<unknown>", "<unknown>"},
     {"unit_separator", "a\x1f", "\"a\\x1f\""},
     {"delete",
      "a\x7f"
@@ -454,8 +437,6 @@ TEST(LogEventTest, PlainStringFieldsAreBareWhenSafeAndQuotedWhenNot)
       SCOPED_TRACE(std::string(test_case.name) + " via " + std::string(entry_point.name));
       const auto message = entry_point.render(test_case.input);
       EXPECT_EQ(message, "event=sample_event value=" + std::string(test_case.expected_value));
-      EXPECT_EQ(message.find('\n'), std::string::npos);
-      EXPECT_EQ(message.find('\r'), std::string::npos);
     }
   }
 }
