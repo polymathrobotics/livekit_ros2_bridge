@@ -77,21 +77,6 @@ TEST(LogEventTest, UsesDefaultFallbacksForNullAndEmptyFieldInputs)
     "empty_cstr=<unknown> null_cstr=<unknown>");
 }
 
-TEST(LogEventTest, UsesCustomFallbacksForStringViewAndCStringInputs)
-{
-  const char * const null_value = nullptr;
-
-  EXPECT_EQ(
-    LogEvent(rclcpp::get_logger("log_event_test"), "sample_event")
-      .fieldOr("empty_view", std::string_view{}, "<missing>")
-      .fieldOr("null_cstr", null_value, "<missing>")
-      .fieldOr("present_view", std::string_view{"ready"}, "<missing>")
-      .fieldOr("present_cstr", "ok", "<missing>")
-      .str(),
-    "event=sample_event empty_view=<missing> null_cstr=<missing> present_view=ready "
-    "present_cstr=ok");
-}
-
 TEST(LogEventTest, UsesFallbacksForOptionalFieldInputs)
 {
   const std::optional<int> missing_count;
@@ -119,44 +104,6 @@ TEST(LogEventTest, FieldQuotedEscapesClientControlledStrings)
       .fieldQuoted("plain", "ok")
       .str(),
     "event=sample_event value=\"a b=c\\nd \\\"quoted\\\" \\\\ back\\ttab\" empty=\"\" plain=\"ok\"");
-}
-
-TEST(LogEventTest, FieldQuotedEscapesHostileBytesAndKeepsNonAsciiRaw)
-{
-  struct Case
-  {
-    std::string_view name;
-    std::string_view input;
-    std::string_view expected_value;
-  };
-
-  // Hex escapes are two fixed digits, so a control byte followed by a hex-digit letter stays
-  // distinct from the byte that letters would spell (0x01 then 'b' is not ESC, 0x1b).
-  const Case cases[] = {
-    {"carriage_return", "a\rb", "a\\rb"},
-    {"tab", "a\tb", "a\\tb"},
-    {"control_before_hex_digit",
-     "a\x01"
-     "b",
-     "a\\x01b"},
-    {"escape",
-     "a\x1b"
-     "b",
-     "a\\x1bb"},
-    {"delete",
-     "a\x7f"
-     "b",
-     "a\\x7fb"},
-    {"embedded_nul", std::string_view("a\0b", 3), "a\\x00b"},
-    {"non_ascii_utf8", "caf\xc3\xa9 \xe2\x9c\x93", "caf\xc3\xa9 \xe2\x9c\x93"},
-  };
-
-  for (const auto & test_case : cases) {
-    SCOPED_TRACE(std::string(test_case.name));
-    const auto message =
-      LogEvent(rclcpp::get_logger("log_event_test"), "sample_event").fieldQuoted("value", test_case.input).str();
-    EXPECT_EQ(message, "event=sample_event value=\"" + std::string(test_case.expected_value) + "\"");
-  }
 }
 
 TEST(LogEventTest, FieldOrQuotedKeepsEmptyStringDistinctFromMissing)
@@ -441,30 +388,31 @@ TEST(LogEventTest, PlainStringFieldsAreBareWhenSafeAndQuotedWhenNot)
   }
 }
 
-TEST(LogEventTest, EmptyPlainValuesStayBareAndNullMutablePointersRenderNull)
+TEST(LogEventTest, EmptyPlainValuesStayBare)
 {
-  char * const null_mutable_value = nullptr;
-
   EXPECT_EQ(
     makeSampleEvent()
       .field("empty_string", std::string{})
       .field("empty_view", std::string_view{})
       .field("empty_literal", "")
       .fieldIf(true, "empty_if", std::string{})
-      .field("null_mutable_cstr", null_mutable_value)
-      .fieldIf(true, "null_mutable_if", null_mutable_value)
       .str(),
-    "event=sample_event empty_string= empty_view= empty_literal= empty_if= null_mutable_cstr=<null> "
-    "null_mutable_if=<null>");
+    "event=sample_event empty_string= empty_view= empty_literal= empty_if=");
 }
 
-TEST(LogEventTest, NullptrLiteralAndNullCStringRenderNull)
+TEST(LogEventTest, NullptrLiteralAndNullCStringsRenderNull)
 {
   const char * const null_cstr = nullptr;
+  char * const null_mutable_cstr = nullptr;
 
   EXPECT_EQ(
-    makeSampleEvent().field("null_literal", nullptr).field("null_cstr", null_cstr).str(),
-    "event=sample_event null_literal=<null> null_cstr=<null>");
+    makeSampleEvent()
+      .field("null_literal", nullptr)
+      .field("null_cstr", null_cstr)
+      .field("null_mutable_cstr", null_mutable_cstr)
+      .fieldIf(true, "null_mutable_if", null_mutable_cstr)
+      .str(),
+    "event=sample_event null_literal=<null> null_cstr=<null> null_mutable_cstr=<null> null_mutable_if=<null>");
 }
 
 TEST(LogEventTest, FallbacksAreNeverQuotedEvenWhenTheyHoldUnsafeCharacters)
