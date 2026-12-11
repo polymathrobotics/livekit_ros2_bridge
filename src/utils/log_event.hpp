@@ -89,8 +89,8 @@ public:
     return std::move(*this);
   }
 
-  // A null pointer cannot become a std::string_view, so it renders the unquoted `<null>`
-  // like field(const char *). This overload also keeps string literals unambiguous.
+  // A null pointer cannot become a std::string_view, so this overload renders it as the
+  // unquoted `<null>`, like field(). Any other pointer is forwarded to the string_view overload.
   LogEvent & fieldQuoted(std::string_view key, const char * value) &
   {
     if (value == nullptr) {
@@ -262,7 +262,8 @@ public:
     return std::move(*this);
   }
 
-  // A null pointer cannot become a std::string_view, so it renders the unquoted fallback.
+  // A null pointer cannot become a std::string_view, so this overload renders the unquoted
+  // fallback. Any other pointer is forwarded to the string_view overload.
   LogEvent & fieldOrQuoted(std::string_view key, const char * value, std::string_view fallback = kUnknownFieldValue) &
   {
     if (value == nullptr) {
@@ -321,7 +322,7 @@ public:
   LogEvent & fieldException(std::string_view key, std::exception_ptr error) &
   {
     if (error == nullptr) {
-      message_ << " " << key << "=" << kUnknownExceptionValue;
+      field(key, kUnknownExceptionValue);
       return *this;
     }
 
@@ -331,7 +332,7 @@ public:
       // Exception text is free text and can contain client input, so it is quoted.
       fieldQuoted(key, exc.what());
     } catch (...) {
-      message_ << " " << key << "=" << kUnknownExceptionValue;
+      field(key, kUnknownExceptionValue);
     }
     return *this;
   }
