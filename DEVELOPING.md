@@ -34,8 +34,8 @@ In the PR description:
 - describe what changes for users of the bridge
 - say clearly if the change is breaking (see [Releasing](#releasing))
 
-If the change adds, renames or removes a log event or field, or changes an event's level or an
-enumerated value, update [docs/logging.md](docs/logging.md) in the same PR.
+If the change renames or removes a log event or field that
+[docs/logging.md](docs/logging.md) lists, update it in the same PR.
 
 Don't change the version in `package.xml`; that happens in release PRs.
 
@@ -52,9 +52,8 @@ alert, dashboard or parser from working. That includes:
 - a renamed or removed ROS parameter, or a changed default
 - a renamed or removed track, or a change to what the bridge publishes on ROS topics such as
   `/diagnostics`
-- a renamed or removed log event or field, a renamed or removed value of an enumerated field such
-  as `reason`, or a changed level for an event, as documented in `docs/logging.md` (see
-  [Stability](docs/logging.md#stability) for what is covered)
+- a renamed or removed log event or field (see [Stability](docs/logging.md#stability) for what
+  is covered)
 - dropping a supported ROS distro
 
 Before 1.0.0, breaking changes and new features bump the minor version, and fixes bump the patch
