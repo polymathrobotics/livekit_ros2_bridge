@@ -45,10 +45,12 @@ both forms for every key.
 A placeholder is written bare in place of a value:
 
 - `<unknown>` for a missing or empty value, such as an empty `error` or `request_field`
-- `<absent>` for a `session_id`, or the `name` of `unsupported_heartbeat_kind`, that the client did
-  not send or sent empty
+- `<absent>` for a `session_id` that the client did not send or sent empty, and for the `name` of
+  `unsupported_heartbeat_kind` when the client did not send one (an empty `name` is written `""`)
 - `<null>` for a null string pointer
-- `unknown_exception` for an `error` when there was no exception or it was not a standard one
+- `unknown_exception` for an `error` when there was no exception or it was not a standard one. It
+  is bare on most events, but quoted (`error="unknown_exception"`) on the `*_sample_unpack_failed`
+  and `*_stream_capture_failed` events of the audio and video track publishers
 
 A few bare string fields have no placeholder, so an empty string is written as `key=` with nothing
 after it. A quoted empty string is `""`.
@@ -82,8 +84,9 @@ Every component logger is named `livekit_ros2_bridge.<component>`. In the Logger
 events table, `x` stands for the logger `livekit_ros2_bridge.x`. `(node)` is the node's own logger,
 which is named after the node (`livekit_ros2_bridge` by default, with the namespace prefix when the
 node runs in a namespace). ROS lets you change the level of one logger at startup. Component
-loggers are children of the node logger, so setting a level on `livekit_ros2_bridge` also changes
-every component logger, while setting it on one component changes only that component:
+loggers are children of the logger named `livekit_ros2_bridge`, so setting a level on that name
+changes every component logger, while setting it on one component changes only that component. In a
+namespace the node logger gets the namespace prefix and is not one of those children:
 
 ```bash
 # One component
@@ -159,7 +162,7 @@ union and the Notes column says which case is which.
 | `audio_stream_capture_failed_drop` | warn | `audio_track_publisher` | `stream_key`, `track_name`, `error` | Handing a frame to LiveKit failed, for example under backpressure; the frame is dropped and the stream stays up. |
 | `audio_stream_frame_captured` | info | `audio_track_publisher` | `stream_key`, `track_name`, `sample_rate`, `channels` | Logged once after each publish of the track. |
 | `audio_stream_pipeline_recovery_scheduled` | warn | `gstreamer_audio_stream` | `stream_key`, `reason`, `restart_delay_ms`, `count` | `reason` is free text. |
-| `audio_stream_publish_failed_retry` | warn | `audio_track_publisher` | `stream_key`, `track_name`, `error` | Publishing the audio track failed on the first frame; the publish is retried. |
+| `audio_stream_publish_failed_retry` | warn | `audio_track_publisher` | `stream_key`, `track_name`, `error` | Publishing the audio track failed; the frame is dropped and the publish is retried after a backoff. |
 | `audio_stream_restart_failed` | warn | `audio_track_publisher` | `stream_key`, `error`, `count` |  |
 | `audio_stream_sample_unpack_failed` | warn | `audio_track_publisher` | `stream_key`, `error` |  |
 | `audio_track_publish_failed` | warn | `room_connection` | `track_name`, `track_sample_rate`, `track_channels`, `error` |  |
@@ -229,7 +232,7 @@ union and the Notes column says which case is which.
 | `video_stream_input_codec_changed` | info | `ros_video_stream` | `stream_key`, `topic`, `previous_codec`, `codec` |  |
 | `video_stream_input_layout_changed` | info | `ros_video_stream` | `stream_key`, `topic`, `previous_width`?, `width`?, `previous_height`?, `height`?, `previous_stride`?, `stride`?, `previous_format`?, `format`? | Each changed attribute adds `previous_<attribute>` and the new value. |
 | `video_stream_passthrough_codec_changed` | warn | `video_track_publisher` | `stream_key`, `published_codec`, `source_codec`, `hint`, `count` | The frames are dropped; restart the bridge to publish the new codec. `hint` is free text. |
-| `video_stream_passthrough_discontinuity` | warn | `video_track_publisher` | `stream_key`, `count` | Delta frames are discarded until the next key frame. |
+| `video_stream_passthrough_discontinuity` | warn | `video_track_publisher` | `stream_key`, `count` | A gap was detected. Unless the frame is a key frame, delta frames are discarded until the next key frame. |
 | `video_stream_passthrough_feedback_failed` | warn | `video_track_publisher` | `stream_key`, `error`, `count` |  |
 | `video_stream_passthrough_key_frame_stalled` | warn | `video_track_publisher` | `stream_key`, `waited_ms`, `timeout_ms` |  |
 | `video_stream_passthrough_missing_parameter_sets` | warn | `video_track_publisher` | `stream_key`, `codec`, `hint` | Logged once per track publisher object; republishing does not reset it. `hint` is free text. |
