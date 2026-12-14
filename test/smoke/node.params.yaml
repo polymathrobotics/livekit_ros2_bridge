@@ -1,0 +1,10 @@
+---
+livekit_ros2_bridge:
+  ros__parameters:
+    # Unreachable on purpose: the test covers startup validation, not connecting.
+    livekit.url: ws://127.0.0.1:9
+    livekit.token: smoke-test
+    access.rules.subscribe.allow: [/smoke_test]
+    video_other_ids: [test_pattern]
+    # Only plugins-base elements, so the test needs no codec an application would choose.
+    video.other.test_pattern.source: videotestsrc is-live=true

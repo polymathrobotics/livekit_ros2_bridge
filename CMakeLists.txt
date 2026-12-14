@@ -327,15 +327,15 @@ if(BUILD_TESTING)
     ENVIRONMENT "GST_TRACERS=leaks;GST_DEBUG=GST_TRACER:7"
   )
 
-  # Runs the installed node with an avdec_h264 source, so a missing GStreamer
-  # runtime dependency fails startup validation here instead of on a robot.
+  # Runs the installed node with a configured video source, so an install or
+  # startup validation failure shows up here instead of on a robot.
   find_package(ament_cmake_test REQUIRED)
   ament_add_test(
     smoke_test_${PROJECT_NAME}_node
     GENERATE_RESULT_FOR_RETURN_CODE_ZERO
     COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/test/smoke/smoke_test_node.sh"
       ros2 run ${PROJECT_NAME} ${PROJECT_NAME}_node
-      --ros-args --params-file "${CMAKE_CURRENT_SOURCE_DIR}/test/smoke/avdec_source.params.yaml"
+      --ros-args --params-file "${CMAKE_CURRENT_SOURCE_DIR}/test/smoke/node.params.yaml"
     WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
     TIMEOUT 60
   )
