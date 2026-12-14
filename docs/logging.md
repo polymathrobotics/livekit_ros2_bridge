@@ -46,7 +46,7 @@ A placeholder is written bare in place of a value:
 
 - `<unknown>` for a missing or empty value, such as an empty `error` or `request_field`
 - `<absent>` for a `session_id`, or the `name` of `unsupported_heartbeat_kind`, that the client did
-  not send
+  not send or sent empty
 - `<null>` for a null string pointer
 - `unknown_exception` for an `error` when there was no exception or it was not a standard one
 
@@ -70,10 +70,10 @@ import re
 FIELD = re.compile(r'([a-z0-9_]+)=("(?:[^"\\]|\\.)*"|\S*)')
 ```
 
-For example, this line has a quoted `error` and a bare `requester_identity`:
+For example, this line has a quoted `error`, which contains spaces and `=`, and a bare `requester_identity`:
 
 ```text
-[WARN] [1767312000.123456789] [livekit_ros2_bridge.ros_topic_publisher]: event=topic_publish_request_rejected reason=invalid_request topic=/cmd_vel requester_identity=operator-1 interface_type=geometry_msgs/msg/Twist error="Unknown field \"linear_x\"" count=3
+[WARN] [1767312000.123456789] [livekit_ros2_bridge.ros_topic_publisher]: event=topic_publish_request_rejected reason=invalid_request topic=/cmd_vel requester_identity=operator-1 interface_type=geometry_msgs/msg/Twist error="type mismatch expected=geometry_msgs/msg/TwistStamped got=geometry_msgs/msg/Twist" count=3
 ```
 
 ## Logger names and levels
@@ -81,15 +81,16 @@ For example, this line has a quoted `error` and a bare `requester_identity`:
 Every component logger is named `livekit_ros2_bridge.<component>`. In the Logger column of the
 events table, `x` stands for the logger `livekit_ros2_bridge.x`. `(node)` is the node's own logger,
 which is named after the node (`livekit_ros2_bridge` by default, with the namespace prefix when the
-node runs in a namespace). A `--log-level livekit_ros2_bridge.<component>:=...` filter does not
-select it. ROS lets you change the level of one logger at startup:
+node runs in a namespace). ROS lets you change the level of one logger at startup. Component
+loggers are children of the node logger, so setting a level on `livekit_ros2_bridge` also changes
+every component logger, while setting it on one component changes only that component:
 
 ```bash
 # One component
 ros2 run livekit_ros2_bridge livekit_ros2_bridge_node --ros-args \
   --log-level livekit_ros2_bridge.rpc_router:=debug
 
-# The node logger, when the node has its default name and no namespace
+# The node logger and every component logger, when the node has its default name and no namespace
 ros2 run livekit_ros2_bridge livekit_ros2_bridge_node --ros-args \
   --log-level livekit_ros2_bridge:=debug
 ```
@@ -98,7 +99,7 @@ ros2 run livekit_ros2_bridge livekit_ros2_bridge_node --ros-args \
 
 | Level | Meaning in this bridge |
 | --- | --- |
-| `error` | Something failed with an exception, or the bridge could not do something it needs |
+| `error` | The bridge could not do something it needs, such as start, handle a request it accepted, or keep a component running |
 | `warn` | A request or packet the bridge refused, or something degraded that the bridge recovers from or carries on after |
 | `info` | Lifecycle and state changes, and notices about streaming |
 | `debug` | Detail that is only useful when diagnosing a problem |
@@ -106,6 +107,16 @@ ros2 run livekit_ros2_bridge livekit_ros2_bridge_node --ros-args \
 The level says how the bridge handled an event, not who caused it. A client that sends bad requests
 produces `warn` lines, and a client request or a remote service can also cause `error` lines, so an
 `error` line does not by itself mean a fault in the bridge.
+
+The level does not say whether the line has an `error` field either. Many `warn` events carry an
+`error` field, and some `error` events do not, so alert on the event name and level rather than on
+the presence of `error=`.
+
+One failure can log more than one line. A service call that fails to start logs `service_call_failed`,
+and the RPC router then logs `rpc_request_failed` (or `rpc_request_rejected`) for the same request.
+Only the router line carries `request_id`, so match the two on `requester_identity` and the time.
+A configuration failure logs `node_config_load_failed` and then `node_startup_failed`. Count events
+with this in mind.
 
 ## Events
 
@@ -134,7 +145,7 @@ union and the Notes column says which case is which.
 | `audio_out_reader_stopping` | info | `audio_out` | `track_sid`, `reason` | `reason` is `track_unpublished`, `track_unsubscribed`, `subscription_failed`, or `participant_disconnected`. |
 | `audio_out_sink_callback_failed` | error | `audio_out_sink` | `callback`, `error` | `callback` is `bus_sync_handler`. |
 | `audio_out_sink_frame_dropped` | debug | `audio_out_sink` | `reader_id`, `owner_id` | Frames from a reader that does not own the sink are dropped; logged when the dropped reader changes. |
-| `audio_out_sink_push_failed` | warn | `audio_out_sink` | `reason`, `flow_return`? | `reason` is `buffer_alloc_failed`, `buffer_map_failed`, or `push_return` (with `flow_return`). |
+| `audio_out_sink_push_failed` | warn | `audio_out_sink` | `reason`, `flow_return`? | `reason` is `buffer_alloc_failed`, `buffer_map_failed`, or `push_return` (with `flow_return`, the GStreamer flow return as a bare integer). |
 | `audio_out_sink_restart_failed` | warn | `audio_out_sink` | `error`, `count` |  |
 | `audio_out_sink_restart_scheduled` | warn | `audio_out_sink` | `reason`, `restart_delay_ms` | `reason` is free text. |
 | `audio_out_sink_start_failed` | warn | `audio_out_sink` | `error` |  |
@@ -159,9 +170,9 @@ union and the Notes column says which case is which.
 | `byte_stream_send_failed` | warn | `room_connection` | `topic`, `destination_identity`, `error` |  |
 | `byte_stream_send_skipped` | warn | `room_connection` | `topic`, `reason` | `reason` is `local_participant_unavailable`. |
 | `connection_state_changed` | info | `(node)` | `state` | `state` is `Connected`, `Reconnecting`, or `Disconnected`. |
-| `connection_watchdog_recovered` | info | `(node)` | `unhealthy_duration_seconds` |  |
-| `connection_watchdog_shutdown` | error | `(node)` | `shutdown_reason`, `recovery_timeout_seconds` | `shutdown_reason` is `recovery_timeout`. The process exits with a failure status shortly after this line, so later lines may be lost. |
-| `connection_watchdog_unhealthy` | info / warn | `(node)` | `reason`?, `connection_state`?, `recovery_timeout_seconds` | Logged at info with `reason=startup_connect_pending` at startup, and at warn with `connection_state` when the connection leaves `Connected`. |
+| `connection_watchdog_recovered` | info | `(node)` | `unhealthy_duration_seconds` | The connection watchdog events appear only when the watchdog is enabled. |
+| `connection_watchdog_shutdown` | error | `(node)` | `shutdown_reason`, `recovery_timeout_seconds` | `shutdown_reason` is `recovery_timeout`. The process exits with a failure status shortly after this line, so later lines may be lost. Only when the watchdog is enabled. |
+| `connection_watchdog_unhealthy` | info / warn | `(node)` | `reason`?, `connection_state`?, `recovery_timeout_seconds` | Logged at info with `reason=startup_connect_pending` at startup, and at warn with `connection_state` when the connection leaves `Connected`. At most one per outage, and only when the watchdog is enabled. |
 | `data_track_publish_failed` | warn | `data_track_publisher`, `room_connection` | `resource`?, `interface_type`?, `track_name`, `reason`?, `sdk_error_code`?, `error`? | From the data track publisher: subscribing failed (`resource`, `interface_type`, `error`). From the room connection: `reason` is `local_participant_unavailable` or `null_track`, or `sdk_error_code` and `error` carry the SDK failure. |
 | `data_track_published` | info | `room_connection` | `track_name`, `track_sid` |  |
 | `data_track_push_failed` | warn | `data_track_publisher` | `resource`, `track_name`, `sdk_error_code`, `error`, `count` |  |
@@ -177,14 +188,14 @@ union and the Notes column says which case is which.
 | `livekit_initialize_failed` | error | `room_connection` |  |  |
 | `livekit_packet_dropped` | warn | `(node)` | `reason`, `topic`, `requester_identity`, `count` | A data packet arrived on an unsupported topic (`reason=unsupported_topic`). |
 | `livekit_packet_rejected` | warn | `ros_topic_publisher`, `subscription_lease_manager` | `reason`, `requester_identity`?, `request_field`?, `error`?, `count` | `reason` is `missing_requester_identity` (no `requester_identity`, `request_field` or `error`), `invalid_publish_request` (publish topic; `request_field` is always present and is `<unknown>` when no field is named), or `invalid_heartbeat` (heartbeat topic; `request_field` only when the error names a field). |
-| `node_config_load_failed` | error | `runtime_config` | `stage`, `error` | The node does not start. `stage` is `parameters_interface_validation`, `parameter_snapshot`, `livekit_config`, `health_config`, `access_policy`, `subscription_qos_config`, `video_config`, `audio_config`, or `audio_output_config`. |
+| `node_config_load_failed` | error | `runtime_config` | `stage`, `error` | `stage` is `parameters_interface_validation`, `parameter_snapshot`, `livekit_config`, `health_config`, `access_policy`, `subscription_qos_config`, `video_config`, `audio_config`, or `audio_output_config`. The node does not start; it is followed by `node_startup_failed`. |
 | `node_shutdown_start` | info | `(node)` |  |  |
 | `node_startup` | info | `(node)` | `version`, `protocol_version` |  |
 | `node_startup_failed` | error | `(node)` | `error` | The node does not start. |
-| `remote_track_published` | info | `audio_out` | `participant_identity`, `track_sid`, `track_name` |  |
+| `remote_track_published` | info | `audio_out` | `participant_identity`, `track_sid`, `track_name` | Only for the track the bridge plays as audio output. |
 | `remote_track_snapshot_failed` | error | `room_connection` | `reason` | `reason` is `outside_room_event`. |
 | `remote_track_subscribe_failed` | warn / error | `room_connection` | `reason`?, `participant_identity`, `track_sid`, `error`? | `reason=outside_room_event` is logged at error; `reason=publication_unavailable` and an SDK `error` are logged at warn. |
-| `remote_track_unpublished` | info | `audio_out` | `participant_identity`, `track_sid`, `track_name` |  |
+| `remote_track_unpublished` | info | `audio_out` | `participant_identity`, `track_sid`, `track_name` | Only for the track the bridge plays as audio output. |
 | `room_connect_failed` | error | `room_connection` | `reason`, `url`, `token_present`, `error`? | `reason` is `connect_returned_false`, `exception` (with `error`), or `local_participant_unavailable`. |
 | `room_connected` | info | `room_connection` | `url`, `room_sid`, `room_name` |  |
 | `room_disconnected` | warn | `room_connection` | `disconnect_reason` | `disconnect_reason` is the SDK's reason name. |
