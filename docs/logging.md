@@ -44,7 +44,9 @@ both forms for every key.
 
 A placeholder is written bare in place of a value:
 
-- `<unknown>` for a missing or empty value, such as an empty `error` or `request_field`
+- `<unknown>` for a missing or empty value where the event gives one a placeholder, such as an empty
+  `error` on some events or the `request_field` of `invalid_publish_request`. An empty value where
+  there is no placeholder is written `""` if the key is quoted, and `key=` if it is bare
 - `<absent>` for a `session_id` that the client did not send or sent empty, and for the `name` of
   `unsupported_heartbeat_kind` when the client did not send one (an empty `name` is written `""`)
 - `<null>` for a null string pointer
@@ -71,6 +73,10 @@ import re
 
 FIELD = re.compile(r'([a-z0-9_]+)=("(?:[^"\\]|\\.)*"|\S*)')
 ```
+
+The regex returns raw tokens. For a quoted token, drop the surrounding quotes and decode the escapes
+listed above. Ignore lines that do not contain `event=`, since other components can write to the same
+console stream.
 
 For example, this line has a quoted `error`, which contains spaces and `=`, and a bare `requester_identity`:
 
@@ -115,11 +121,20 @@ The level does not say whether the line has an `error` field either. Many `warn`
 `error` field, and some `error` events do not, so alert on the event name and level rather than on
 the presence of `error=`.
 
-One failure can log more than one line. A service call that fails to start logs `service_call_failed`,
-and the RPC router then logs `rpc_request_failed` (or `rpc_request_rejected`) for the same request.
-Only the router line carries `request_id`, so match the two on `requester_identity` and the time.
-A configuration failure logs `node_config_load_failed` and then `node_startup_failed`. Count events
-with this in mind.
+One failure can log more than one line, so count events with this in mind:
+
+- A service call that fails to start logs `service_call_failed` (error), and the RPC router then logs
+  `rpc_request_failed` (error) for the same request.
+- A service call the bridge refuses logs `service_call_rejected` (warn). For
+  `interface_type_resolution_failed` the router then logs a warn `rpc_request_rejected`. For
+  `requester_inflight_limit_reached` and `shutdown` it logs an error `rpc_request_failed`, so a
+  client that hits the per-requester call limit also produces an error line.
+- A service call that times out logs `service_calls_settled` (warn), and then an error
+  `rpc_request_failed` for each call.
+- A configuration failure logs `node_config_load_failed` and then `node_startup_failed`.
+
+Only the router lines carry `request_id`, so match the service caller line to them on
+`requester_identity` and the time.
 
 ## Events
 
@@ -130,7 +145,7 @@ the Notes column says which. In the Fields column:
 
 - a key ending in `?` is not on every line of the event: it is present only in some cases, or only
   at some of the places that log the event. A key without `?` is always present; where an empty
-  value gets a placeholder, the value is `<unknown>` (see [Values](#values))
+  value gets a placeholder, the value is `<unknown>` or `<absent>` (see [Values](#values))
 - `count` is explained under [Rate limiting](#rate-limiting)
 
 Where an event is logged from several places with different fields or levels, the row shows the
@@ -174,11 +189,11 @@ union and the Notes column says which case is which.
 | `byte_stream_send_skipped` | warn | `room_connection` | `topic`, `reason` | `reason` is `local_participant_unavailable`. |
 | `connection_state_changed` | info | `(node)` | `state` | `state` is `Connected`, `Reconnecting`, or `Disconnected`. |
 | `connection_watchdog_recovered` | info | `(node)` | `unhealthy_duration_seconds` | The connection watchdog events appear only when the watchdog is enabled. |
-| `connection_watchdog_shutdown` | error | `(node)` | `shutdown_reason`, `recovery_timeout_seconds` | `shutdown_reason` is `recovery_timeout`. The process exits with a failure status shortly after this line, so later lines may be lost. Only when the watchdog is enabled. |
+| `connection_watchdog_shutdown` | error | `(node)` | `shutdown_reason`, `recovery_timeout_seconds` | `shutdown_reason` is `recovery_timeout`. The process exits with a failure status shortly after this line, so later lines may be lost. Only when the watchdog is enabled (`health.watchdog.enabled`, on by default; see [configuration](configuration.md)). |
 | `connection_watchdog_unhealthy` | info / warn | `(node)` | `reason`?, `connection_state`?, `recovery_timeout_seconds` | Logged at info with `reason=startup_connect_pending` at startup, and at warn with `connection_state` when the connection leaves `Connected`. At most one per outage, and only when the watchdog is enabled. |
 | `data_track_publish_failed` | warn | `data_track_publisher`, `room_connection` | `resource`?, `interface_type`?, `track_name`, `reason`?, `sdk_error_code`?, `error`? | From the data track publisher: subscribing failed (`resource`, `interface_type`, `error`). From the room connection: `reason` is `local_participant_unavailable` or `null_track`, or `sdk_error_code` and `error` carry the SDK failure. |
 | `data_track_published` | info | `room_connection` | `track_name`, `track_sid` |  |
-| `data_track_push_failed` | warn | `data_track_publisher` | `resource`, `track_name`, `sdk_error_code`, `error`, `count` |  |
+| `data_track_push_failed` | warn | `data_track_publisher` | `resource`, `track_name`, `sdk_error_code`, `error`, `count` | `sdk_error_code` is an SDK enum name; the values come from the SDK and are not covered by [Stability](#stability). |
 | `data_track_unpublish_failed` | warn | `room_connection` | `track_name`, `track_sid`, `error` |  |
 | `data_track_unpublished` | info | `room_connection` | `track_name`, `track_sid` |  |
 | `echo_once_send_failed` | warn | `subscription_lease_manager` | `resource`, `requester_identity`, `error`, `count` | Dispatching an echo-once reply failed; the client is told to retry. |
@@ -211,7 +226,7 @@ union and the Notes column says which case is which.
 | `rpc_method_unregistration_failed` | error | `room_connection` | `method`, `error` |  |
 | `rpc_request_failed` | error | `room_connection`, `rpc_router` | `method`, `request_id`, `requester_identity`, `service`?, `error` | A handler failed for a reason other than request validation; a client request or a remote service call (for example one that timed out) can trigger it. The client receives an internal error. |
 | `rpc_request_rejected` | warn | `rpc_router` | `method`, `request_id`, `requester_identity`, `reason`, `request_field`?, `service`?, `resource`?, `error`? | `reason` is `unauthorized` (no caller identity), `forbidden` (access policy; `service` or `resource` is set), or `invalid_request` (validation; `request_field` names the offending field when known). |
-| `service_call_failed` | error | `ros_service_caller` | `reason`, `service`, `interface_type`, `requester_identity`, `error` | `reason=start_failed`. Creating the service client, building the request or sending it failed for an accepted call; a client request can trigger it, for example an invalid service name or a body that does not fit the interface. |
+| `service_call_failed` | error | `ros_service_caller` | `reason`, `service`, `interface_type`, `requester_identity`, `error` | `reason=start_failed`. Creating the service client, building the request or sending it failed for an accepted call; a client request can trigger it, for example a body that does not fit the interface. A malformed service name is rejected earlier and logs `rpc_request_rejected` instead. |
 | `service_call_rejected` | warn | `ros_service_caller` | `reason`, `service`, `interface_type`, `requester_identity`, `error`? | `reason` is `shutdown`, `missing_requester_identity`, `interface_type_resolution_failed` (carries `error`), or `requester_inflight_limit_reached`. |
 | `service_calls_settled` | info / warn | `ros_service_caller` | `reason`, `count`, `requester_identity`? | Pending calls were failed in bulk. `reason=timeout` is logged at warn; `requester_disconnected` (with `requester_identity`) and `shutdown` at info. `count` is the number of calls. Not rate limited. |
 | `service_response_dropped` | warn | `ros_service_caller` | `reason`, `service`, `interface_type`, `count` | A response arrived with no matching pending call (`reason=late_or_unknown_pending_call`). |
@@ -239,7 +254,7 @@ union and the Notes column says which case is which.
 | `video_stream_passthrough_over_budget` | warn | `video_track_publisher` | `stream_key`, `bitrate_bps`, `target_bitrate_bps` |  |
 | `video_stream_passthrough_resumed` | info | `video_track_publisher` | `stream_key`, `discarded_frames`, `count` | `discarded_frames` were dropped while waiting for a key frame. |
 | `video_stream_passthrough_send_failed` | warn | `video_track_publisher` | `stream_key`, `error`, `count` |  |
-| `video_stream_passthrough_viewer_key_frame_request` | info | `video_track_publisher` | `stream_key`, `count` | `count` is the number of key frame requests made to the source, not of viewer requests. |
+| `video_stream_passthrough_viewer_key_frame_request` | info | `video_track_publisher` | `stream_key`, `count` | `count` is the number of viewer-triggered key frame requests passed on to the source since the last line; requests the key frame throttle holds back are not counted. |
 | `video_stream_passthrough_waiting_for_key_frame` | info | `video_track_publisher` | `stream_key`, `discarded_frames`, `count` | `discarded_frames` is the running total. |
 | `video_stream_pipeline_recovery_disabled` | warn | `ros_video_stream` | `stream_key`, `reason`, `count` | The next image message starts a new pipeline. `reason` is free text. |
 | `video_stream_pipeline_recovery_scheduled` | warn | `gstreamer_video_stream` | `stream_key`, `reason`, `restart_delay_ms`, `count`, `hint`?, `offered_caps`? | `reason` is free text. `hint` is added for caps mismatches and `offered_caps` when known. |
