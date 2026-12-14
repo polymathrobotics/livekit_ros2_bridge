@@ -78,11 +78,9 @@ produces `warn` lines, and a client request or a remote service can also cause `
 `error` line does not by itself mean a fault in the bridge. Alert on the event name and level, not
 on whether a line has an `error=` field.
 
-One failure can log more than one line. A service call that fails to start logs
-`service_call_failed` and then `rpc_request_failed`, and a client that hits the per-requester call
-limit logs a warn `service_call_rejected` and then an error `rpc_request_failed`. A configuration
-failure logs `node_config_load_failed` and then `node_startup_failed`. Count events with this in
-mind.
+One failure can log more than one line, at different levels. For example, a client that hits the
+per-requester call limit logs a warn `service_call_rejected` and then an error `rpc_request_failed`.
+Count events with this in mind.
 
 ## Events
 
