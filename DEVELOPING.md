@@ -34,8 +34,8 @@ In the PR description:
 - describe what changes for users of the bridge
 - say clearly if the change is breaking (see [Releasing](#releasing))
 
-If the change renames or removes a log event or field that
-[docs/logging.md](docs/logging.md) lists, update it in the same PR.
+If the change renames or removes a log event or field, update
+[docs/logging.md](docs/logging.md) in the same PR.
 
 Don't change the version in `package.xml`; that happens in release PRs.
 
