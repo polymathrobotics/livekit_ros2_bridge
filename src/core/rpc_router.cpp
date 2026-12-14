@@ -15,7 +15,12 @@
 #include "core/rpc_router.hpp"
 
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
 #include <exception>
+#include <future>
+#include <memory>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -38,6 +43,7 @@
 #include "protocol/validation_error.hpp"
 #include "rclcpp/logging.hpp"
 #include "ros_interfaces/definition_lookup.hpp"
+#include "utils/event_throttle.hpp"
 #include "utils/log_event.hpp"
 
 namespace livekit_ros2_bridge
@@ -57,12 +63,71 @@ constexpr std::array<const char *, 6> kMethods{
   protocol::kCapabilityMethod,
 };
 
+constexpr auto kLogThrottle = std::chrono::seconds(5);
+
+// Shared by every router; a stuck executor makes all pending requests time out together.
+EventThrottle executor_busy_log_throttle{kLogThrottle};
+
+// Thrown when the ROS executor did not answer in time; it maps to an internal RPC error.
+class ExecutorBusyError : public std::runtime_error
+{
+public:
+  ExecutorBusyError()
+  : std::runtime_error("Bridge is busy, try again shortly.")
+  {}
+};
+
+// Runs work on the ROS executor and waits at most `limit` for its answer. Whichever side claims the
+// work first wins: if the wait ends first, the executor skips the work when it finally runs it.
+// Work that had already started is not undone and its result is dropped.
+template <typename WorkT>
+auto submitAbandonable(RosExecutorQueue & queue, std::chrono::milliseconds limit, WorkT work)
+{
+  auto claimed = std::make_shared<std::atomic<bool>>(false);
+  auto future = queue.submit([claimed, work = std::move(work)]() mutable {
+    if (claimed->exchange(true)) {
+      throw ExecutorBusyError();
+    }
+    return work();
+  });
+
+  if (future.wait_for(limit) != std::future_status::ready) {
+    claimed->exchange(true);
+    throw ExecutorBusyError();
+  }
+
+  return future.get();
+}
+
+void logExecutorBusy(
+  const char * method, const livekit::RpcInvocationData & invocation, std::optional<std::string_view> service)
+{
+  const std::size_t pending = executor_busy_log_throttle.record();
+  if (pending == 0U) {
+    return;
+  }
+
+  LogEvent event(kLogger, "rpc_executor_busy");
+  event.field("method", method)
+    .fieldOr("request_id", invocation.request_id)
+    .fieldOr("requester_identity", invocation.caller_identity);
+  if (service) {
+    event.fieldOr("service", *service);
+  }
+  event.field("count", pending).warn();
+}
+
 [[noreturn]] void throwRpcError(
   const char * method,
   const livekit::RpcInvocationData & invocation,
   const std::exception & exc,
   std::optional<std::string_view> service = std::nullopt)
 {
+  if (dynamic_cast<const ExecutorBusyError *>(&exc) != nullptr) {
+    logExecutorBusy(method, invocation, service);
+    throw livekit::RpcError(protocol::kInternalRpcCode, exc.what());
+  }
+
   // Payload/range validation maps to invalid_request; arbitrary exceptions become internal.
   const bool invalid_request = dynamic_cast<const std::invalid_argument *>(&exc) != nullptr ||
                                dynamic_cast<const std::out_of_range *>(&exc) != nullptr;
@@ -160,13 +225,15 @@ RpcRouter::RpcRouter(
   RosExecutorQueue & queue,
   RosServiceCaller & caller,
   SubscriptionLeaseManager & lease_manager,
-  CapabilityFeatures features)
+  CapabilityFeatures features,
+  std::chrono::milliseconds executor_wait_limit)
 : graph_(std::move(graph))
 , policy_(policy)
 , queue_(queue)
 , caller_(caller)
 , lease_manager_(lease_manager)
 , features_(std::move(features))
+, executor_wait_limit_(executor_wait_limit)
 {}
 
 RpcRouter::~RpcRouter()
@@ -242,12 +309,14 @@ std::optional<std::string> RpcRouter::callService(const livekit::RpcInvocationDa
     // Keep the normalized service name available after request ownership moves to the executor.
     const std::string service = request.name;
     try {
-      auto submit_future =
-        queue_.submit([this, requester_identity = invocation.caller_identity, request = std::move(request)]() mutable {
+      auto result_future = submitAbandonable(
+        queue_,
+        executor_wait_limit_,
+        [this, requester_identity = invocation.caller_identity, request = std::move(request)]() {
           return caller_.call(requester_identity, request);
         });
-      auto result_future = submit_future.get();
 
+      // This wait is bounded by the service-call timeout, not by executor_wait_limit_.
       return protocol::services::serialize(result_future.get());
     } catch (const std::exception & exc) {
       throwRpcError(protocol::kCallServiceMethod, invocation, exc, std::string_view(service));
@@ -280,10 +349,10 @@ std::optional<std::string> RpcRouter::listServices(const livekit::RpcInvocationD
 {
   return withCallerIdentity(protocol::kListServicesMethod, invocation, [this, &invocation]() {
     auto request = protocol::resources::parse(invocation.payload);
-    auto future = queue_.submit([this, request = std::move(request)]() mutable {
-      return filterResources(graph_->get_service_names_and_types(), policy_, AccessOperation::CallService, request);
-    });
-    return protocol::resources::serializeServices(future.get());
+    return protocol::resources::serializeServices(
+      submitAbandonable(queue_, executor_wait_limit_, [this, request = std::move(request)]() {
+        return filterResources(graph_->get_service_names_and_types(), policy_, AccessOperation::CallService, request);
+      }));
   });
 }
 
@@ -291,10 +360,10 @@ std::optional<std::string> RpcRouter::listTopics(const livekit::RpcInvocationDat
 {
   return withCallerIdentity(protocol::kListTopicsMethod, invocation, [this, &invocation]() {
     auto request = protocol::resources::parse(invocation.payload);
-    auto future = queue_.submit([this, request = std::move(request)]() mutable {
-      return filterResources(graph_->get_topic_names_and_types(), policy_, AccessOperation::Subscribe, request);
-    });
-    return protocol::resources::serializeTopics(future.get());
+    return protocol::resources::serializeTopics(
+      submitAbandonable(queue_, executor_wait_limit_, [this, request = std::move(request)]() {
+        return filterResources(graph_->get_topic_names_and_types(), policy_, AccessOperation::Subscribe, request);
+      }));
   });
 }
 
@@ -317,14 +386,14 @@ std::optional<std::string> RpcRouter::requestEchoOnce(const livekit::RpcInvocati
       throw livekit::RpcError(protocol::kForbiddenRpcCode, "ROS topic '" + request.name + "' not permitted.");
     }
 
-    // The lookup + dispatch reads the shared subscription map, which the ROS executor owns; marshal
-    // it there (the callService pattern) and block only on the tiny sent/none outcome. The byte
-    // stream the dispatch may trigger is itself non-blocking, so the executor is never stuck on it.
-    auto future = queue_.submit(
+    // The lookup + dispatch reads the shared subscription map, which the ROS executor owns, so it
+    // runs there. The byte stream it may trigger is non-blocking, so the executor is never stuck on it.
+    return protocol::echo_once::serialize(submitAbandonable(
+      queue_,
+      executor_wait_limit_,
       [this, kind = request.kind, name = request.name, requester_identity = invocation.caller_identity]() {
         return lease_manager_.dispatchEchoOnce(kind, name, requester_identity);
-      });
-    return protocol::echo_once::serialize(future.get());
+      }));
   });
 }
 

@@ -146,9 +146,11 @@ The bridge MUST NOT invent a reply channel for a domain that does not have one. 
 | `2400` | invalid request | bad JSON, wrong field types, empty canonical names, payload decode failures, out-of-range values |
 | `2401` | unauthorized | missing `caller_identity` |
 | `2403` | forbidden | access policy denies the requested service or topic |
-| `2500` | internal | ROS graph failures, client creation failures, runtime exceptions, late service-call failures |
+| `2500` | internal | ROS graph failures, client creation failures, runtime exceptions, late service-call failures, bridge busy |
 
 Input validation errors (bad arguments, out-of-range values) MUST map to `2400`. All other unhandled errors MUST map to `2500` unless the handler has already raised a more specific code.
+
+On `ros2.service.call`, `ros2.service.list`, `ros2.topic.list` and `ros2.topic.echo.once`, a `2500` with a "bridge is busy" message means the ROS executor did not answer within `10` s, separate from the `timeout_ms` of a service call. Clients SHOULD retry with backoff; a retried `ros2.service.call` may very rarely run twice, because work that had already started is not undone.
 
 These codes are stable. New codes MAY be added in later protocol versions; clients SHOULD treat unrecognized codes as equivalent to `2500`.
 

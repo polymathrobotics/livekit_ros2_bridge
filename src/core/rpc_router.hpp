@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <optional>
 #include <string>
 #include <vector>
@@ -42,13 +43,18 @@ struct CapabilityFeatures
 class RpcRouter
 {
 public:
+  // The longest a handler waits for the ROS executor to answer before replying that the bridge is
+  // busy. A service call's wait for the response is bounded separately by its own timeout.
+  static constexpr std::chrono::milliseconds kDefaultExecutorWaitLimit{10000};
+
   RpcRouter(
     rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
     const AccessPolicy & policy,
     RosExecutorQueue & queue,
     RosServiceCaller & caller,
     SubscriptionLeaseManager & lease_manager,
-    CapabilityFeatures features = {});
+    CapabilityFeatures features = {},
+    std::chrono::milliseconds executor_wait_limit = kDefaultExecutorWaitLimit);
   ~RpcRouter();
 
   RpcRouter(const RpcRouter &) = delete;
@@ -81,6 +87,7 @@ private:
   std::optional<std::string> capability(const livekit::RpcInvocationData & invocation);
 
   CapabilityFeatures features_;
+  std::chrono::milliseconds executor_wait_limit_;
 };
 
 }  // namespace livekit_ros2_bridge

@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -42,6 +43,7 @@
 #include "std_srvs/srv/set_bool.hpp"
 #include "support/fake_room_connection.hpp"
 #include "support/ros_test_support.hpp"
+#include "support/scoped_log_capture.hpp"
 #include "utils/serialized_message.hpp"
 
 namespace livekit_ros2_bridge
@@ -191,7 +193,10 @@ AccessPolicy makeServicePolicy(std::vector<std::string> allow = {}, std::vector<
 class RpcRouterHarness
 {
 public:
-  explicit RpcRouterHarness(const AccessPolicy & policy = AccessPolicy(), CapabilityFeatures features = {})
+  explicit RpcRouterHarness(
+    const AccessPolicy & policy = AccessPolicy(),
+    CapabilityFeatures features = {},
+    std::chrono::milliseconds executor_wait_limit = RpcRouter::kDefaultExecutorWaitLimit)
   : node(std::make_shared<rclcpp::Node>(nextNodeName("rpc_router_test_node")))
   , queue(RosExecutorQueue::NodeInterfaces(*node))
   , caller(node->get_node_base_interface(), node->get_node_graph_interface(), node->get_node_waitables_interface())
@@ -203,7 +208,8 @@ public:
       node->get_node_graph_interface(),
       connection,
       makeSubscribePolicy({"*"}))
-  , router(node->get_node_graph_interface(), policy, queue, caller, lease_manager, std::move(features))
+  , router(
+      node->get_node_graph_interface(), policy, queue, caller, lease_manager, std::move(features), executor_wait_limit)
   {
     router.registerRpcs(connection);
   }
@@ -227,6 +233,38 @@ public:
 
 class RpcRouterTest : public test_support::RclcppTestSuite
 {};
+
+bool queueIsDrained(RpcRouterHarness & harness, rclcpp::executors::SingleThreadedExecutor & executor)
+{
+  // Queued work runs in FIFO order, so once this later task has run everything before it has too.
+  auto sentinel = harness.queue.submit([]() {});
+  return test_support::spinUntil(
+    executor, [&]() { return sentinel.wait_for(std::chrono::seconds(0)) == std::future_status::ready; });
+}
+
+// Subscribes the bridge to a transient_local topic and spins until its cache holds a message.
+// Returns null when the cache never filled. The caller keeps the publisher alive.
+rclcpp::Publisher<sensor_msgs::msg::BatteryState>::SharedPtr cacheTransientLocalTopic(
+  RpcRouterHarness & harness, rclcpp::executors::SingleThreadedExecutor & executor, const std::string & topic)
+{
+  rclcpp::QoS transient_local_qos(1);
+  transient_local_qos.transient_local();
+  auto publisher = harness.node->create_publisher<sensor_msgs::msg::BatteryState>(topic, transient_local_qos);
+  executor.add_node(harness.node);
+  if (!test_support::spinUntil(executor, [&]() { return harness.node->get_topic_names_and_types().count(topic) > 0U; }))
+  {
+    return nullptr;
+  }
+
+  // Subscribing caches the transient_local sample; publish until the bridge has received and cached it.
+  harness.lease_manager.handleHeartbeatPayload("participant-1", makeSubscribeHeartbeat(topic));
+  const auto message = makeBatteryState();
+  const bool cached = test_support::spinUntil(executor, [&]() {
+    publisher->publish(message);
+    return !harness.connection.state->pushed_data_track_frames.empty();
+  });
+  return cached ? publisher : nullptr;
+}
 
 TEST_F(RpcRouterTest, RegisteredRpcHandlersRequireCallerIdentityBeforeParsing)
 {
@@ -553,22 +591,10 @@ TEST_F(RpcRouterTest, TopicEchoOnceRpcSendsStreamToCallerForCachedTransientLocal
   RpcRouterHarness harness(makeSubscribePolicy({"*"}));
   const std::string topic = "/rpc_router/echo_once_transient_local";
 
-  rclcpp::QoS transient_local_qos(1);
-  transient_local_qos.transient_local();
-  auto publisher = harness.node->create_publisher<sensor_msgs::msg::BatteryState>(topic, transient_local_qos);
-
   rclcpp::executors::SingleThreadedExecutor executor;
-  executor.add_node(harness.node);
-  ASSERT_TRUE(
-    test_support::spinUntil(executor, [&]() { return harness.node->get_topic_names_and_types().count(topic) > 0U; }));
-
-  // Subscribing caches the transient_local sample; publish until the bridge has received and cached it.
-  harness.lease_manager.handleHeartbeatPayload("participant-1", makeSubscribeHeartbeat(topic));
+  const auto publisher = cacheTransientLocalTopic(harness, executor, topic);
+  ASSERT_NE(publisher, nullptr);
   const auto message = makeBatteryState();
-  ASSERT_TRUE(test_support::spinUntil(executor, [&]() {
-    publisher->publish(message);
-    return !harness.connection.state->pushed_data_track_frames.empty();
-  }));
 
   ScopedExecutorThread executor_thread(executor);
   const auto response = harness.invokeRpc(
@@ -630,6 +656,97 @@ TEST_F(RpcRouterTest, TopicEchoOnceRpcRejectsUnsupportedKindAsInvalidRequest)
     },
     protocol::kInvalidRequestRpcCode);
   EXPECT_TRUE(harness.connection.state->sent_byte_streams.empty());
+}
+
+// Nothing drains the queue during a busy call, so the executor never picks the work up.
+constexpr auto kBusyTestWaitLimit = std::chrono::milliseconds(20);
+constexpr auto kHandlerOutcomeTimeout = std::chrono::seconds(5);
+constexpr char kExecutorBusyMessage[] = "Bridge is busy, try again shortly.";
+// Mirrors the private per-requester in-flight limit in ros_service_caller.cpp.
+constexpr int kMaxInflightPerRequester = 4;
+
+void expectExecutorBusy(RpcRouterHarness & harness, const std::string & method, const std::string & payload)
+{
+  test_support::ScopedLogCapture logs;
+  const auto started_at = std::chrono::steady_clock::now();
+  auto outcome = std::async(std::launch::async, [&]() {
+    expectRpcError(
+      [&]() { harness.invokeRpc(method, makeRpcInvocation("participant-1", payload)); },
+      protocol::kInternalRpcCode,
+      kExecutorBusyMessage);
+  });
+  if (outcome.wait_for(kHandlerOutcomeTimeout) != std::future_status::ready) {
+    // Nothing drains in these tests, so this only unblocks a handler that stopped honouring its limit.
+    harness.queue.shutdown();
+  }
+  outcome.get();
+  const auto elapsed =
+    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started_at);
+
+  EXPECT_GE(elapsed.count(), kBusyTestWaitLimit.count());
+  EXPECT_LT(elapsed.count(), std::chrono::milliseconds(kHandlerOutcomeTimeout).count());
+  EXPECT_EQ(logs.countLines({"rpc_request_failed"}), 0U);
+}
+
+TEST_F(RpcRouterTest, ServiceCallRpcReturnsBusyErrorWhenExecutorDoesNotPickUpWork)
+{
+  RpcRouterHarness harness(makeServicePolicy({"*"}), {}, kBusyTestWaitLimit);
+
+  expectExecutorBusy(harness, protocol::kCallServiceMethod, makeSetBoolRequestPayload("/rpc_router/set_bool"));
+}
+
+TEST_F(RpcRouterTest, ServicesListRpcReturnsBusyErrorWhenExecutorDoesNotPickUpWork)
+{
+  RpcRouterHarness harness(makeServicePolicy({"*"}), {}, kBusyTestWaitLimit);
+
+  expectExecutorBusy(harness, protocol::kListServicesMethod, "{}");
+}
+
+TEST_F(RpcRouterTest, TopicsListRpcReturnsBusyErrorWhenExecutorDoesNotPickUpWork)
+{
+  RpcRouterHarness harness(makeSubscribePolicy({"*"}), {}, kBusyTestWaitLimit);
+
+  expectExecutorBusy(harness, protocol::kListTopicsMethod, "{}");
+}
+
+TEST_F(RpcRouterTest, TopicEchoOnceRpcAbandonedByBusyTimeoutSendsNoStreamWhenQueueIsDrainedLater)
+{
+  RpcRouterHarness harness(makeSubscribePolicy({"*"}), {}, kBusyTestWaitLimit);
+  const std::string topic = "/rpc_router/echo_once_busy";
+  rclcpp::executors::SingleThreadedExecutor executor;
+  // With a cached message the dispatch would send a stream if it ran, so "no stream" is meaningful.
+  const auto publisher = cacheTransientLocalTopic(harness, executor, topic);
+  ASSERT_NE(publisher, nullptr);
+
+  expectExecutorBusy(harness, protocol::kTopicEchoOnceMethod, makeEchoOnceRequest("topic", topic));
+  ASSERT_TRUE(queueIsDrained(harness, executor));
+
+  EXPECT_TRUE(harness.connection.state->sent_byte_streams.empty());
+}
+
+TEST_F(RpcRouterTest, ServiceCallRpcAbandonedByBusyTimeoutDoesNotCallServiceWhenQueueIsDrainedLater)
+{
+  RpcRouterHarness harness(makeServicePolicy({"*"}), {}, kBusyTestWaitLimit);
+  const std::string service = "/rpc_router/abandoned_set_bool";
+
+  ServiceCallRequest holding_request;
+  holding_request.name = service;
+  holding_request.interface_type = "std_srvs/srv/SetBool";
+  holding_request.payload = serializeMessage(std_srvs::srv::SetBool::Request());
+  holding_request.timeout = std::chrono::milliseconds(60000);
+  // Leave exactly one in-flight slot free: the abandoned call would take it if it ran.
+  for (int slot = 0; slot < kMaxInflightPerRequester - 1; ++slot) {
+    (void)harness.caller.call("participant-1", holding_request);
+  }
+
+  expectExecutorBusy(harness, protocol::kCallServiceMethod, makeSetBoolRequestPayload(service));
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(harness.node);
+  ASSERT_TRUE(queueIsDrained(harness, executor));
+
+  // The slot is still free, so this call stays pending instead of hitting the in-flight limit.
+  auto probe_future = harness.caller.call("participant-1", holding_request);
+  EXPECT_EQ(probe_future.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
 }
 
 }  // namespace
