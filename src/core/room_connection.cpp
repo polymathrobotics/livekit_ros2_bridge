@@ -14,6 +14,7 @@
 
 #include "core/room_connection.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -21,6 +22,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -133,6 +135,42 @@ std::shared_ptr<livekit::RemoteTrackPublication> findRemotePublication(
     return nullptr;
   }
   return publication->second;
+}
+
+// The remote participants the SDK currently tracks: their count and a comma-separated identity list.
+struct RemoteParticipantSummary
+{
+  std::size_t count = 0;
+  std::string identities;
+};
+
+RemoteParticipantSummary summarizeRemoteParticipants(const livekit::Room & room)
+{
+  RemoteParticipantSummary summary;
+  for (const auto & weak_participant : room.remoteParticipants()) {
+    const auto participant = weak_participant.lock();
+    if (participant == nullptr) {
+      continue;
+    }
+    if (summary.count > 0) {
+      summary.identities += ",";
+    }
+    summary.identities += participant->identity();
+    ++summary.count;
+  }
+  return summary;
+}
+
+// Join and leave events miss participants already in the room at connect, so this logs who the SDK
+// sees at those points instead of relying on events alone.
+void logParticipantsPresent(const livekit::Room & room, std::string_view trigger)
+{
+  const auto summary = summarizeRemoteParticipants(room);
+  LogEvent(kLogger, "participants_present")
+    .field("trigger", trigger)
+    .field("remote_participants", summary.count)
+    .fieldOr("participant_identities", summary.identities, "none")
+    .info();
 }
 
 class SdkRoomConnection final : public RoomConnection, private livekit::RoomDelegate
@@ -743,6 +781,7 @@ private:
       .fieldOr("room_sid", active_room->roomInfo().sid)
       .fieldOr("room_name", active_room->roomInfo().name)
       .info();
+    logParticipantsPresent(*active_room, "connected");
     // Reports Connected now if the SDK's Connected already arrived; otherwise that event will.
     reportBridgeState();
     return true;
@@ -909,13 +948,25 @@ private:
     const livekit::Room & room, CallbackT RoomEventCallbacks::* callback_member, bool connected_only) const
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (&room != event_room_ || sdk_state_ == livekit::ConnectionState::Disconnected) {
-      return {};
-    }
-    if (connected_only && sdk_state_ != livekit::ConnectionState::Connected) {
+    if (!acceptsRoomEventLocked(room, connected_only)) {
       return {};
     }
     return callbacks_.*callback_member;
+  }
+
+  // The gate currentCallback applies, for events that are only logged. Caller holds mutex_.
+  bool acceptsRoomEventLocked(const livekit::Room & room, bool connected_only) const
+  {
+    if (&room != event_room_ || sdk_state_ == livekit::ConnectionState::Disconnected) {
+      return false;
+    }
+    return !connected_only || sdk_state_ == livekit::ConnectionState::Connected;
+  }
+
+  bool acceptsRoomEvent(const livekit::Room & room, bool connected_only) const
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return acceptsRoomEventLocked(room, connected_only);
   }
 
   void forwardRemoteTrackEvent(
@@ -929,12 +980,32 @@ private:
     }
   }
 
+  // Logged only while the SDK is Connected, like leaves below. The SDK does not fire this for
+  // participants already in the room at connect; participants_present covers those.
+  void onParticipantConnected(livekit::Room & room, const livekit::ParticipantConnectedEvent & event) override
+  {
+    if (event.participant == nullptr || !acceptsRoomEvent(room, true)) {
+      return;
+    }
+    LogEvent(kLogger, "participant_joined")
+      .fieldOr("participant_identity", event.participant->identity())
+      .field("remote_participants", summarizeRemoteParticipants(room).count)
+      .info();
+  }
+
   // Forwarded only while the SDK is Connected, since SDK reconnects suppress transient disconnects.
   void onParticipantDisconnected(livekit::Room & room, const livekit::ParticipantDisconnectedEvent & event) override
   {
     const RoomEventScope scope(room);
     if (event.participant == nullptr || event.participant->identity().empty()) {
       return;
+    }
+    if (acceptsRoomEvent(room, true)) {
+      LogEvent(kLogger, "participant_left")
+        .fieldOr("participant_identity", event.participant->identity())
+        .fieldEnum("disconnect_reason", event.reason)
+        .field("remote_participants", summarizeRemoteParticipants(room).count)
+        .info();
     }
     const auto callback = currentCallback(room, &RoomEventCallbacks::on_participant_disconnected, true);
     if (callback) {
@@ -1073,6 +1144,7 @@ private:
   void onReconnected(livekit::Room & room, const livekit::ReconnectedEvent &) override
   {
     LogEvent(kLogger, "room_reconnected").fieldOr("room_sid", room.roomInfo().sid).info();
+    logParticipantsPresent(room, "reconnected");
     updateSdkState(room, livekit::ConnectionState::Connected);
   }
 
