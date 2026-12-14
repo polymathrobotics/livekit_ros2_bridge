@@ -105,10 +105,14 @@ Runtime::Runtime(Runtime::NodeInterfaces interfaces, std::unique_ptr<RoomConnect
     subscription_lease_manager_,
     makeCapabilityFeatures(config_))
 , watchdog_(config_.watchdog, logger_)
+, executor_stall_watchdog_(
+    ExecutorStallWatchdog::Limits{},
+    ExecutorStallWatchdog::Hooks{[this]() { return ros_executor_queue_.snapshot(); }},
+    logger_)
 {
   subscription_lease_manager_.startPruneTimer(
     interfaces.get_node_base_interface(), interfaces.get_node_timers_interface(), [this](std::function<void()> work) {
-      submitRosWork(std::move(work));
+      submitRosWork(std::move(work), "lease_prune");
     });
 
   // Created only when a sink is configured, so an unconfigured bridge ignores track events.
@@ -167,7 +171,9 @@ RoomEventCallbacks Runtime::makeRoomCallbacks()
         audio_output_manager_->onParticipantDisconnected(event);
       }
       std::string identity = event.participant->identity();
-      submitRosWork([this, identity = std::move(identity)]() { ros_service_caller_.cancelForRequester(identity); });
+      submitRosWork(
+        [this, identity = std::move(identity)]() { ros_service_caller_.cancelForRequester(identity); },
+        "service_cancel");
     });
   };
 
@@ -215,14 +221,17 @@ void Runtime::onUserPacketReceived(const livekit::UserDataPacketEvent & event)
   // SDK event and participant lifetimes do not extend to queued ROS work.
   if (topic == protocol::kPublishRequestTopic) {
     submitRosWork(
-      [this, requester, payload = event.data]() { ros_topic_publisher_.handlePayload(requester, payload); });
+      [this, requester, payload = event.data]() { ros_topic_publisher_.handlePayload(requester, payload); },
+      "publish_request");
     return;
   }
 
   if (topic == protocol::kHeartbeatTopic) {
-    submitRosWork([this, requester, payload = event.data]() {
-      subscription_lease_manager_.handleHeartbeatPayload(requester, payload);
-    });
+    submitRosWork(
+      [this, requester, payload = event.data]() {
+        subscription_lease_manager_.handleHeartbeatPayload(requester, payload);
+      },
+      "heartbeat");
     return;
   }
 
@@ -268,10 +277,10 @@ void Runtime::publishDiagnostics()
   diagnostics_publisher_->publish(array);
 }
 
-void Runtime::submitRosWork(std::function<void()> work)
+void Runtime::submitRosWork(std::function<void()> work, std::string_view label)
 {
   (void)callback_gate_.run(
-    [this, work = std::move(work)]() mutable { (void)ros_executor_queue_.submit(std::move(work)); });
+    [this, label, work = std::move(work)]() mutable { (void)ros_executor_queue_.submit(std::move(work), label); });
 }
 
 }  // namespace livekit_ros2_bridge

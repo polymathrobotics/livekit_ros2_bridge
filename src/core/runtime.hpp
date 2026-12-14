@@ -19,8 +19,10 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 
 #include "core/connection_watchdog.hpp"
+#include "core/executor_stall_watchdog.hpp"
 #include "core/room_connection.hpp"
 #include "core/ros_executor_queue.hpp"
 #include "core/ros_service_caller.hpp"
@@ -77,7 +79,7 @@ public:
 
 private:
   void onUserPacketReceived(const livekit::UserDataPacketEvent & event);
-  void submitRosWork(std::function<void()> work);
+  void submitRosWork(std::function<void()> work, std::string_view label);
   void onConnectionStateChanged(livekit::ConnectionState state);
   void publishDiagnostics();
   RoomEventCallbacks makeRoomCallbacks();
@@ -102,6 +104,9 @@ private:
 
   // Packets arrive on LiveKit SDK delegate threads, which the bridge cannot assume are serialized.
   EventThrottle unsupported_topic_throttle_{kLogThrottle};
+
+  // Last member: it watches the queue, so it stops before anything else is torn down.
+  ExecutorStallWatchdog executor_stall_watchdog_;
 };
 
 }  // namespace livekit_ros2_bridge

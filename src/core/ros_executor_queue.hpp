@@ -22,8 +22,11 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -48,13 +51,29 @@ public:
   using NodeInterfaces = rclcpp::node_interfaces::
     NodeInterfaces<rclcpp::node_interfaces::NodeBaseInterface, rclcpp::node_interfaces::NodeWaitablesInterface>;
 
+  using SteadyClock = std::chrono::steady_clock;
+
+  struct WorkAge
+  {
+    std::chrono::milliseconds age;
+    std::string label;
+  };
+
+  // How long the oldest queued task has waited and how long the running task has run.
+  struct WorkSnapshot
+  {
+    std::optional<WorkAge> oldest_queued;
+    std::optional<WorkAge> running;
+  };
+
   explicit RosExecutorQueue(NodeInterfaces interfaces);
   ~RosExecutorQueue();
 
   // Enqueues work in FIFO order. If shutdown() wins before drain() claims the
-  // task, the returned future completes with the queue's shutdown error.
+  // task, the returned future completes with the queue's shutdown error. The
+  // optional label names the kind of work in stall reports.
   template <typename Fn>
-  auto submit(Fn && fn) -> std::future<std::invoke_result_t<Fn>>
+  auto submit(Fn && fn, std::string_view label = {}) -> std::future<std::invoke_result_t<Fn>>
   {
     using Result = std::invoke_result_t<Fn>;
 
@@ -62,6 +81,7 @@ public:
     auto future = promise->get_future();
 
     Task task;
+    task.label = std::string(label);
     task.run = [promise, fn = std::forward<Fn>(fn)]() mutable {
       try {
         if constexpr (std::is_void_v<Result>) {
@@ -95,6 +115,7 @@ public:
       return future;
     }
 
+    task.enqueued_at = SteadyClock::now();
     state->tasks.push(std::move(task));
     lock.unlock();
 
@@ -106,6 +127,9 @@ public:
   // Cancels queued work and waits for any active drain from another thread.
   void shutdown();
 
+  // Safe from any thread, including while the executor is stuck in a task.
+  WorkSnapshot snapshot(SteadyClock::time_point now = SteadyClock::now()) const;
+
 private:
   class DrainWaitable;
 
@@ -113,6 +137,14 @@ private:
   {
     std::function<void()> run;
     std::function<void()> cancel;
+    std::string label;
+    SteadyClock::time_point enqueued_at;
+  };
+
+  struct RunningTask
+  {
+    std::string label;
+    SteadyClock::time_point started_at;
   };
 
   static constexpr auto kLogThrottle = std::chrono::seconds(5);
@@ -121,6 +153,7 @@ private:
   {
     std::mutex mutex;
     std::queue<Task> tasks;
+    std::optional<RunningTask> running;
     EventThrottle rejected_log_throttle{kLogThrottle};
 
     bool shutdown = false;

@@ -139,6 +139,7 @@ add_library(${PROJECT_NAME} SHARED
   src/core/access_policy.cpp
   src/core/connection_watchdog.cpp
   src/core/data_track_publisher.cpp
+  src/core/executor_stall_watchdog.cpp
   src/core/room_connection.cpp
   src/core/ros_executor_queue.cpp
   src/core/ros_service_caller.cpp
@@ -224,6 +225,7 @@ if(BUILD_TESTING)
     nlohmann_json::nlohmann_json
   )
   livekit_ros2_bridge_add_test(test_data_track_publisher test/cpp/test_data_track_publisher.cpp)
+  livekit_ros2_bridge_add_test(test_executor_stall_watchdog test/cpp/test_executor_stall_watchdog.cpp)
   livekit_ros2_bridge_add_test(
     test_subscription_lease_manager
     test/cpp/test_subscription_lease_manager.cpp

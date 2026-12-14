@@ -18,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <queue>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -196,6 +197,24 @@ void RosExecutorQueue::shutdown()
   awaitIdle(state);
 }
 
+RosExecutorQueue::WorkSnapshot RosExecutorQueue::snapshot(SteadyClock::time_point now) const
+{
+  const auto age_since = [now](SteadyClock::time_point since) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(now - since);
+  };
+
+  WorkSnapshot result;
+  std::lock_guard<std::mutex> lock(state_->mutex);
+  if (!state_->tasks.empty()) {
+    const Task & oldest = state_->tasks.front();
+    result.oldest_queued = WorkAge{age_since(oldest.enqueued_at), oldest.label};
+  }
+  if (state_->running.has_value()) {
+    result.running = WorkAge{age_since(state_->running->started_at), state_->running->label};
+  }
+  return result;
+}
+
 void RosExecutorQueue::drain(const std::shared_ptr<State> & state)
 {
   {
@@ -210,6 +229,8 @@ void RosExecutorQueue::drain(const std::shared_ptr<State> & state)
   ScopeExit finish([state]() {
     {
       std::lock_guard<std::mutex> lock(state->mutex);
+      // Also cleared here so a throwing log call in the catch block cannot leave it set.
+      state->running.reset();
       state->draining = false;
       state->drain_owner = std::thread::id{};
     }
@@ -223,11 +244,13 @@ void RosExecutorQueue::drain(const std::shared_ptr<State> & state)
 
     {
       std::lock_guard<std::mutex> lock(state->mutex);
+      state->running.reset();
       if (state->tasks.empty()) {
         return;
       }
       task = std::move(state->tasks.front());
       state->tasks.pop();
+      state->running = RunningTask{task.label, SteadyClock::now()};
     }
 
     try {

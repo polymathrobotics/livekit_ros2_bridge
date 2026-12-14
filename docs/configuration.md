@@ -9,6 +9,7 @@ If a change affects LiveKit connection settings, access rules, QoS override matc
 - [Reference](#reference)
   - [LiveKit auth](#livekit-auth)
   - [Watchdog](#watchdog)
+    - [Executor stall watchdog](#executor-stall-watchdog)
   - [Diagnostics](#diagnostics)
   - [Service calls](#service-calls)
   - [Access rules](#access-rules)
@@ -56,6 +57,14 @@ Notes:
 
 - when the recovery timeout expires, the bridge logs the failure, shuts down, and exits non-zero
 - the default 75-second timeout keeps recovery bounded while the SDK owns reconnect
+
+#### Executor stall watchdog
+
+A separate thread watches the work the bridge queues onto the ROS executor. It is always on, not configurable, and independent of `health.watchdog.enabled`.
+
+- it covers RPC handling, heartbeats, topic publishes, and subscription cleanup; a slow remote service does not count, because only the executor-side dispatch is watched
+- once queued work has waited, or running work has run, for 5 seconds, the bridge logs `executor_work_stalled` with `queued_wait_ms`, `queued_label`, `running_ms`, and `running_label` for the work that reached 5 seconds, then repeats at most once per 30 seconds while the stall lasts
+- it only sees queued work: a stuck callback that was not queued (for example a timer) with nothing queued is not detected until something is queued
 
 ### Diagnostics
 

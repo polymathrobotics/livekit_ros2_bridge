@@ -113,6 +113,7 @@ TEST(RosExecutorQueueTest, ContinuesDrainingQueuedWorkAfterTaskThrows)
   ASSERT_EQ(result, rclcpp::FutureReturnCode::SUCCESS);
   expectRuntimeError(failed_task, "task failed");
   EXPECT_EQ(trailing_task.get(), 7);
+  EXPECT_FALSE(queue.snapshot().running.has_value());
 }
 
 TEST(RosExecutorQueueTest, ShutdownWaitsForActiveDrainWorkAndRejectsQueuedOrLateWork)
@@ -190,6 +191,54 @@ TEST(RosExecutorQueueTest, ShutdownFromActiveDrainWorkDoesNotDeadlock)
 
   executor.cancel();
   executor_thread.join();
+}
+
+TEST(RosExecutorQueueTest, SnapshotReportsOldestQueuedAndRunningWorkWithLabels)
+{
+  test_support::ScopedRclcppInit init;
+  auto node = makeNode("ros_executor_queue_snapshot_test");
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node);
+
+  RosExecutorQueue queue{RosExecutorQueue::NodeInterfaces(*node)};
+  EXPECT_FALSE(queue.snapshot().oldest_queued.has_value());
+  EXPECT_FALSE(queue.snapshot().running.has_value());
+
+  std::promise<void> running_started_promise;
+  auto running_started = running_started_promise.get_future();
+  std::promise<void> release_running_promise;
+  auto release_running = release_running_promise.get_future().share();
+  std::thread executor_thread([&executor]() { executor.spin(); });
+
+  auto running_task = queue.submit(
+    [&]() {
+      running_started_promise.set_value();
+      release_running.wait();
+    },
+    "running_work");
+  auto oldest_queued_task = queue.submit([]() {}, "oldest_work");
+  auto newest_queued_task = queue.submit([]() {});
+  ASSERT_EQ(running_started.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+
+  // Shifting the clock forward makes the ages exceed an hour without sleeping.
+  const auto snapshot = queue.snapshot(std::chrono::steady_clock::now() + std::chrono::hours(1));
+
+  // The executor is stopped before asserting, so a failed assertion cannot leave its thread joinable.
+  release_running_promise.set_value();
+  EXPECT_EQ(newest_queued_task.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  executor.cancel();
+  executor_thread.join();
+
+  ASSERT_TRUE(snapshot.running.has_value());
+  EXPECT_EQ(snapshot.running->label, "running_work");
+  EXPECT_GE(snapshot.running->age, std::chrono::hours(1));
+  EXPECT_LT(snapshot.running->age, std::chrono::hours(1) + std::chrono::minutes(1));
+  ASSERT_TRUE(snapshot.oldest_queued.has_value());
+  EXPECT_EQ(snapshot.oldest_queued->label, "oldest_work");
+  EXPECT_GE(snapshot.oldest_queued->age, std::chrono::hours(1));
+  EXPECT_LT(snapshot.oldest_queued->age, std::chrono::hours(1) + std::chrono::minutes(1));
+  EXPECT_FALSE(queue.snapshot().oldest_queued.has_value());
+  EXPECT_FALSE(queue.snapshot().running.has_value());
 }
 
 TEST(RosExecutorQueueTest, ExecutesTasksInSubmissionOrder)

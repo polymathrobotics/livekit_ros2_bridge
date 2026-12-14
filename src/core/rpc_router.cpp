@@ -242,10 +242,11 @@ std::optional<std::string> RpcRouter::callService(const livekit::RpcInvocationDa
     // Keep the normalized service name available after request ownership moves to the executor.
     const std::string service = request.name;
     try {
-      auto submit_future =
-        queue_.submit([this, requester_identity = invocation.caller_identity, request = std::move(request)]() mutable {
+      auto submit_future = queue_.submit(
+        [this, requester_identity = invocation.caller_identity, request = std::move(request)]() mutable {
           return caller_.call(requester_identity, request);
-        });
+        },
+        "call_service");
       auto result_future = submit_future.get();
 
       return protocol::services::serialize(result_future.get());
@@ -280,9 +281,11 @@ std::optional<std::string> RpcRouter::listServices(const livekit::RpcInvocationD
 {
   return withCallerIdentity(protocol::kListServicesMethod, invocation, [this, &invocation]() {
     auto request = protocol::resources::parse(invocation.payload);
-    auto future = queue_.submit([this, request = std::move(request)]() mutable {
-      return filterResources(graph_->get_service_names_and_types(), policy_, AccessOperation::CallService, request);
-    });
+    auto future = queue_.submit(
+      [this, request = std::move(request)]() mutable {
+        return filterResources(graph_->get_service_names_and_types(), policy_, AccessOperation::CallService, request);
+      },
+      "list_services");
     return protocol::resources::serializeServices(future.get());
   });
 }
@@ -291,9 +294,11 @@ std::optional<std::string> RpcRouter::listTopics(const livekit::RpcInvocationDat
 {
   return withCallerIdentity(protocol::kListTopicsMethod, invocation, [this, &invocation]() {
     auto request = protocol::resources::parse(invocation.payload);
-    auto future = queue_.submit([this, request = std::move(request)]() mutable {
-      return filterResources(graph_->get_topic_names_and_types(), policy_, AccessOperation::Subscribe, request);
-    });
+    auto future = queue_.submit(
+      [this, request = std::move(request)]() mutable {
+        return filterResources(graph_->get_topic_names_and_types(), policy_, AccessOperation::Subscribe, request);
+      },
+      "list_topics");
     return protocol::resources::serializeTopics(future.get());
   });
 }
@@ -323,7 +328,8 @@ std::optional<std::string> RpcRouter::requestEchoOnce(const livekit::RpcInvocati
     auto future = queue_.submit(
       [this, kind = request.kind, name = request.name, requester_identity = invocation.caller_identity]() {
         return lease_manager_.dispatchEchoOnce(kind, name, requester_identity);
-      });
+      },
+      "echo_once");
     return protocol::echo_once::serialize(future.get());
   });
 }
