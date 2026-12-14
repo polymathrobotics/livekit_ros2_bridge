@@ -1,9 +1,8 @@
 # Logging
 
 This document describes the log lines `livekit_ros2_bridge` writes: their format, what the levels
-mean, and the events you are most likely to alert on. It is written for people who read the logs,
-search them, or build alerts on them. The bridge emits more events than the ones listed here; find
-them by searching `src/` for `LogEvent(`.
+mean, and which parts you can rely on. It is written for people who read the logs, search them, or
+build alerts on them.
 
 ## Line format
 
@@ -85,28 +84,14 @@ limit logs a warn `service_call_rejected` and then an error `rpc_request_failed`
 failure logs `node_config_load_failed` and then `node_startup_failed`. Count events with this in
 mind.
 
-## Key events
+## Events
 
-| Event | Level | Fields | Notes |
-| --- | --- | --- | --- |
-| `node_startup` | info | `version`, `protocol_version` |  |
-| `node_startup_failed` | error | `error` | The node does not start. |
-| `node_config_load_failed` | error | `stage`, `error` | `stage` names the configuration step that failed. The node does not start; this is followed by `node_startup_failed`. |
-| `connection_state_changed` | info | `state` | `state` is `Connected`, `Reconnecting`, or `Disconnected`. |
-| `room_disconnected` | warn | `disconnect_reason` | `disconnect_reason` is the SDK's reason name. |
-| `room_connect_failed` | error | `reason`, `url`, `token_present`, `error`? | `reason` is `connect_returned_false`, `exception` (with `error`), or `local_participant_unavailable`. |
-| `connection_watchdog_unhealthy` | info / warn | `reason`?, `connection_state`?, `recovery_timeout_seconds` | Info with `reason=startup_connect_pending` at startup, warn with `connection_state` when the connection leaves `Connected`. At most one per outage. |
-| `connection_watchdog_recovered` | info | `unhealthy_duration_seconds` |  |
-| `connection_watchdog_shutdown` | error | `shutdown_reason`, `recovery_timeout_seconds` | The process exits with a failure status shortly after this line, so later lines may be lost. |
-| `rpc_request_rejected` | warn | `method`, `request_id`, `requester_identity`, `reason`, `request_field`?, `service`?, `resource`?, `error`? | `reason` is `unauthorized`, `forbidden` (access policy), or `invalid_request` (validation). |
-| `rpc_request_failed` | error | `method`, `request_id`, `requester_identity`, `service`?, `error` | A handler failed for a reason other than request validation. A client request or a remote service call, for example one that timed out, can trigger it. |
-| `service_call_rejected` | warn | `reason`, `service`, `interface_type`, `requester_identity`, `error`? | `reason` is `shutdown`, `missing_requester_identity`, `interface_type_resolution_failed`, or `requester_inflight_limit_reached`. |
-| `service_call_failed` | error | `reason`, `service`, `interface_type`, `requester_identity`, `error` | `reason=start_failed`. Creating the client, building the request or sending it failed for an accepted call. |
-| `topic_publish_request_rejected` | warn | `reason`, `topic`, `requester_identity`, `max_topics`?, `interface_type`?, `error`?, `count` | `reason` is `invalid_request`, `forbidden`, or `publisher_cache_full`. |
-
-The connection watchdog events appear only when the watchdog is enabled, which it is by default
-(`health.watchdog.enabled`, see [configuration](./configuration.md)). A key ending in `?` is not on
-every line of the event. `count` is explained below.
+The bridge emits many events. Find them by searching `src/` for `LogEvent(`. The ones operators
+most often alert on are `connection_state_changed` and the connection watchdog events
+`connection_watchdog_unhealthy`, `connection_watchdog_recovered` and `connection_watchdog_shutdown`.
+The watchdog is enabled by default (`health.watchdog.enabled`, see
+[configuration](./configuration.md)), and `connection_watchdog_shutdown` is followed by a process
+exit, so later lines may be lost.
 
 ## Rate limiting
 
