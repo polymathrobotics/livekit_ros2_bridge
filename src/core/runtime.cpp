@@ -28,6 +28,7 @@
 #include "livekit/remote_participant.h"
 #include "livekit/room_event_types.h"
 #include "protocol/constants.hpp"
+#include "rclcpp/context.hpp"
 #include "rclcpp/create_publisher.hpp"
 #include "rclcpp/create_timer.hpp"
 #include "utils/log_event.hpp"
@@ -58,6 +59,15 @@ CapabilityFeatures makeCapabilityFeatures(const RuntimeConfig & config)
   features.audio_other_ids = otherSourceIds(config.audio_stream);
   features.video_other_ids = otherSourceIds(config.video_stream);
   return features;
+}
+
+ExecutorStallWatchdog::Hooks makeExecutorStallHooks(RosExecutorQueue & queue, rclcpp::Context::SharedPtr context)
+{
+  ExecutorStallWatchdog::Hooks hooks;
+  hooks.snapshot = [&queue]() { return queue.snapshot(); };
+  // A stuck task keeps spin() from returning, so only the context shows that shutdown was requested.
+  hooks.shutdown_requested = [context = std::move(context)]() { return !context->is_valid(); };
+  return hooks;
 }
 
 uint8_t diagnosticLevel(livekit::ConnectionState state)
@@ -107,7 +117,7 @@ Runtime::Runtime(Runtime::NodeInterfaces interfaces, std::unique_ptr<RoomConnect
 , watchdog_(config_.watchdog, logger_)
 , executor_stall_watchdog_(
     ExecutorStallWatchdog::Limits{},
-    ExecutorStallWatchdog::Hooks{[this]() { return ros_executor_queue_.snapshot(); }},
+    makeExecutorStallHooks(ros_executor_queue_, interfaces.get_node_base_interface()->get_context()),
     logger_)
 {
   subscription_lease_manager_.startPruneTimer(

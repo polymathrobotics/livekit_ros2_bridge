@@ -64,7 +64,8 @@ A separate thread watches the work the bridge queues onto the ROS executor. It i
 
 - it covers RPC handling, heartbeats, topic publishes, and subscription cleanup; a slow remote service does not count, because only the executor-side dispatch is watched
 - once queued work has waited, or running work has run, for 5 seconds, the bridge logs `executor_work_stalled` with `queued_wait_ms`, `queued_label`, `running_ms`, and `running_label` for the work that reached 5 seconds, then repeats at most once per 30 seconds while the stall lasts
-- it only sees queued work: a stuck callback that was not queued (for example a timer) with nothing queued is not detected until something is queued
+- when queued or running work has been stuck for 120 seconds, or a requested shutdown has not finished within 10 seconds, the bridge logs `executor_watchdog_shutdown` (`shutdown_reason` is `stuck_work` or `shutdown_timeout`) and exits immediately with a failure status, skipping normal cleanup so a service manager can restart it
+- it only sees queued work: a stuck callback that was not queued (for example a timer) with nothing queued is not detected until something is queued; the shutdown check covers the bridge's own cleanup during shutdown, and a hang after that is not detected; a process frozen for longer than a limit (a debugger stop, a paused container) counts as stuck
 
 ### Diagnostics
 

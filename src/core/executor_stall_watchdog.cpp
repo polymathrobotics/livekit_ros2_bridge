@@ -14,7 +14,9 @@
 
 #include "core/executor_stall_watchdog.hpp"
 
+#include <chrono>
 #include <optional>
+#include <thread>
 #include <utility>
 
 #include "utils/log_event.hpp"
@@ -24,6 +26,8 @@ namespace livekit_ros2_bridge
 
 namespace
 {
+
+constexpr auto kExitDelay = std::chrono::milliseconds(100);
 
 // Adds the duration and label of each kind of work that has reached the threshold, and returns
 // whether it added any.
@@ -78,23 +82,66 @@ void ExecutorStallWatchdog::run()
   while (!stop_requested_) {
     // The lock is released while checking so neither logging nor the queue snapshot blocks stop().
     lock.unlock();
-    check();
+    const bool exit_requested = check();
     lock.lock();
+
+    if (exit_requested) {
+      return;
+    }
 
     wake_.wait_for(lock, limits_.poll_interval, [this]() { return stop_requested_; });
   }
 }
 
-void ExecutorStallWatchdog::check()
+bool ExecutorStallWatchdog::check()
 {
-  LogEvent event(logger_, "executor_work_stalled");
-  if (!addWorkFields(event, hooks_.snapshot(), limits_.warn_after)) {
-    return;
+  const auto snapshot = hooks_.snapshot();
+  if (exitIfStuck(snapshot) || exitIfShutdownStalled(snapshot)) {
+    return true;
   }
 
-  if (warn_throttle_.record() > 0U) {
+  LogEvent event(logger_, "executor_work_stalled");
+  if (addWorkFields(event, snapshot, limits_.warn_after) && warn_throttle_.record() > 0U) {
     event.warn();
   }
+  return false;
+}
+
+bool ExecutorStallWatchdog::exitIfStuck(const RosExecutorQueue::WorkSnapshot & snapshot)
+{
+  LogEvent event(logger_, "executor_watchdog_shutdown");
+  event.field("shutdown_reason", "stuck_work").field("exit_after_ms", limits_.exit_after.count());
+  if (!addWorkFields(event, snapshot, limits_.exit_after)) {
+    return false;
+  }
+
+  event.error();
+  std::this_thread::sleep_for(kExitDelay);
+  hooks_.exit_process();
+  return true;
+}
+
+bool ExecutorStallWatchdog::exitIfShutdownStalled(const RosExecutorQueue::WorkSnapshot & snapshot)
+{
+  if (!hooks_.shutdown_requested()) {
+    return false;
+  }
+
+  const auto now = SteadyClock::now();
+  if (!shutdown_seen_at_.has_value()) {
+    shutdown_seen_at_ = now;
+  }
+  if (now - *shutdown_seen_at_ < limits_.shutdown_grace) {
+    return false;
+  }
+
+  LogEvent event(logger_, "executor_watchdog_shutdown");
+  event.field("shutdown_reason", "shutdown_timeout").field("shutdown_grace_ms", limits_.shutdown_grace.count());
+  addWorkFields(event, snapshot, std::chrono::milliseconds::zero());
+  event.error();
+  std::this_thread::sleep_for(kExitDelay);
+  hooks_.exit_process();
+  return true;
 }
 
 }  // namespace livekit_ros2_bridge

@@ -105,7 +105,8 @@ private:
   // Packets arrive on LiveKit SDK delegate threads, which the bridge cannot assume are serialized.
   EventThrottle unsupported_topic_throttle_{kLogThrottle};
 
-  // Last member: it watches the queue, so it stops before anything else is torn down.
+  // Last member, so it is destroyed first: it watches until the end of the ~Runtime body, not
+  // later member destruction or process teardown.
   ExecutorStallWatchdog executor_stall_watchdog_;
 };
 
