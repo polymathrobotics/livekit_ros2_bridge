@@ -26,6 +26,7 @@
 
 #include "core/data_track_publisher.hpp"
 #include "gtest/gtest.h"
+#include "rclcpp/logging.hpp"
 #include "rosidl_runtime_cpp/traits.hpp"
 #include "sensor_msgs/msg/battery_state.hpp"
 #include "support/detached_task.hpp"
@@ -719,8 +720,8 @@ TEST_F(DataTrackPublisherAsyncTest, PruneIdleForgetsOnlyLanesWithNothingQueuedOr
   TrackLanes track_lanes(connection->blockingCalls());
   auto ran = std::make_shared<std::atomic<int>>(0);
 
-  ASSERT_TRUE(track_lanes.post("lane.busy", [ran]() { ran->fetch_add(1); }));
   ASSERT_TRUE(track_lanes.post("lane.idle", [ran]() { ran->fetch_add(1); }));
+  ASSERT_TRUE(track_lanes.post("lane.busy", [ran]() { ran->fetch_add(1); }));
   EXPECT_EQ(connection->runNext(), true);
   ASSERT_EQ(track_lanes.laneCount(), 2U);
 
@@ -811,6 +812,98 @@ TEST_F(DataTrackPublisherAsyncTest, RepublishingAfterDestructionWaitsForTheHeldU
   const std::string publish_event = "publish_data_track:" + track_name;
   EXPECT_EQ(
     connection->state->event_log, (std::vector<std::string>{publish_event, "unpublish_data_track", publish_event}));
+}
+
+// Creates are Droppable, so stuck ones fill only the Droppable share of the runner and never the
+// headroom kept for unpublish jobs.
+TEST_F(DataTrackPublisherAsyncTest, StuckCreatesForManyNamesNeverRefuseAnUnpublish)
+{
+  const utils::BlockingCallRunner::Options defaults;
+  const auto connection = makeConnection();
+  const auto create_gate = makeGate();
+  const auto unpublish_calls = countCalls(connection->state->unpublish_data_track_hook);
+
+  auto kept_publisher = createDataTrackPublisher(*node_, *connection, "/battery/stuck_creates_kept");
+  kept_publisher->publish();
+  ASSERT_TRUE(waitUntil([&]() { return kept_publisher->isPublished(); }));
+  ASSERT_TRUE(connection->blockingCalls()->waitIdle(std::chrono::seconds(2)));
+  connection->state->publish_data_track_hook = [create_gate](const std::string &) { create_gate.pass(); };
+
+  std::vector<std::shared_ptr<DataTrackPublisher>> stuck_publishers;
+  for (std::size_t index = 0U; index < defaults.max_alive + defaults.required_headroom + 6U; ++index) {
+    stuck_publishers.push_back(
+      createDataTrackPublisher(*node_, *connection, "/battery/stuck_create_" + std::to_string(index)));
+    stuck_publishers.back()->publish();
+  }
+  EXPECT_EQ(connection->blockingCalls()->aliveCount(), defaults.max_alive);
+
+  ASSERT_TRUE(
+    finishesWithin(std::chrono::seconds(2), [owned = std::move(kept_publisher)]() mutable { owned.reset(); }));
+  EXPECT_TRUE(waitUntil([&]() { return unpublish_calls->load() == 1; }));
+}
+
+// A full lane drops its oldest create first, so the unpublish queued ahead of the creates survives.
+TEST_F(DataTrackPublisherAsyncTest, LaneOverflowDropsACreateBeforeAQueuedUnpublish)
+{
+  const auto connection = makeConnection(FakeSpawnMode::Manual);
+  const std::string topic = "/battery/async_lane_overflow";
+  const auto track_lanes = std::make_shared<TrackLanes>(connection->blockingCalls());
+  const auto unpublish_calls = countCalls(connection->state->unpublish_data_track_hook);
+
+  auto first_publisher = createDataTrackPublisher(*node_, *connection, topic, track_lanes);
+  ASSERT_NE(first_publisher->publish(), nullptr);
+  connection->runAll();
+  ASSERT_TRUE(first_publisher->isPublished());
+  first_publisher.reset();
+  ASSERT_EQ(connection->pendingJobCount(), 1U);
+
+  std::vector<std::shared_ptr<DataTrackPublisher>> creating_publishers;
+  for (std::size_t index = 0U; index < TrackLanes::kLaneCapacity; ++index) {
+    creating_publishers.push_back(createDataTrackPublisher(*node_, *connection, topic, track_lanes));
+    creating_publishers.back()->publish();
+  }
+  connection->runAll();
+
+  EXPECT_EQ(unpublish_calls->load(), 1);
+  EXPECT_FALSE(creating_publishers.front()->isPublished());
+  EXPECT_TRUE(creating_publishers.back()->isPublished());
+}
+
+// The real connection logs the failures it throws as runtime errors, so the publisher stays quiet.
+TEST_F(DataTrackPublisherAsyncTest, FailedCreateLoggedByTheConnectionIsNotLoggedAgain)
+{
+  const auto connection = makeConnection(FakeSpawnMode::Inline);
+  const std::string topic = "/battery/async_failure_logged_once";
+  connection->state->publish_data_track_handler =
+    [](const std::string & name) -> std::shared_ptr<livekit::LocalDataTrack> {
+    RCLCPP_WARN(rclcpp::get_logger("test_connection"), "event=data_track_publish_failed track_name=%s", name.c_str());
+    throw std::runtime_error("simulated publish failure");
+  };
+  test_support::ScopedLogCapture logs;
+
+  const auto track_publisher = createDataTrackPublisher(*node_, *connection, topic);
+  EXPECT_EQ(track_publisher->publish(), nullptr);
+
+  EXPECT_EQ(logs.countLines({"event=data_track_publish_failed"}), 1U);
+}
+
+// A failure the connection could not have logged is logged by the publisher, once per window.
+TEST_F(DataTrackPublisherAsyncTest, FailedCreateOutsideTheConnectionLogIsLoggedOncePerWindow)
+{
+  const auto connection = makeConnection(FakeSpawnMode::Inline);
+  const std::string topic = "/battery/async_failure_unlogged";
+  connection->state->publish_data_track_handler = [](const std::string &) -> std::shared_ptr<livekit::LocalDataTrack> {
+    throw std::logic_error("thrown before the connection logged anything");
+  };
+  test_support::ScopedLogCapture logs;
+
+  const auto track_publisher = createDataTrackPublisher(*node_, *connection, topic);
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    EXPECT_EQ(track_publisher->publish(), nullptr);
+  }
+
+  EXPECT_EQ(logs.countLines({"event=data_track_publish_failed", "thrown before the connection logged"}), 1U);
+  EXPECT_EQ(logs.fieldValues({"event=data_track_publish_failed"}, "count"), std::vector<std::string>{"1"});
 }
 
 }  // namespace

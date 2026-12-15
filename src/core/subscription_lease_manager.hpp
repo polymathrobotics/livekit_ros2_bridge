@@ -50,6 +50,11 @@ class RoomConnection;
 class TrackLanes;
 struct SubscriptionQosConfig;
 
+namespace utils
+{
+class BlockingCallRunner;
+}  // namespace utils
+
 namespace video
 {
 class TrackPublisher;
@@ -101,7 +106,7 @@ public:
     SubscriptionTargetKind kind, const std::string & name, const std::string & requester_identity);
 
 private:
-  // Sends status packets off the ROS executor, one latest-wins queue per requester.
+  // Sends status packets off the ROS executor, one latest-wins queue per requester session.
   class StatusOutbox;
 
   struct SessionLease
@@ -181,6 +186,7 @@ private:
   const audio::StreamConfig * audio_stream_config_;
   Clock::duration heartbeat_lease_duration_;
   Clock::duration status_create_wait_;
+  std::shared_ptr<utils::BlockingCallRunner> blocking_calls_;
   std::shared_ptr<TrackLanes> track_lanes_;
   std::shared_ptr<StatusOutbox> status_outbox_;
 
@@ -230,7 +236,10 @@ private:
     const std::string & requester_identity,
     const UnsupportedSubscription & unsupported);
   void publishStatusReport(
-    const std::string & requester_identity, const std::optional<std::string> & session_id, StatusDraft draft);
+    const std::string & requester_identity,
+    const std::optional<std::string> & session_id,
+    Clock::time_point arrival,
+    StatusDraft draft);
 
   void pruneLeases(Clock::time_point now);
 };

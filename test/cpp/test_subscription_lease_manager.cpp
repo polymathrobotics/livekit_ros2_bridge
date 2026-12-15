@@ -21,6 +21,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -1180,7 +1181,7 @@ TEST(SubscriptionLeaseManagerTest, QueueFullPushLeavesSubscriptionActive)
   expectStatusEntry(status, "topic", topic.c_str(), "active");
 }
 
-TEST(SubscriptionLeaseManagerTest, ShutdownReportsNotFoundSubscriptionsAndFurtherLifecycleCallsAreNoOps)
+TEST(SubscriptionLeaseManagerTest, ShutdownRefusesFurtherStatusesAndFurtherLifecycleCallsAreNoOps)
 {
   ScopedRclcppInit init;
   auto node = std::make_shared<rclcpp::Node>("subscription_registry_shutdown_rejection_test");
@@ -1200,11 +1201,9 @@ TEST(SubscriptionLeaseManagerTest, ShutdownReportsNotFoundSubscriptionsAndFurthe
 
   registry.shutdown();
 
-  const auto unavailable =
-    sendHeartbeatAndExtractStatus(registry, *session.state, "alice", makeHeartbeat({makeTopicDemand(topic, 0)}));
-  expectStatusEntry(unavailable, "topic", topic.c_str(), "error");
-  EXPECT_EQ(unavailable["error"]["reason"], "not_found");
-  EXPECT_EQ(unavailable["error"]["message"], "Subscription registry is shut down.");
+  // The status outbox is closed with the registry, so no status goes out for a late heartbeat.
+  sendHeartbeat(registry, *session.state, "alice", makeHeartbeat({makeTopicDemand(topic, 0)}));
+  EXPECT_TRUE(session.state->published_data_calls.empty());
 
   registry.pruneExpiredLeases();
 
@@ -1813,6 +1812,7 @@ protected:
   {
     std::mutex mutex;
     std::vector<nlohmann::json> envelopes;
+    std::vector<std::chrono::steady_clock::time_point> arrival_times;
     std::string held_session_id;
     test_support::Gate held_gate;
 
@@ -1823,6 +1823,7 @@ protected:
       {
         const std::lock_guard<std::mutex> lock(mutex);
         envelopes.push_back(std::move(envelope));
+        arrival_times.push_back(std::chrono::steady_clock::now());
       }
       if (!held_session_id.empty() && session_id == held_session_id) {
         held_gate.pass();
@@ -1833,6 +1834,12 @@ protected:
     {
       const std::lock_guard<std::mutex> lock(mutex);
       return envelopes.size();
+    }
+
+    std::chrono::steady_clock::time_point arrivalTime(std::size_t index)
+    {
+      const std::lock_guard<std::mutex> lock(mutex);
+      return arrival_times.at(index);
     }
 
     nlohmann::json at(std::size_t index)
@@ -1885,9 +1892,11 @@ protected:
     return advertiseTopic<sensor_msgs::msg::BatteryState>(executor_, node_, topic);
   }
 
-  static std::vector<std::uint8_t> unsupportedHeartbeat(const std::string & session_id)
+  // The kind is echoed back in the status entry, so it tells reports of one session apart.
+  static std::vector<std::uint8_t> unsupportedHeartbeat(
+    const std::string & session_id, const std::string & kind = "service")
   {
-    return payloadBytes(R"({"session_id":")" + session_id + R"(","subscriptions":[{"kind":"service"}]})");
+    return payloadBytes(R"({"session_id":")" + session_id + R"(","subscriptions":[{"kind":")" + kind + R"("}]})");
   }
 
   static std::vector<std::uint8_t> topicHeartbeat(const std::string & topic)
@@ -1926,22 +1935,22 @@ TEST_F(SubscriptionLeaseManagerAsyncTest, HeartbeatReturnsWhileThePublishDataCal
 TEST_F(SubscriptionLeaseManagerAsyncTest, HeartbeatsDuringAHeldSendKeepOneInFlightAndTheLatestPending)
 {
   const auto connection = connect();
-  recorder_->held_session_id = "first";
+  recorder_->held_session_id = "tab";
   recorder_->held_gate = makeGate();
   const auto manager = makeManager(*connection);
 
-  manager->handleHeartbeatPayload("alice", unsupportedHeartbeat("first"));
+  manager->handleHeartbeatPayload("alice", unsupportedHeartbeat("tab", "first"));
   ASSERT_TRUE(recorder_->held_gate.waitEntered());
-  manager->handleHeartbeatPayload("alice", unsupportedHeartbeat("second"));
-  manager->handleHeartbeatPayload("alice", unsupportedHeartbeat("third"));
+  manager->handleHeartbeatPayload("alice", unsupportedHeartbeat("tab", "second"));
+  manager->handleHeartbeatPayload("alice", unsupportedHeartbeat("tab", "third"));
   EXPECT_EQ(recorder_->count(), 1U);
 
   recorder_->held_gate.open();
   ASSERT_TRUE(connection->blockingCalls()->waitIdle(std::chrono::seconds(2)));
 
   ASSERT_EQ(recorder_->count(), 2U);
-  EXPECT_EQ(recorder_->at(0)["session_id"], "first");
-  EXPECT_EQ(recorder_->at(1)["session_id"], "third");
+  EXPECT_EQ(extractStatusEntry(recorder_->at(0))["kind"], "first");
+  EXPECT_EQ(extractStatusEntry(recorder_->at(1))["kind"], "third");
 }
 
 TEST_F(SubscriptionLeaseManagerAsyncTest, RequestersAreSentIndependently)
@@ -2106,6 +2115,94 @@ TEST_F(SubscriptionLeaseManagerAsyncTest, ResubscribeAfterPruneWaitsForTheHeldUn
   }
   const std::string publish_event = "publish_data_track:lkros.data.battery.async_resubscribe_lane";
   EXPECT_EQ(track_events, (std::vector<std::string>{publish_event, "unpublish_data_track", publish_event}));
+}
+
+// Two sessions of one identity are two clients' reports, so neither may replace the other's.
+TEST_F(SubscriptionLeaseManagerAsyncTest, SessionsOfOneIdentityDoNotReplaceEachOthersPendingStatus)
+{
+  const auto connection = connect();
+  recorder_->held_session_id = "tab-one";
+  recorder_->held_gate = makeGate();
+  const auto manager = makeManager(*connection);
+
+  manager->handleHeartbeatPayload("alice", unsupportedHeartbeat("tab-one"));
+  ASSERT_TRUE(recorder_->held_gate.waitEntered());
+  manager->handleHeartbeatPayload("alice", unsupportedHeartbeat("tab-two"));
+  manager->handleHeartbeatPayload("alice", unsupportedHeartbeat("tab-three"));
+
+  EXPECT_TRUE(test_support::waitUntil([&]() { return recorder_->count() == 3U; }));
+  std::set<std::string> sessions;
+  for (std::size_t index = 0U; index < recorder_->count(); ++index) {
+    sessions.insert(recorder_->at(index)["session_id"].get<std::string>());
+  }
+  EXPECT_EQ(sessions, (std::set<std::string>{"tab-one", "tab-two", "tab-three"}));
+}
+
+// A queued report is refused at shutdown and a send already running is left to finish.
+TEST_F(SubscriptionLeaseManagerAsyncTest, ShutdownRefusesQueuedStatusesAndLetsTheRunningSendFinish)
+{
+  const auto connection = connect();
+  recorder_->held_session_id = "tab";
+  recorder_->held_gate = makeGate();
+  const auto manager = makeManager(*connection);
+
+  manager->handleHeartbeatPayload("alice", unsupportedHeartbeat("tab", "running"));
+  ASSERT_TRUE(recorder_->held_gate.waitEntered());
+  manager->handleHeartbeatPayload("alice", unsupportedHeartbeat("tab", "queued"));
+
+  manager->shutdown();
+  manager->handleHeartbeatPayload("alice", unsupportedHeartbeat("tab", "late"));
+  recorder_->held_gate.open();
+  ASSERT_TRUE(connection->blockingCalls()->waitIdle(std::chrono::seconds(2)));
+
+  ASSERT_EQ(connection->state->published_data_calls.size(), 1U);
+  ASSERT_EQ(recorder_->count(), 1U);
+  EXPECT_EQ(extractStatusEntry(recorder_->at(0))["kind"], "running");
+}
+
+// The hold runs from the heartbeat's arrival, so a report queued behind a slow one does not wait again.
+TEST_F(SubscriptionLeaseManagerAsyncTest, StatusQueuedBehindASlowOneKeepsItsArrivalDeadline)
+{
+  constexpr auto kCreateWait = std::chrono::milliseconds(600);
+  const auto connection = connect();
+  const std::string first_topic = "/battery/async_arrival_first";
+  const std::string second_topic = "/battery/async_arrival_second";
+  auto first_ros_publisher = advertiseBattery(first_topic);
+  auto second_ros_publisher = advertiseBattery(second_topic);
+  const auto create_gate = makeGate();
+  connection->state->publish_data_track_hook = [create_gate](const std::string &) { create_gate.pass(); };
+  const auto manager = makeManager(*connection, std::chrono::seconds(45), kCreateWait);
+
+  manager->handleHeartbeatPayload("alice", topicHeartbeat(first_topic));
+  ASSERT_TRUE(create_gate.waitEntered());
+  manager->handleHeartbeatPayload("alice", topicHeartbeat(second_topic));
+
+  ASSERT_TRUE(test_support::waitUntil([&]() { return recorder_->count() == 2U; }, std::chrono::seconds(5)));
+  const auto gap = recorder_->arrivalTime(1) - recorder_->arrivalTime(0);
+  EXPECT_LT(gap, kCreateWait / 2);
+}
+
+// Retiring a publication settles its probe, so the status waiting on it is sent before the hold ends.
+TEST_F(SubscriptionLeaseManagerAsyncTest, PruneReleasesAStatusWaitingOnItsProbeBeforeTheHoldEnds)
+{
+  const auto connection = connect();
+  const std::string topic = "/battery/async_prune_releases_wait";
+  auto ros_publisher = advertiseBattery(topic);
+  const auto create_gate = makeGate();
+  connection->state->publish_data_track_hook = [create_gate](const std::string &) { create_gate.pass(); };
+  const auto manager = makeManager(*connection, std::chrono::milliseconds(1), std::chrono::seconds(30));
+  test_support::ScopedLogCapture logs;
+
+  manager->handleHeartbeatPayload("alice", topicHeartbeat(topic));
+  ASSERT_TRUE(create_gate.waitEntered());
+  EXPECT_EQ(recorder_->count(), 0U);
+  ASSERT_TRUE(test_support::waitUntil([&]() {
+    manager->pruneExpiredLeases();
+    return logs.countLines({"event=subscription_pruned"}) == 1U;
+  }));
+
+  ASSERT_TRUE(test_support::waitUntil([&]() { return recorder_->count() == 1U; }));
+  EXPECT_TRUE(extractStatusEntry(recorder_->at(0))["delivery"]["track_name"].get<std::string>().empty());
 }
 
 }  // namespace

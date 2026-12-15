@@ -117,29 +117,37 @@ public:
     std::optional<std::string> session_id;
     SubscriptionStatusReport report;
     std::vector<PendingTrack> pending_tracks;
+    // When the heartbeat arrived; the wait for pending tracks ends create_wait after this.
+    Clock::time_point arrival;
     Clock::duration create_wait;
   };
 
   StatusOutbox(RoomConnection & room_connection, std::shared_ptr<utils::BlockingCallRunner> runner)
-  : shared_(std::make_shared<Shared>(room_connection))
+  : send_context_(std::make_shared<SendContext>(room_connection))
   , runner_(std::move(runner))
   {}
 
   StatusOutbox(const StatusOutbox &) = delete;
   StatusOutbox & operator=(const StatusOutbox &) = delete;
 
-  // Never blocks. At most one send per requester is in flight and one more waits; a newer report
-  // replaces the waiting one, and a different requester never waits on this one.
+  // Never blocks. At most one send per requester session is in flight and one more waits; a newer
+  // report replaces the waiting one, and a different session never waits on this one. Posts after
+  // close() are refused silently.
   void post(Job job)
   {
     const std::string requester_identity = job.requester_identity;
-    const std::shared_ptr<utils::SerialWorker> worker = workerFor(requester_identity);
-    const bool queued = worker->post([shared = shared_, job = std::move(job)]() mutable { send(*shared, job); });
+    const std::shared_ptr<utils::SerialWorker> worker = workerFor(WorkerKey{requester_identity, job.session_id});
+    if (worker == nullptr) {
+      return;
+    }
+
+    const bool queued =
+      worker->post([send_context = send_context_, job = std::move(job)]() mutable { send(*send_context, job); });
     if (queued) {
       return;
     }
 
-    const std::size_t pending = shared_->dropped_throttle.record();
+    const std::size_t pending = send_context_->dropped_throttle.record();
     if (pending == 0U) {
       return;
     }
@@ -150,25 +158,43 @@ public:
       .warn();
   }
 
-  // Forgets requesters with nothing queued or running.
+  // Refuses later posts and drops the queued reports; a send already running is left to finish.
+  void close()
+  {
+    std::map<WorkerKey, std::shared_ptr<utils::SerialWorker>> closing;
+    {
+      const std::lock_guard<std::mutex> lock(mutex_);
+      closed_ = true;
+      closing.swap(workers_);
+    }
+    for (const auto & worker_entry : closing) {
+      worker_entry.second->close();
+    }
+  }
+
+  // Forgets requester sessions with nothing queued or running.
   void pruneIdle()
   {
     const std::lock_guard<std::mutex> lock(mutex_);
-    for (auto it = workers_.begin(); it != workers_.end();) {
+    for (auto worker_entry = workers_.begin(); worker_entry != workers_.end();) {
       // A use count above one means a post is handing a task to this worker right now.
-      if (it->second.use_count() > 1 || it->second->busy()) {
-        ++it;
+      if (worker_entry->second.use_count() > 1 || worker_entry->second->busy()) {
+        ++worker_entry;
         continue;
       }
-      it = workers_.erase(it);
+      worker_entry = workers_.erase(worker_entry);
     }
   }
 
 private:
+  // A report describes one client session, but it is addressed to the identity: sessions of one
+  // identity must not replace each other's waiting report. Without a session id the identity is the key.
+  using WorkerKey = std::pair<std::string, std::optional<std::string>>;
+
   // What a send needs, kept apart from the workers so queued tasks never own their own queue.
-  struct Shared
+  struct SendContext
   {
-    explicit Shared(RoomConnection & room_connection_in)
+    explicit SendContext(RoomConnection & room_connection_in)
     : room_connection(room_connection_in)
     {}
 
@@ -177,10 +203,14 @@ private:
     EventThrottle dropped_throttle{kLogThrottle};
   };
 
-  std::shared_ptr<utils::SerialWorker> workerFor(const std::string & requester_identity)
+  // Null once closed.
+  std::shared_ptr<utils::SerialWorker> workerFor(const WorkerKey & key)
   {
     const std::lock_guard<std::mutex> lock(mutex_);
-    auto & worker = workers_[requester_identity];
+    if (closed_) {
+      return nullptr;
+    }
+    auto & worker = workers_[key];
     if (worker == nullptr) {
       worker = std::make_shared<utils::SerialWorker>(runner_, "status_send", 1U);
     }
@@ -188,9 +218,9 @@ private:
   }
 
   // Runs on the worker thread and never touches lease manager state.
-  static void send(Shared & shared, Job & job)
+  static void send(SendContext & send_context, Job & job)
   {
-    const auto deadline = Clock::now() + job.create_wait;
+    const auto deadline = job.arrival + job.create_wait;
     for (const auto & pending : job.pending_tracks) {
       const auto qos = pending.probe->waitSettled(deadline);
       if (!qos.has_value()) {
@@ -208,9 +238,9 @@ private:
       const std::string body = protocol::subscriptions::serialize(job.report);
       const std::vector<std::uint8_t> payload(body.begin(), body.end());
       const std::vector<std::string> destinations{job.requester_identity};
-      shared.room_connection.publishData(payload, true, destinations, protocol::kStatusTopic);
+      send_context.room_connection.publishData(payload, true, destinations, protocol::kStatusTopic);
     } catch (const std::exception & exc) {
-      const std::size_t pending = shared.publish_failed_throttle.record();
+      const std::size_t pending = send_context.publish_failed_throttle.record();
       if (pending == 0U) {
         return;
       }
@@ -224,10 +254,11 @@ private:
     }
   }
 
-  std::shared_ptr<Shared> shared_;
+  std::shared_ptr<SendContext> send_context_;
   std::shared_ptr<utils::BlockingCallRunner> runner_;
   std::mutex mutex_;
-  std::map<std::string, std::shared_ptr<utils::SerialWorker>> workers_;
+  bool closed_ = false;
+  std::map<WorkerKey, std::shared_ptr<utils::SerialWorker>> workers_;
 };
 
 SubscriptionLeaseManager::SubscriptionLeaseManager(
@@ -249,8 +280,9 @@ SubscriptionLeaseManager::SubscriptionLeaseManager(
 , audio_stream_config_(audio_stream_config)
 , heartbeat_lease_duration_(heartbeat_lease_duration)
 , status_create_wait_(status_create_wait)
-, track_lanes_(std::make_shared<TrackLanes>(room_connection.blockingCalls()))
-, status_outbox_(std::make_shared<StatusOutbox>(room_connection, room_connection.blockingCalls()))
+, blocking_calls_(room_connection.blockingCalls())
+, track_lanes_(std::make_shared<TrackLanes>(blocking_calls_))
+, status_outbox_(std::make_shared<StatusOutbox>(room_connection, blocking_calls_))
 {}
 
 SubscriptionLeaseManager::~SubscriptionLeaseManager()
@@ -306,10 +338,11 @@ void SubscriptionLeaseManager::handleHeartbeat(
   }
   const auto & requester = *identity;
 
-  const auto expiry = Clock::now() + heartbeat_lease_duration_;
+  const auto arrival = Clock::now();
+  const auto expiry = arrival + heartbeat_lease_duration_;
   renewSessionLease(requester, heartbeat.session_id, expiry);
 
-  publishStatusReport(requester, heartbeat.session_id, createStatusReport(heartbeat, requester, expiry));
+  publishStatusReport(requester, heartbeat.session_id, arrival, createStatusReport(heartbeat, requester, expiry));
 }
 
 std::optional<std::string> SubscriptionLeaseManager::resolveIdentity(
@@ -590,7 +623,10 @@ EchoOnceResult SubscriptionLeaseManager::dispatchEchoOnce(
 }
 
 void SubscriptionLeaseManager::publishStatusReport(
-  const std::string & requester_identity, const std::optional<std::string> & session_id, StatusDraft draft)
+  const std::string & requester_identity,
+  const std::optional<std::string> & session_id,
+  Clock::time_point arrival,
+  StatusDraft draft)
 {
   // Session-only heartbeats skip status envelopes.
   if (draft.report.statuses.empty()) {
@@ -602,6 +638,7 @@ void SubscriptionLeaseManager::publishStatusReport(
     session_id,
     std::move(draft.report),
     std::move(draft.pending_tracks),
+    arrival,
     status_create_wait_,
   });
 }
@@ -829,6 +866,8 @@ void SubscriptionLeaseManager::shutdown()
   if (is_shutdown_.exchange(true)) {
     return;
   }
+  // Late statuses are refused, so nothing is sent for a registry that is going away.
+  status_outbox_->close();
   if (!subscriptions_.empty()) {
     LogEvent(kLogger, "subscription_registry_shutdown_begin").field("subscription_count", subscriptions_.size()).info();
   }

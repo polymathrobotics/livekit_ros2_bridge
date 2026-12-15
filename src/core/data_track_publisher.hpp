@@ -29,6 +29,7 @@
 #include "protocol/subscriptions.hpp"
 #include "rclcpp/node_interfaces/node_graph_interface.hpp"
 #include "rclcpp/node_interfaces/node_topics_interface.hpp"
+#include "utils/blocking_call_runner.hpp"
 
 namespace livekit_ros2_bridge
 {
@@ -47,7 +48,6 @@ class RoomConnection;
 
 namespace utils
 {
-class BlockingCallRunner;
 class SerialWorker;
 }  // namespace utils
 
@@ -62,10 +62,12 @@ public:
   // the publication was retired, or the deadline passed first.
   std::optional<SubscriptionQos> waitSettled(TimePoint deadline) const;
 
+private:
+  friend class DataTrackPublisher;
+
   // Called by the publisher; the first call wins and wakes every waiter.
   void settle(std::optional<SubscriptionQos> qos);
 
-private:
   mutable std::mutex mutex_;
   mutable std::condition_variable settled_changed_;
   bool settled_ = false;
@@ -82,17 +84,25 @@ public:
   TrackLanes(const TrackLanes &) = delete;
   TrackLanes & operator=(const TrackLanes &) = delete;
 
-  // Never blocks; false when the task was dropped because the runner refused to start it.
-  bool post(const std::string & track_name, std::function<void()> task);
+  // Never blocks. False means refused: the lane is closed or the runner refused to start it, and the
+  // task is destroyed unrun. True does not guarantee the task runs: a full lane drops its oldest
+  // Droppable task before any Required one, and a refused concurrent start drops queued tasks.
+  bool post(
+    const std::string & track_name,
+    std::function<void()> task,
+    utils::BlockingCallRunner::Priority priority = utils::BlockingCallRunner::Priority::Droppable);
 
   // Forgets lanes with nothing queued or running.
   void pruneIdle();
 
-  std::size_t laneCount();
+  std::size_t laneCount() const;
+
+  // Tasks one lane holds before it drops the oldest droppable one.
+  static constexpr std::size_t kLaneCapacity = 16U;
 
 private:
   std::shared_ptr<utils::BlockingCallRunner> runner_;
-  std::mutex mutex_;
+  mutable std::mutex mutex_;
   std::map<std::string, std::shared_ptr<utils::SerialWorker>> lanes_;
 };
 

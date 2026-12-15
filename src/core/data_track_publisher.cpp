@@ -50,8 +50,6 @@ namespace
 {
 
 constexpr std::size_t kSubscriptionDepth = 2U;
-// Creates and unpublishes of one name queue here; a dropped create settles as failed.
-constexpr std::size_t kLaneCapacity = 16U;
 constexpr auto kLogThrottle = std::chrono::seconds(5);
 const auto kLogger = rclcpp::get_logger("livekit_ros2_bridge.data_track_publisher");
 
@@ -93,7 +91,8 @@ TrackLanes::TrackLanes(std::shared_ptr<utils::BlockingCallRunner> runner)
 
 TrackLanes::~TrackLanes() = default;
 
-bool TrackLanes::post(const std::string & track_name, std::function<void()> task)
+bool TrackLanes::post(
+  const std::string & track_name, std::function<void()> task, utils::BlockingCallRunner::Priority priority)
 {
   std::shared_ptr<utils::SerialWorker> lane;
   {
@@ -101,15 +100,15 @@ bool TrackLanes::post(const std::string & track_name, std::function<void()> task
     auto & slot = lanes_[track_name];
     if (slot == nullptr) {
       slot = std::make_shared<utils::SerialWorker>(
-        runner_, "data_track:" + track_name, kLaneCapacity, utils::BlockingCallRunner::Priority::Required);
+        runner_, "data_track:" + track_name, kLaneCapacity, utils::BlockingCallRunner::Priority::Droppable);
     }
     lane = slot;
   }
   // Posted outside the map lock, because an inline runner runs the task before post returns.
-  return lane->post(std::move(task));
+  return lane->post(std::move(task), priority);
 }
 
-std::size_t TrackLanes::laneCount()
+std::size_t TrackLanes::laneCount() const
 {
   const std::lock_guard<std::mutex> lock(mutex_);
   return lanes_.size();
@@ -118,13 +117,13 @@ std::size_t TrackLanes::laneCount()
 void TrackLanes::pruneIdle()
 {
   const std::lock_guard<std::mutex> lock(mutex_);
-  for (auto it = lanes_.begin(); it != lanes_.end();) {
+  for (auto lane_entry = lanes_.begin(); lane_entry != lanes_.end();) {
     // A use count above one means a post is handing a task to this lane right now.
-    if (it->second.use_count() > 1 || it->second->busy()) {
-      ++it;
+    if (lane_entry->second.use_count() > 1 || lane_entry->second->busy()) {
+      ++lane_entry;
       continue;
     }
-    it = lanes_.erase(it);
+    lane_entry = lanes_.erase(lane_entry);
   }
 }
 
@@ -208,14 +207,17 @@ public:
 
       // A create that is dropped before it runs settles as failed, so a later call can retry.
       auto guard = std::make_shared<CreateGuard>(weak_from_this());
-      (void)track_lanes_->post(track_name_, [guard = std::move(guard)]() {
-        guard->started = true;
-        const auto state = guard->state.lock();
-        if (state == nullptr) {
-          return;
-        }
-        state->runCreate();
-      });
+      (void)track_lanes_->post(
+        track_name_,
+        [guard = std::move(guard)]() {
+          guard->started = true;
+          const auto state = guard->state.lock();
+          if (state == nullptr) {
+            return;
+          }
+          state->runCreate();
+        },
+        utils::BlockingCallRunner::Priority::Droppable);
 
       std::lock_guard<std::mutex> lock(state_mutex_);
       return phase_ == Phase::Creating ? probe_ : nullptr;
@@ -298,9 +300,12 @@ public:
       }
 
       // The task keeps the lanes alive, so closing a lane set never drops a queued unpublish.
-      (void)track_lanes_->post(track_name_, [&room_connection = room_connection_, track, keep_lanes = track_lanes_]() {
-        unpublishQuietly(room_connection, track);
-      });
+      (void)track_lanes_->post(
+        track_name_,
+        [&room_connection = room_connection_, track, keep_lanes = track_lanes_]() {
+          unpublishQuietly(room_connection, track);
+        },
+        utils::BlockingCallRunner::Priority::Required);
     }
 
   private:
@@ -359,11 +364,17 @@ public:
 
       std::shared_ptr<livekit::LocalDataTrack> track;
       std::exception_ptr failure;
+      bool already_logged = false;
       try {
         track = room_connection_.publishDataTrack(track_name_);
         if (track == nullptr) {
-          throw std::runtime_error("LiveKit returned a null data track.");
+          throw std::logic_error("LiveKit returned a null data track.");
         }
+      } catch (const std::runtime_error &) {
+        // RoomConnection logs data_track_publish_failed before it throws a runtime_error.
+        failure = std::current_exception();
+        already_logged = true;
+        track = nullptr;
       } catch (...) {
         failure = std::current_exception();
         track = nullptr;
@@ -393,7 +404,12 @@ public:
         unpublishQuietly(room_connection_, late_track);
         return;
       }
-      if (failure == nullptr) {
+      if (failure == nullptr || already_logged) {
+        return;
+      }
+
+      const std::size_t pending = create_failed_throttle_.record();
+      if (pending == 0U) {
         return;
       }
 
@@ -402,6 +418,7 @@ public:
         .field("interface_type", interface_type_)
         .field("track_name", track_name_)
         .fieldException("error", failure)
+        .field("count", pending)
         .warn();
     }
 
@@ -427,6 +444,7 @@ public:
 
     // Per publication, so a failing topic is counted on its own.
     EventThrottle push_failed_throttle_{kLogThrottle};
+    EventThrottle create_failed_throttle_{kLogThrottle};
 
     mutable std::mutex state_mutex_;
     Phase phase_ = Phase::NotStarted;
