@@ -36,6 +36,21 @@ In the PR description:
 
 Don't change the version in `package.xml`; that happens in release PRs.
 
+## Logging
+
+Log through `LogEvent` (`src/utils/log_event.hpp`), not raw `RCLCPP_*` calls. A line is
+`event=<snake_case_name>` followed by `key=value` fields.
+
+- Free text such as errors and hints goes through `fieldQuoted` or `fieldOrQuoted`. Other strings
+  are quoted automatically when they need it; the header comment explains the rule.
+- Levels are a rule of thumb: `error` for a failure the bridge can't continue past, `warn` for a
+  refused request or a degraded state it recovers from, `info` for lifecycle and state changes, and
+  `debug` for diagnostic detail.
+- Events that can repeat use an `EventThrottle`: log only when `record()` returns non-zero, and add
+  that value as `count`.
+- If you rename or remove an event or field, update any docs that name it, and say so in the PR
+  description so it goes under Changed in the release notes.
+
 ## Releasing
 
 The bridge follows [semantic versioning](https://semver.org). A release is a `vX.Y.Z` tag on
