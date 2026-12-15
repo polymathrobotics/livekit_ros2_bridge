@@ -50,11 +50,6 @@ class RoomConnection;
 class TrackLanes;
 struct SubscriptionQosConfig;
 
-namespace utils
-{
-class BlockingCallRunner;
-}  // namespace utils
-
 namespace video
 {
 class TrackPublisher;
@@ -186,7 +181,6 @@ private:
   const audio::StreamConfig * audio_stream_config_;
   Clock::duration heartbeat_lease_duration_;
   Clock::duration status_create_wait_;
-  std::shared_ptr<utils::BlockingCallRunner> blocking_calls_;
   std::shared_ptr<TrackLanes> track_lanes_;
   std::shared_ptr<StatusOutbox> status_outbox_;
 
@@ -238,7 +232,7 @@ private:
   void publishStatusReport(
     const std::string & requester_identity,
     const std::optional<std::string> & session_id,
-    Clock::time_point arrival,
+    Clock::time_point deadline,
     StatusDraft draft);
 
   void pruneLeases(Clock::time_point now);

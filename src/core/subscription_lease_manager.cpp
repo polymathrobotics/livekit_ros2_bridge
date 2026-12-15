@@ -117,9 +117,8 @@ public:
     std::optional<std::string> session_id;
     SubscriptionStatusReport report;
     std::vector<PendingTrack> pending_tracks;
-    // When the heartbeat arrived; the wait for pending tracks ends create_wait after this.
-    Clock::time_point arrival;
-    Clock::duration create_wait;
+    // The wait for pending tracks ends here: the heartbeat's arrival plus the create wait.
+    Clock::time_point deadline;
   };
 
   StatusOutbox(RoomConnection & room_connection, std::shared_ptr<utils::BlockingCallRunner> runner)
@@ -220,9 +219,8 @@ private:
   // Runs on the worker thread and never touches lease manager state.
   static void send(SendContext & send_context, Job & job)
   {
-    const auto deadline = job.arrival + job.create_wait;
     for (const auto & pending : job.pending_tracks) {
-      const auto qos = pending.probe->waitSettled(deadline);
+      const auto qos = pending.probe->waitSettled(job.deadline);
       if (!qos.has_value()) {
         continue;
       }
@@ -280,9 +278,8 @@ SubscriptionLeaseManager::SubscriptionLeaseManager(
 , audio_stream_config_(audio_stream_config)
 , heartbeat_lease_duration_(heartbeat_lease_duration)
 , status_create_wait_(status_create_wait)
-, blocking_calls_(room_connection.blockingCalls())
-, track_lanes_(std::make_shared<TrackLanes>(blocking_calls_))
-, status_outbox_(std::make_shared<StatusOutbox>(room_connection, blocking_calls_))
+, track_lanes_(std::make_shared<TrackLanes>(room_connection.blockingCalls()))
+, status_outbox_(std::make_shared<StatusOutbox>(room_connection, room_connection.blockingCalls()))
 {}
 
 SubscriptionLeaseManager::~SubscriptionLeaseManager()
@@ -342,7 +339,8 @@ void SubscriptionLeaseManager::handleHeartbeat(
   const auto expiry = arrival + heartbeat_lease_duration_;
   renewSessionLease(requester, heartbeat.session_id, expiry);
 
-  publishStatusReport(requester, heartbeat.session_id, arrival, createStatusReport(heartbeat, requester, expiry));
+  publishStatusReport(
+    requester, heartbeat.session_id, arrival + status_create_wait_, createStatusReport(heartbeat, requester, expiry));
 }
 
 std::optional<std::string> SubscriptionLeaseManager::resolveIdentity(
@@ -625,7 +623,7 @@ EchoOnceResult SubscriptionLeaseManager::dispatchEchoOnce(
 void SubscriptionLeaseManager::publishStatusReport(
   const std::string & requester_identity,
   const std::optional<std::string> & session_id,
-  Clock::time_point arrival,
+  Clock::time_point deadline,
   StatusDraft draft)
 {
   // Session-only heartbeats skip status envelopes.
@@ -638,8 +636,7 @@ void SubscriptionLeaseManager::publishStatusReport(
     session_id,
     std::move(draft.report),
     std::move(draft.pending_tracks),
-    arrival,
-    status_create_wait_,
+    deadline,
   });
 }
 
@@ -674,13 +671,9 @@ SubscriptionLeaseManager::EnsuredStatus SubscriptionLeaseManager::renew(
     }
 
     auto & publisher = **runtime;
-    const bool was_published = publisher.isPublished();
     publisher.setIntervalMs(minimumIntervalMs(subscription.leases));
-
-    if (!was_published) {
-      probe = publisher.publish();
-      track_name = publisher.trackName();
-    }
+    probe = publisher.publish();
+    track_name = publisher.trackName();
   } catch (...) {
     LogEvent(kLogger, "subscription_renew_failed")
       .field("resource", subscription.name)

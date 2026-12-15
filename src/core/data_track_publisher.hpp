@@ -111,7 +111,7 @@ class DataTrackPublisher final
 {
 public:
   // room_connection is borrowed; qos_config is optional and borrowed. Publishers that share lanes
-  // never overlap a publish and an unpublish of one track name; none given means a private set.
+  // never overlap a publish and an unpublish of one track name.
   DataTrackPublisher(
     std::string ros_topic,
     std::string interface_type,
@@ -119,7 +119,7 @@ public:
     rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
     RoomConnection & room_connection,
     const SubscriptionQosConfig * qos_config,
-    std::shared_ptr<TrackLanes> track_lanes = nullptr);
+    std::shared_ptr<TrackLanes> track_lanes);
 
   ~DataTrackPublisher();
 

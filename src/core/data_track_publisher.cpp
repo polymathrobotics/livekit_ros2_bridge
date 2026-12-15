@@ -99,8 +99,7 @@ bool TrackLanes::post(
     const std::lock_guard<std::mutex> lock(mutex_);
     auto & slot = lanes_[track_name];
     if (slot == nullptr) {
-      slot = std::make_shared<utils::SerialWorker>(
-        runner_, "data_track:" + track_name, kLaneCapacity, utils::BlockingCallRunner::Priority::Droppable);
+      slot = std::make_shared<utils::SerialWorker>(runner_, "data_track:" + track_name, kLaneCapacity);
     }
     lane = slot;
   }
@@ -198,7 +197,7 @@ public:
         if (phase_ == Phase::Creating) {
           return probe_;
         }
-        if (phase_ != Phase::NotStarted && phase_ != Phase::Failed) {
+        if (phase_ != Phase::NotStarted) {
           return nullptr;
         }
         phase_ = Phase::Creating;
@@ -314,7 +313,6 @@ public:
       NotStarted,
       Creating,
       Published,
-      Failed,
       Retired,
     };
 
@@ -389,7 +387,7 @@ public:
         if (phase_ == Phase::Retired) {
           late_track = std::move(track);
         } else if (failure != nullptr) {
-          phase_ = Phase::Failed;
+          phase_ = Phase::NotStarted;
         } else {
           track_ = std::move(track);
           phase_ = Phase::Published;
@@ -430,7 +428,7 @@ public:
         if (phase_ != Phase::Creating) {
           return;
         }
-        phase_ = Phase::Failed;
+        phase_ = Phase::NotStarted;
         probe = probe_;
       }
       probe->settle(std::nullopt);
@@ -586,8 +584,7 @@ DataTrackPublisher::DataTrackPublisher(
 , graph_(std::move(graph))
 , room_connection_(room_connection)
 , qos_config_(qos_config)
-, track_lanes_(
-    track_lanes != nullptr ? std::move(track_lanes) : std::make_shared<TrackLanes>(room_connection.blockingCalls()))
+, track_lanes_(std::move(track_lanes))
 , ros_topic_(std::move(ros_topic))
 , interface_type_(std::move(interface_type))
 , track_name_(makeTrackName(ros_topic_))

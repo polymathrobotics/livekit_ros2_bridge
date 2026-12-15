@@ -73,6 +73,9 @@ std::shared_ptr<DataTrackPublisher> createDataTrackPublisher(
   const std::string & ros_topic,
   std::shared_ptr<TrackLanes> track_lanes = nullptr)
 {
+  if (track_lanes == nullptr) {
+    track_lanes = std::make_shared<TrackLanes>(room_connection.blockingCalls());
+  }
   return std::make_shared<DataTrackPublisher>(
     ros_topic,
     batteryStateInterfaceType(),
