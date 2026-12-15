@@ -28,17 +28,21 @@
 #include "gtest/gtest.h"
 #include "rosidl_runtime_cpp/traits.hpp"
 #include "sensor_msgs/msg/battery_state.hpp"
+#include "support/detached_task.hpp"
 #include "support/fake_room_connection.hpp"
 #include "support/ros_test_support.hpp"
 #include "support/scoped_log_capture.hpp"
+#include "support/zombie_test_support.hpp"
 
 namespace livekit_ros2_bridge
 {
 namespace
 {
 
+using test_support::finishesWithin;
 using test_support::ScopedRclcppInit;
 using test_support::waitForTopicType;
+using test_support::waitUntil;
 
 sensor_msgs::msg::BatteryState makeBatteryState()
 {
@@ -63,7 +67,10 @@ const char * batteryStateInterfaceType()
 }
 
 std::shared_ptr<DataTrackPublisher> createDataTrackPublisher(
-  rclcpp::Node & node, FakeRoomConnection & room_connection, const std::string & ros_topic)
+  rclcpp::Node & node,
+  FakeRoomConnection & room_connection,
+  const std::string & ros_topic,
+  std::shared_ptr<TrackLanes> track_lanes = nullptr)
 {
   return std::make_shared<DataTrackPublisher>(
     ros_topic,
@@ -71,7 +78,8 @@ std::shared_ptr<DataTrackPublisher> createDataTrackPublisher(
     node.get_node_topics_interface(),
     node.get_node_graph_interface(),
     room_connection,
-    nullptr);
+    nullptr,
+    std::move(track_lanes));
 }
 
 template <typename PublisherT, typename MessageT>
@@ -329,14 +337,17 @@ TEST(DataTrackPublisherTest, DestructionWaitsForActiveSerializedMessageCallback)
   publisher->publish(makeBatteryState());
   EXPECT_EQ(push_entered_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
 
-  auto destroy_future = std::async(
-    std::launch::async, [track_publisher = std::move(track_publisher)]() mutable { track_publisher.reset(); });
-  EXPECT_EQ(destroy_future.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+  auto destroyed = std::make_shared<std::atomic<bool>>(false);
+  const bool destroyed_early =
+    finishesWithin(std::chrono::milliseconds(50), [owned_publisher = std::move(track_publisher), destroyed]() mutable {
+      owned_publisher.reset();
+      destroyed->store(true);
+    });
+  EXPECT_FALSE(destroyed_early);
 
   release_push->set_value();
 
-  EXPECT_EQ(destroy_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-  destroy_future.get();
+  EXPECT_TRUE(waitUntil([&destroyed]() { return destroyed->load(); }));
   EXPECT_EQ(room_connection.state->unpublished_data_track_names, std::vector<std::string>{track_name});
 
   executor.cancel();
@@ -495,6 +506,311 @@ TEST(DataTrackPublisherTest, DestructionSwallowsUnpublishFailure)
   track_publisher.reset();
 
   EXPECT_EQ(room_connection.state->unpublish_attempted_data_track_names, std::vector<std::string>{track_name});
+}
+
+// The create and unpublish calls run on runner threads here, so a gate can hold each one.
+class DataTrackPublisherAsyncTest : public test_support::ZombieSafeFixture
+{
+protected:
+  void SetUp() override
+  {
+    node_ = std::make_shared<rclcpp::Node>("data_track_publisher_async_test");
+    executor_.add_node(node_);
+  }
+
+  std::shared_ptr<rclcpp::Publisher<sensor_msgs::msg::BatteryState>> advertise(
+    const std::string & topic, bool transient_local = false)
+  {
+    rclcpp::QoS qos(10);
+    if (transient_local) {
+      qos = rclcpp::QoS(1).transient_local();
+    }
+    auto publisher = node_->create_publisher<sensor_msgs::msg::BatteryState>(topic, qos);
+    EXPECT_TRUE(waitForTopicType(executor_, node_, topic, batteryStateInterfaceType()));
+    return publisher;
+  }
+
+  // Counts what the topic delivers, so a test knows messages reached the executor.
+  std::shared_ptr<std::atomic<int>> countDeliveries(const std::string & topic)
+  {
+    auto count = std::make_shared<std::atomic<int>>(0);
+    delivery_subscriptions_.push_back(node_->create_subscription<sensor_msgs::msg::BatteryState>(
+      topic, rclcpp::QoS(10), [count](sensor_msgs::msg::BatteryState::ConstSharedPtr) { count->fetch_add(1); }));
+    return count;
+  }
+
+  // Counts calls through a connection hook.
+  static std::shared_ptr<std::atomic<int>> countCalls(std::function<void(const std::string &)> & hook)
+  {
+    auto count = std::make_shared<std::atomic<int>>(0);
+    hook = [count](const std::string &) { count->fetch_add(1); };
+    return count;
+  }
+
+  // Counts calls through a connection hook and holds each one at the gate.
+  static std::shared_ptr<std::atomic<int>> countCalls(
+    std::function<void(const std::string &)> & hook, const test_support::Gate & gate)
+  {
+    auto count = std::make_shared<std::atomic<int>>(0);
+    hook = [count, gate](const std::string &) {
+      count->fetch_add(1);
+      gate.pass();
+    };
+    return count;
+  }
+
+  static std::chrono::steady_clock::time_point deadlineIn(std::chrono::milliseconds wait)
+  {
+    return std::chrono::steady_clock::now() + wait;
+  }
+
+  test_support::ScopedRclcppInit rclcpp_init_;
+  std::shared_ptr<rclcpp::Node> node_;
+  rclcpp::executors::SingleThreadedExecutor executor_;
+  std::vector<rclcpp::Subscription<sensor_msgs::msg::BatteryState>::SharedPtr> delivery_subscriptions_;
+};
+
+TEST_F(DataTrackPublisherAsyncTest, PublishReturnsWhileTheCreateCallIsHeld)
+{
+  const auto connection = makeConnection();
+  const std::string topic = "/battery/async_create_held";
+  auto ros_publisher = advertise(topic);
+  const auto create_gate = makeGate();
+  const auto create_calls = countCalls(connection->state->publish_data_track_hook, create_gate);
+
+  const auto track_publisher = createDataTrackPublisher(*node_, *connection, topic);
+  const auto probe_box = std::make_shared<std::shared_ptr<PublishProbe>>();
+  ASSERT_TRUE(finishesWithin(
+    std::chrono::seconds(2), [track_publisher, probe_box]() { *probe_box = track_publisher->publish(); }));
+
+  ASSERT_NE(*probe_box, nullptr);
+  ASSERT_TRUE(create_gate.waitEntered());
+  EXPECT_FALSE(track_publisher->isPublished());
+
+  create_gate.open();
+  const auto qos = (*probe_box)->waitSettled(deadlineIn(std::chrono::seconds(2)));
+  ASSERT_TRUE(qos.has_value());
+  EXPECT_EQ(qos->durability, "volatile");
+  EXPECT_TRUE(track_publisher->isPublished());
+  EXPECT_EQ(create_calls->load(), 1);
+}
+
+TEST_F(DataTrackPublisherAsyncTest, PublishCallsDuringOneCreateShareTheProbeAndCreateOnce)
+{
+  const auto connection = makeConnection(FakeSpawnMode::Manual);
+  const std::string topic = "/battery/async_shared_probe";
+  auto ros_publisher = advertise(topic);
+  const auto create_calls = countCalls(connection->state->publish_data_track_hook);
+
+  const auto track_publisher = createDataTrackPublisher(*node_, *connection, topic);
+  const auto first_probe = track_publisher->publish();
+  const auto second_probe = track_publisher->publish();
+
+  ASSERT_NE(first_probe, nullptr);
+  EXPECT_EQ(first_probe, second_probe);
+  EXPECT_EQ(connection->pendingJobCount(), 1U);
+
+  connection->runAll();
+
+  EXPECT_EQ(create_calls->load(), 1);
+  EXPECT_TRUE(track_publisher->isPublished());
+  EXPECT_EQ(track_publisher->publish(), nullptr);
+  EXPECT_EQ(create_calls->load(), 1);
+}
+
+// The first message after the track exists must be sent, however many arrived while it did not.
+TEST_F(DataTrackPublisherAsyncTest, MessagesBeforeTheTrackExistsDoNotStartTheSuppressionWindow)
+{
+  const auto connection = makeConnection(FakeSpawnMode::Manual);
+  const std::string topic = "/battery/async_suppression_window";
+  auto ros_publisher = advertise(topic, true);
+  const auto deliveries = countDeliveries(topic);
+
+  const auto track_publisher = createDataTrackPublisher(*node_, *connection, topic);
+  track_publisher->setIntervalMs(60000);
+  ASSERT_NE(track_publisher->publish(), nullptr);
+
+  const auto message = makeBatteryState();
+  ASSERT_TRUE(publishUntil(executor_, ros_publisher, message, [&]() { return deliveries->load() >= 3; }));
+  EXPECT_TRUE(connection->state->pushed_data_track_frames.empty());
+
+  connection->runAll();
+
+  // The cache holds a message only if the publisher's own subscription received one before the track.
+  ASSERT_TRUE(track_publisher->cachedMessage().has_value());
+  ASSERT_TRUE(publishUntilFrameCount(executor_, ros_publisher, message, *connection, 1U));
+}
+
+TEST_F(DataTrackPublisherAsyncTest, CachedMessageIsHiddenUntilTheTrackIsPublished)
+{
+  const auto connection = makeConnection(FakeSpawnMode::Manual);
+  const std::string topic = "/battery/async_cache_needs_track";
+  auto ros_publisher = advertise(topic, true);
+  const auto deliveries = countDeliveries(topic);
+
+  const auto track_publisher = createDataTrackPublisher(*node_, *connection, topic);
+  ASSERT_NE(track_publisher->publish(), nullptr);
+
+  const auto message = makeBatteryState();
+  ASSERT_TRUE(publishUntil(executor_, ros_publisher, message, [&]() { return deliveries->load() >= 3; }));
+  EXPECT_FALSE(track_publisher->cachedMessage().has_value());
+
+  connection->runAll();
+
+  // Nothing is published after the track exists, so the cache can only hold a message from before it.
+  EXPECT_TRUE(track_publisher->cachedMessage().has_value());
+}
+
+TEST_F(DataTrackPublisherAsyncTest, FailedCreateKeepsTheSubscriptionAndRetriesOnTheNextPublish)
+{
+  const auto connection = makeConnection(FakeSpawnMode::Inline);
+  const std::string topic = "/battery/async_failed_keeps_subscription";
+  auto ros_publisher = advertise(topic);
+  auto attempts = std::make_shared<std::atomic<int>>(0);
+  connection->state->publish_data_track_handler =
+    [attempts, raw_connection = connection.get()](const std::string &) -> std::shared_ptr<livekit::LocalDataTrack> {
+    if (attempts->fetch_add(1) == 0) {
+      throw std::runtime_error("simulated publish failure");
+    }
+    return raw_connection->makeSyntheticDataTrack();
+  };
+
+  const auto track_publisher = createDataTrackPublisher(*node_, *connection, topic);
+  EXPECT_EQ(track_publisher->publish(), nullptr);
+
+  EXPECT_FALSE(track_publisher->isPublished());
+  EXPECT_FALSE(track_publisher->cachedMessage().has_value());
+  EXPECT_TRUE(test_support::spinUntil(executor_, [&]() { return ros_publisher->get_subscription_count() == 1U; }));
+
+  EXPECT_EQ(track_publisher->publish(), nullptr);
+  EXPECT_TRUE(track_publisher->isPublished());
+  EXPECT_EQ(attempts->load(), 2);
+}
+
+TEST_F(DataTrackPublisherAsyncTest, CreateRefusedByTheRunnerSettlesAsFailedAndRetriesLater)
+{
+  utils::BlockingCallRunner::Options options;
+  options.max_alive = 1U;
+  options.required_headroom = 0U;
+  const auto connection = makeConnection(FakeSpawnMode::Manual, options);
+  const std::string first_topic = "/battery/async_refused_first";
+  const std::string second_topic = "/battery/async_refused_second";
+  auto first_ros_publisher = advertise(first_topic);
+  auto second_ros_publisher = advertise(second_topic);
+
+  const auto first_publisher = createDataTrackPublisher(*node_, *connection, first_topic);
+  const auto second_publisher = createDataTrackPublisher(*node_, *connection, second_topic);
+  ASSERT_NE(first_publisher->publish(), nullptr);
+
+  EXPECT_EQ(second_publisher->publish(), nullptr);
+  EXPECT_FALSE(second_publisher->isPublished());
+
+  connection->runAll();
+  EXPECT_TRUE(first_publisher->isPublished());
+
+  ASSERT_NE(second_publisher->publish(), nullptr);
+  connection->runAll();
+  EXPECT_TRUE(second_publisher->isPublished());
+}
+
+TEST_F(DataTrackPublisherAsyncTest, PruneIdleForgetsOnlyLanesWithNothingQueuedOrRunning)
+{
+  const auto connection = makeConnection(FakeSpawnMode::Manual);
+  TrackLanes track_lanes(connection->blockingCalls());
+  auto ran = std::make_shared<std::atomic<int>>(0);
+
+  ASSERT_TRUE(track_lanes.post("lane.busy", [ran]() { ran->fetch_add(1); }));
+  ASSERT_TRUE(track_lanes.post("lane.idle", [ran]() { ran->fetch_add(1); }));
+  EXPECT_EQ(connection->runNext(), true);
+  ASSERT_EQ(track_lanes.laneCount(), 2U);
+
+  track_lanes.pruneIdle();
+
+  // The lane that ran is idle and forgotten; the one still queued stays.
+  EXPECT_EQ(track_lanes.laneCount(), 1U);
+  connection->runAll();
+  track_lanes.pruneIdle();
+  EXPECT_EQ(track_lanes.laneCount(), 0U);
+  EXPECT_EQ(ran->load(), 2);
+}
+
+TEST_F(DataTrackPublisherAsyncTest, DestroyingDuringTheCreateCallUnpublishesTheLateTrackOnce)
+{
+  const auto connection = makeConnection();
+  const std::string topic = "/battery/async_destroy_while_creating";
+  auto ros_publisher = advertise(topic);
+  const auto create_gate = makeGate();
+  const auto create_calls = countCalls(connection->state->publish_data_track_hook, create_gate);
+  const auto unpublish_calls = countCalls(connection->state->unpublish_data_track_hook);
+
+  auto track_publisher = createDataTrackPublisher(*node_, *connection, topic);
+  const std::string track_name = track_publisher->trackName();
+  const auto probe = track_publisher->publish();
+  ASSERT_NE(probe, nullptr);
+  ASSERT_TRUE(create_gate.waitEntered());
+
+  ASSERT_TRUE(
+    finishesWithin(std::chrono::seconds(2), [owned = std::move(track_publisher)]() mutable { owned.reset(); }));
+  EXPECT_EQ(unpublish_calls->load(), 0);
+
+  create_gate.open();
+  ASSERT_TRUE(waitUntil([&]() { return unpublish_calls->load() == 1; }));
+  ASSERT_TRUE(connection->blockingCalls()->waitIdle(std::chrono::seconds(2)));
+
+  EXPECT_EQ(create_calls->load(), 1);
+  EXPECT_EQ(unpublish_calls->load(), 1);
+  EXPECT_EQ(connection->state->unpublished_data_track_names, std::vector<std::string>{track_name});
+}
+
+TEST_F(DataTrackPublisherAsyncTest, DestroyingAPublishedTrackReturnsWhileTheUnpublishCallIsHeld)
+{
+  const auto connection = makeConnection();
+  const std::string topic = "/battery/async_unpublish_held";
+  auto ros_publisher = advertise(topic);
+  const auto unpublish_gate = makeGate();
+  const auto unpublish_calls = countCalls(connection->state->unpublish_data_track_hook, unpublish_gate);
+
+  auto track_publisher = createDataTrackPublisher(*node_, *connection, topic);
+  track_publisher->publish();
+  ASSERT_TRUE(waitUntil([&]() { return track_publisher->isPublished(); }));
+
+  ASSERT_TRUE(
+    finishesWithin(std::chrono::seconds(2), [owned = std::move(track_publisher)]() mutable { owned.reset(); }));
+  ASSERT_TRUE(unpublish_gate.waitEntered());
+  EXPECT_EQ(unpublish_calls->load(), 1);
+}
+
+// The same track name must not be published while its previous track is still being unpublished.
+TEST_F(DataTrackPublisherAsyncTest, RepublishingAfterDestructionWaitsForTheHeldUnpublish)
+{
+  const auto connection = makeConnection();
+  const std::string topic = "/battery/async_republish_lane";
+  auto ros_publisher = advertise(topic);
+  const auto unpublish_gate = makeGate();
+  (void)countCalls(connection->state->unpublish_data_track_hook, unpublish_gate);
+  const auto create_calls = countCalls(connection->state->publish_data_track_hook);
+
+  const auto track_lanes = std::make_shared<TrackLanes>(connection->blockingCalls());
+  auto first = createDataTrackPublisher(*node_, *connection, topic, track_lanes);
+  const std::string track_name = first->trackName();
+  first->publish();
+  ASSERT_TRUE(waitUntil([&]() { return first->isPublished(); }));
+  first.reset();
+  ASSERT_TRUE(unpublish_gate.waitEntered());
+
+  const auto second = createDataTrackPublisher(*node_, *connection, topic, track_lanes);
+  const auto second_probe = second->publish();
+  ASSERT_NE(second_probe, nullptr);
+  EXPECT_FALSE(second_probe->waitSettled(deadlineIn(std::chrono::milliseconds(50))).has_value());
+  EXPECT_EQ(create_calls->load(), 1);
+
+  unpublish_gate.open();
+  ASSERT_TRUE(second_probe->waitSettled(deadlineIn(std::chrono::seconds(2))).has_value());
+  ASSERT_TRUE(connection->blockingCalls()->waitIdle(std::chrono::seconds(2)));
+
+  const std::string publish_event = "publish_data_track:" + track_name;
+  EXPECT_EQ(
+    connection->state->event_log, (std::vector<std::string>{publish_event, "unpublish_data_track", publish_event}));
 }
 
 }  // namespace
