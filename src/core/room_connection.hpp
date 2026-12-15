@@ -24,6 +24,7 @@
 #include "livekit/local_participant.h"
 #include "livekit/room_event_types.h"
 #include "livekit/track.h"
+#include "utils/blocking_call_runner.hpp"
 
 namespace livekit
 {
@@ -100,6 +101,10 @@ class RoomConnection
 {
 public:
   virtual ~RoomConnection() = default;
+
+  // The runner for every call that may block on the SDK, shared by all users of this connection so
+  // one cap applies. Never null, and valid for as long as the connection.
+  virtual std::shared_ptr<utils::BlockingCallRunner> blockingCalls() = 0;
 
   // Starts a background connection task. Repeated calls are ignored until stop() returns.
   virtual void start(LiveKitConfig config, RoomEventCallbacks callbacks) = 0;

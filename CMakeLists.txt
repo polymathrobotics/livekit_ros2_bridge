@@ -70,6 +70,7 @@ target_link_libraries(livekit_ros2_bridge_ros_interfaces PRIVATE
 )
 
 add_library(livekit_ros2_bridge_utils STATIC
+  src/utils/blocking_call_runner.cpp
   src/utils/percent_encode.cpp
   src/utils/pipeline_failure_handler.cpp
   src/utils/gstreamer_pipeline_validation.cpp
@@ -77,6 +78,10 @@ add_library(livekit_ros2_bridge_utils STATIC
 set_target_properties(livekit_ros2_bridge_utils PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(livekit_ros2_bridge_utils PUBLIC
   "${livekit_ros2_bridge_private_include_dir}"
+)
+target_link_libraries(livekit_ros2_bridge_utils PUBLIC
+  magic_enum::magic_enum
+  rclcpp::rclcpp
 )
 target_link_libraries(livekit_ros2_bridge_utils PRIVATE
   PkgConfig::gstreamer
@@ -201,6 +206,7 @@ if(BUILD_TESTING)
     ament_add_gtest(${test_name} ${test_source})
     target_include_directories(${test_name} PRIVATE
       "${livekit_ros2_bridge_private_include_dir}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp"
     )
     target_link_libraries(${test_name}
       ${PROJECT_NAME}
@@ -216,6 +222,7 @@ if(BUILD_TESTING)
 
   livekit_ros2_bridge_add_test(test_access_policy test/cpp/test_access_policy.cpp)
   livekit_ros2_bridge_add_test(test_base64 test/cpp/test_base64.cpp)
+  livekit_ros2_bridge_add_test(test_blocking_call_runner test/cpp/test_blocking_call_runner.cpp)
   livekit_ros2_bridge_add_test(test_callback_gate test/cpp/test_callback_gate.cpp)
   livekit_ros2_bridge_add_test(test_connection_watchdog test/cpp/test_connection_watchdog.cpp)
   livekit_ros2_bridge_add_test(
@@ -269,6 +276,7 @@ if(BUILD_TESTING)
   livekit_ros2_bridge_add_test(test_room_connection test/cpp/test_room_connection.cpp)
   livekit_ros2_bridge_add_test(test_runtime_config test/cpp/test_runtime_config.cpp)
   livekit_ros2_bridge_add_test(test_scope_exit test/cpp/test_scope_exit.cpp)
+  livekit_ros2_bridge_add_test(test_serial_worker test/cpp/test_serial_worker.cpp)
   livekit_ros2_bridge_add_test(
     test_service_call_payloads
     test/cpp/test_service_call_payloads.cpp

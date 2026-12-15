@@ -40,6 +40,7 @@
 #include "livekit/video_source.h"
 #include "protocol/constants.hpp"
 #include "rclcpp/logging.hpp"
+#include "utils/blocking_call_runner.hpp"
 #include "utils/log_event.hpp"
 
 namespace livekit_ros2_bridge
@@ -143,6 +144,11 @@ public:
   ~SdkRoomConnection() override
   {
     stop();
+  }
+
+  std::shared_ptr<utils::BlockingCallRunner> blockingCalls() override
+  {
+    return blocking_calls_;
   }
 
   void start(LiveKitConfig config, RoomEventCallbacks callbacks) override
@@ -1121,6 +1127,8 @@ private:
     }
     return true;
   }
+
+  const std::shared_ptr<utils::BlockingCallRunner> blocking_calls_ = std::make_shared<utils::BlockingCallRunner>();
 
   mutable std::mutex mutex_;
   std::thread connect_task_;

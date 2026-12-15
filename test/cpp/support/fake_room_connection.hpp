@@ -35,6 +35,8 @@
 #include "livekit/remote_participant.h"
 #include "livekit/result.h"
 #include "livekit/room_event_types.h"
+#include "support/manual_spawn_queue.hpp"
+#include "utils/blocking_call_runner.hpp"
 
 namespace livekit_ros2_bridge
 {
@@ -65,6 +67,17 @@ struct SentByteStream
 };
 
 class FakeRoomConnection;
+
+// Where the fake's blocking-call runner runs its jobs.
+enum class FakeSpawnMode
+{
+  // On the calling thread, before run() returns, so tests stay synchronous.
+  Inline,
+  // Queued until the test calls runNext() or runAll().
+  Manual,
+  // On real detached threads, as in production.
+  Thread
+};
 
 struct FakeRoomConnectionState
 {
@@ -104,6 +117,10 @@ struct FakeRoomConnectionState
   std::function<livekit::Result<void, livekit::LocalDataTrackTryPushError>(
     const std::string & name, const livekit::DataTrackFrame & frame)>
     try_push_data_track_handler;
+  // Run outside the fake's lock after the call is recorded, so a test can hold the call there.
+  std::function<void(const std::vector<std::uint8_t> & payload, const std::string & topic)> publish_data_hook;
+  std::function<void(const std::string & name)> publish_data_track_hook;
+  std::function<void(const std::string & name)> unpublish_data_track_hook;
   std::function<void(const std::string & name)> publish_video_track_hook;
   std::function<void(const std::string & name)> unpublish_video_track_hook;
   std::function<void(const std::string & name)> publish_audio_track_hook;
@@ -131,13 +148,50 @@ private:
 class FakeRoomConnection final : public RoomConnection
 {
 public:
+  // Blocking calls run inline, so a test sees each one finish before run() returns.
   FakeRoomConnection()
+  : FakeRoomConnection(FakeSpawnMode::Inline)
+  {}
+
+  explicit FakeRoomConnection(
+    FakeSpawnMode mode, utils::BlockingCallRunner::Options options = {}, utils::BlockingCallRunner::Now now = {})
   : state(std::make_shared<FakeRoomConnectionState>())
+  , manual_jobs_(mode == FakeSpawnMode::Manual ? std::make_shared<ManualSpawnQueue>() : nullptr)
+  , blocking_calls_(std::make_shared<utils::BlockingCallRunner>(options, makeSpawn(mode, manual_jobs_), std::move(now)))
   {}
 
   ~FakeRoomConnection() override
   {
     stop();
+  }
+
+  std::shared_ptr<utils::BlockingCallRunner> blockingCalls() override
+  {
+    return blocking_calls_;
+  }
+
+  // Manual mode only: run queued blocking-call jobs on the calling thread.
+  bool runNext()
+  {
+    return manual_jobs_ != nullptr && manual_jobs_->runNext();
+  }
+
+  std::size_t runAll()
+  {
+    return manual_jobs_ == nullptr ? 0U : manual_jobs_->runAll();
+  }
+
+  // Manual mode only: destroys the queued jobs unrun, which frees the slots they hold.
+  void discardPendingJobs()
+  {
+    if (manual_jobs_ != nullptr) {
+      manual_jobs_->discardPending();
+    }
+  }
+
+  std::size_t pendingJobCount() const
+  {
+    return manual_jobs_ == nullptr ? 0U : manual_jobs_->pendingCount();
   }
 
   void start(LiveKitConfig config, RoomEventCallbacks callbacks) override
@@ -178,23 +232,34 @@ public:
     const std::vector<std::string> & destination_identities,
     const std::string & topic) override
   {
-    std::lock_guard<std::mutex> lock(mutex_);
-    state->publish_data_call_count++;
-    if (state->throw_on_publish_data) {
-      throw std::runtime_error("simulated publishData failure");
+    std::function<void(const std::vector<std::uint8_t> & payload, const std::string & topic)> hook;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      hook = state->publish_data_hook;
+      if (!hook) {
+        completePublishDataLocked(payload, reliable, destination_identities, topic, true);
+        return;
+      }
+      state->publish_data_call_count++;
     }
-    state->event_log.push_back("publish_data:" + topic);
-    state->published_data_calls.push_back(PublishedDataCall{payload, reliable, destination_identities, topic});
+    hook(payload, topic);
+    std::lock_guard<std::mutex> lock(mutex_);
+    completePublishDataLocked(payload, reliable, destination_identities, topic, false);
   }
 
   std::shared_ptr<livekit::LocalDataTrack> publishDataTrack(const std::string & name) override
   {
     std::function<std::shared_ptr<livekit::LocalDataTrack>(const std::string & name)> handler;
+    std::function<void(const std::string & name)> hook;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       state->event_log.push_back("publish_data_track:" + name);
       state->published_data_track_names.push_back(name);
       handler = state->publish_data_track_handler;
+      hook = state->publish_data_track_hook;
+    }
+    if (hook) {
+      hook(name);
     }
 
     auto track = handler ? handler(name) : makeSyntheticDataTrack();
@@ -230,18 +295,19 @@ public:
   void unpublishDataTrack(const std::shared_ptr<livekit::LocalDataTrack> & track) override
   {
     const std::string name = lookupDataTrackName(track);
-    std::lock_guard<std::mutex> lock(mutex_);
-    state->unpublish_attempted_data_track_names.push_back(name);
-    const bool unpublish_rejected =
-      std::find(
-        state->unpublish_rejected_data_track_names.begin(), state->unpublish_rejected_data_track_names.end(), name) !=
-      state->unpublish_rejected_data_track_names.end();
-    if (unpublish_rejected) {
-      throw std::runtime_error("simulated unpublish failure");
+    std::function<void(const std::string & name)> hook;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      state->unpublish_attempted_data_track_names.push_back(name);
+      hook = state->unpublish_data_track_hook;
+      if (!hook) {
+        completeUnpublishDataTrackLocked(track, name);
+        return;
+      }
     }
-    state->event_log.push_back("unpublish_data_track");
-    state->unpublished_data_track_names.push_back(name);
-    data_track_names_.erase(track.get());
+    hook(name);
+    std::lock_guard<std::mutex> lock(mutex_);
+    completeUnpublishDataTrackLocked(track, name);
   }
 
   std::shared_ptr<livekit::LocalVideoTrack> publishVideoTrack(
@@ -649,6 +715,53 @@ public:
   std::shared_ptr<FakeRoomConnectionState> state;
 
 private:
+  static utils::BlockingCallRunner::Spawn makeSpawn(FakeSpawnMode mode, const std::shared_ptr<ManualSpawnQueue> & jobs)
+  {
+    switch (mode) {
+      case FakeSpawnMode::Inline:
+        return [](std::function<void()> job) { job(); };
+      case FakeSpawnMode::Manual:
+        return jobs->spawn();
+      case FakeSpawnMode::Thread:
+        break;
+    }
+    return utils::BlockingCallRunner::detachedThread();
+  }
+
+  // The caller holds mutex_.
+  void completePublishDataLocked(
+    const std::vector<std::uint8_t> & payload,
+    bool reliable,
+    const std::vector<std::string> & destination_identities,
+    const std::string & topic,
+    bool count_call)
+  {
+    if (count_call) {
+      state->publish_data_call_count++;
+    }
+    if (state->throw_on_publish_data) {
+      throw std::runtime_error("simulated publishData failure");
+    }
+    state->event_log.push_back("publish_data:" + topic);
+    state->published_data_calls.push_back(PublishedDataCall{payload, reliable, destination_identities, topic});
+  }
+
+  // The caller holds mutex_.
+  void completeUnpublishDataTrackLocked(
+    const std::shared_ptr<livekit::LocalDataTrack> & track, const std::string & name)
+  {
+    const bool unpublish_rejected =
+      std::find(
+        state->unpublish_rejected_data_track_names.begin(), state->unpublish_rejected_data_track_names.end(), name) !=
+      state->unpublish_rejected_data_track_names.end();
+    if (unpublish_rejected) {
+      throw std::runtime_error("simulated unpublish failure");
+    }
+    state->event_log.push_back("unpublish_data_track");
+    state->unpublished_data_track_names.push_back(name);
+    data_track_names_.erase(track.get());
+  }
+
   void emitConnectionState(livekit::ConnectionState new_state) const
   {
     std::function<void(livekit::ConnectionState)> callback;
@@ -744,6 +857,8 @@ private:
   }
 
   mutable std::mutex mutex_;
+  std::shared_ptr<ManualSpawnQueue> manual_jobs_;
+  std::shared_ptr<utils::BlockingCallRunner> blocking_calls_;
   std::atomic<int> next_track_id_{1};
   std::map<const livekit::LocalDataTrack *, std::string> data_track_names_;
   std::map<const livekit::LocalVideoTrack *, std::string> video_track_names_;
