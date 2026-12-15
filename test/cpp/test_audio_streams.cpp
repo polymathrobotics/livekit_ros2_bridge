@@ -73,7 +73,8 @@ namespace
 // LiveKit 1.6.0+ requires livekit::initialize() before constructing livekit::AudioSource; see ScopedLiveKitInit.
 const test_support::ScopedLiveKitInit kLiveKitInit;
 
-// How long a call that could deadlock gets before the test gives up on it.
+// How long a call that could deadlock, or a real pipeline step, gets before the test gives up on it.
+// Only a failing run pays for it.
 constexpr auto kHangTimeout = std::chrono::seconds(10);
 
 // The interval the stream throttles its restart warnings to.
@@ -141,7 +142,7 @@ TEST_F(AudioStreamTest, PipelineStartRejectsNamedNonAppSink)
     pipeline, "audiotestsrc is-live=true ! fakesink name=bridge_audio_sink", "must be a GstAppSink");
 }
 
-// A callback such as requestKeyFrame() can be running when a restart resumes the callbacks. Resuming
+// A callback such as a new-sample handler can be running when a restart resumes the callbacks. Resuming
 // must leave its count alone, or its end underflows the counter and every later sample is refused.
 TEST_F(AudioStreamTest, ResumingCallbacksKeepsTheCountOfACallbackThatIsStillRunning)
 {
@@ -295,11 +296,11 @@ TEST_F(AudioStreamTest, SourceThatStaysBrokenKeepsBeingRestarted)
   const auto started_at = std::chrono::steady_clock::now();
   ASSERT_TRUE(test_support::finishesWithin(kHangTimeout, start_stream)) << "start() did not return.";
   // The initial start and two restarts after EOS.
-  const bool restarted_after_eos = test_support::waitUntil([&]() { return attempts() >= 3U; }, std::chrono::seconds(5));
+  const bool restarted_after_eos = test_support::waitUntil([&]() { return attempts() >= 3U; }, kHangTimeout);
   // From the next restart on, every start() throws.
   ControlledStartElement::setMode(ControlledStartElement::Mode::FailStart);
   const bool retried_failed_restart =
-    restarted_after_eos && test_support::waitUntil([&]() { return attempts() >= 6U; }, std::chrono::seconds(5));
+    restarted_after_eos && test_support::waitUntil([&]() { return attempts() >= 6U; }, kHangTimeout);
   EXPECT_TRUE(test_support::finishesWithin(kHangTimeout, close_stream)) << "close() did not return.";
 
   EXPECT_TRUE(restarted_after_eos) << "start attempts: " << attempts();
@@ -331,8 +332,7 @@ TEST_F(AudioStreamTest, FailureDuringRestartLeadsToAnotherRestart)
   // The first start's failure schedules a restart; that restart's failure is the
   // one that lands during the callback.
   ASSERT_TRUE(test_support::finishesWithin(kHangTimeout, start_stream)) << "start() did not return.";
-  const bool restarted_after_failed_restart =
-    test_support::waitUntil([&]() { return attempts() >= 3U; }, std::chrono::seconds(5));
+  const bool restarted_after_failed_restart = test_support::waitUntil([&]() { return attempts() >= 3U; }, kHangTimeout);
   EXPECT_TRUE(test_support::finishesWithin(kHangTimeout, close_stream)) << "close() did not return.";
 
   EXPECT_TRUE(restarted_after_failed_restart) << "start attempts: " << attempts();
@@ -367,7 +367,7 @@ TEST_F(AudioStreamTest, RealPipelineProducesMono48kFrames)
     "max-buffers=1");
 
   std::unique_lock<std::mutex> lock(mutex);
-  const bool captured = condition.wait_for(lock, std::chrono::seconds(5), [&]() { return frame_captured; });
+  const bool captured = condition.wait_for(lock, kHangTimeout, [&]() { return frame_captured; });
   lock.unlock();
   pipeline.stop();
 
@@ -438,16 +438,19 @@ protected:
       *connection_, std::move(spec), TrackPublisher::kDefaultPublishRetryInterval, std::move(seams_));
   }
 
-  // Destroys the publisher on its own thread; false when that did not finish in time.
-  static bool closesWithin(std::shared_ptr<TrackPublisher> publisher)
+  // Destroys the publisher on its own thread; false when that did not finish in time. The task also owns
+  // the connection the publisher borrows, so an abandoned one cannot outlive it.
+  bool closesWithin(std::shared_ptr<TrackPublisher> publisher) const
   {
-    return test_support::finishesWithin(kHangTimeout, [owned = std::move(publisher)]() mutable { owned.reset(); });
+    return test_support::finishesWithin(
+      kHangTimeout,
+      [owned_publisher = std::move(publisher), owned_connection = connection_]() mutable { owned_publisher.reset(); });
   }
 
   // Waits for the blocking-call jobs to finish, which also makes the fake's records safe to read.
   bool waitForQuiescence()
   {
-    return connection_->blockingCalls()->waitIdle(std::chrono::seconds(5));
+    return connection_->blockingCalls()->waitIdle(kHangTimeout);
   }
 
   static std::size_t startAttemptsSince(std::size_t attempts_before)
@@ -470,14 +473,14 @@ TEST_F(StuckAudioSdkTest, CloseReturnsWhilePublishIsStuckAndTheLateTrackIsDiscar
 {
   holdPublishes();
   startPublisher(kSineSource);
-  ASSERT_TRUE(publish_gate_.waitEntered()) << "the publish never started";
+  ASSERT_TRUE(publish_gate_.waitEntered(1U, kHangTimeout)) << "the publish never started";
 
   ASSERT_TRUE(closesWithin(std::move(publisher_))) << "close() waited for the stuck publish.";
   // The publish has not returned, so there is no track to unpublish yet.
   EXPECT_EQ(unpublish_events_.enteredCount(), 0U);
 
   publish_gate_.open();
-  ASSERT_TRUE(unpublish_events_.waitEntered(1U)) << "the late track was never unpublished";
+  ASSERT_TRUE(unpublish_events_.waitEntered(1U, kHangTimeout)) << "the late track was never unpublished";
   ASSERT_TRUE(waitForQuiescence());
   EXPECT_EQ(connection_->state->published_audio_track_names, (std::vector<std::string>{kTrackName}));
   EXPECT_EQ(connection_->state->unpublished_audio_track_names, (std::vector<std::string>{kTrackName}));
@@ -487,11 +490,11 @@ TEST_F(StuckAudioSdkTest, CloseReturnsWhileCaptureIsStuckAndUnpublishesOnce)
 {
   holdCaptures();
   startPublisher(kSineSource);
-  ASSERT_TRUE(capture_gate_.waitEntered()) << "no frame reached the source";
+  ASSERT_TRUE(capture_gate_.waitEntered(1U, kHangTimeout)) << "no frame reached the source";
 
   ASSERT_TRUE(closesWithin(std::move(publisher_))) << "close() waited for the stuck capture.";
   // The unpublish runs on its own job, so it does not wait for the stuck capture either.
-  ASSERT_TRUE(unpublish_events_.waitEntered(1U)) << "the unpublish waited for the stuck capture";
+  ASSERT_TRUE(unpublish_events_.waitEntered(1U, kHangTimeout)) << "the unpublish waited for the stuck capture";
 
   capture_gate_.open();
   ASSERT_TRUE(waitForQuiescence());
@@ -524,11 +527,11 @@ TEST_P(StuckAudioSdkRestartTest, PipelineRestartsAfterEosWhileTheCallIsStuck)
 
   startPublisher(kEndingSource);
   const test_support::Gate & stuck_gate = hold_publish ? publish_gate_ : capture_gate_;
-  ASSERT_TRUE(stuck_gate.waitEntered()) << "the call never started";
+  ASSERT_TRUE(stuck_gate.waitEntered(1U, kHangTimeout)) << "the call never started";
 
   // The restart stops the old pipeline, which must not wait for the stuck call.
   const bool restarted =
-    test_support::waitUntil([&]() { return startAttemptsSince(attempts_before) >= 2U; }, std::chrono::seconds(5));
+    test_support::waitUntil([&]() { return startAttemptsSince(attempts_before) >= 2U; }, kHangTimeout);
   EXPECT_TRUE(restarted) << "start attempts: " << startAttemptsSince(attempts_before);
   EXPECT_TRUE(closesWithin(std::move(publisher_))) << "close() did not return.";
 }
@@ -555,7 +558,7 @@ TEST_F(StuckAudioSdkTest, CaptureFailureRestartsThePipelineAndIsLogged)
   startPublisher(std::string("audiotestsrc is-live=true ! ") + ControlledStartElement::kFactoryName);
 
   const bool restarted =
-    test_support::waitUntil([&]() { return startAttemptsSince(attempts_before) >= 2U; }, std::chrono::seconds(5));
+    test_support::waitUntil([&]() { return startAttemptsSince(attempts_before) >= 2U; }, kHangTimeout);
   EXPECT_TRUE(restarted) << "start attempts: " << startAttemptsSince(attempts_before);
   EXPECT_GE(logs.countLines({"audio_stream_capture_failed"}), 1U);
   EXPECT_TRUE(closesWithin(std::move(publisher_))) << "close() did not return.";
