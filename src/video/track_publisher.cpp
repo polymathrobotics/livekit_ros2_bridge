@@ -245,7 +245,6 @@ private:
     bool discontinuous);
   void requestKeyFrameFromWorker(const std::function<void()> & request_key_frame, std::uint64_t failure_generation);
 
-  bool isClosed();
   void rethrowStoredFailure();
   void storeFailure(std::exception_ptr failure, std::uint64_t failure_generation);
   // A restart makes a failure that an earlier pipeline's frame left behind stale.
@@ -260,8 +259,8 @@ private:
   const std::shared_ptr<utils::BlockingCallRunner> runner_;
   const std::unique_ptr<utils::SerialWorker> worker_;
 
-  // Guards closed_, restart_failed_log_throttle_ and the stream, source and track handles. Never held
-  // across an SDK call; the on*Failed handlers log while holding it.
+  // Guards closed_ and the stream, source and track handles. Never held across an SDK call; the
+  // on*Failed handlers log while holding it.
   std::mutex mutex_;
   bool closed_ = false;
   std::shared_ptr<RosStream> ros_stream_;
@@ -381,16 +380,6 @@ void TrackPublisher::awaitKeyFrame()
   core_->awaitKeyFrame();
 }
 
-void TrackPublisher::onSampleUnpackFailed(const std::string & error)
-{
-  core_->onSampleUnpackFailed(error);
-}
-
-void TrackPublisher::onCaptureFailed(const std::string & error)
-{
-  core_->onCaptureFailed(error);
-}
-
 void TrackPublisher::onRestartFailed(const std::string & error)
 {
   core_->onRestartFailed(error);
@@ -496,16 +485,9 @@ PipelineCallbacks TrackPublisher::Core::makeEncodedPipelineCallbacks(
   std::function<void(const std::string & reason, const std::string & offered_caps)> on_caps_mismatch,
   std::function<void()> request_key_frame)
 {
-  PipelineCallbacks callbacks;
-  callbacks.is_shutdown = std::move(is_shutdown);
-  callbacks.on_unpack_failed = [this](const std::string & error) { onSampleUnpackFailed(error); };
-  callbacks.on_capture_failed = [this](const std::string & error) { onCaptureFailed(error); };
-  callbacks.on_failed = [this, on_failed = std::move(on_failed)](const std::string & reason) {
-    discardStoredFailure();
-    if (on_failed) {
-      on_failed(reason);
-    }
-  };
+  PipelineCallbacks callbacks = makePipelineCallbacks(std::move(is_shutdown), std::move(on_failed));
+  // Encoded streams deliver no raw frames.
+  callbacks.on_frame = nullptr;
   const auto shared_request = std::make_shared<const std::function<void()>>(std::move(request_key_frame));
   callbacks.on_encoded_frame = [this, shared_request](EncodedVideoFrame encoded, bool discontinuous) {
     submitEncoded(std::move(encoded), shared_request, discontinuous);
@@ -518,12 +500,6 @@ PipelineCallbacks TrackPublisher::Core::makeEncodedPipelineCallbacks(
     }
   };
   return callbacks;
-}
-
-bool TrackPublisher::Core::isClosed()
-{
-  const std::lock_guard<std::mutex> lock(mutex_);
-  return closed_;
 }
 
 void TrackPublisher::Core::rethrowStoredFailure()
@@ -989,9 +965,6 @@ void TrackPublisher::Core::awaitKeyFrame()
   const std::uint64_t sequence = next_sequence_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
   const bool posted = worker_->postTo(weak_from_this(), [sequence](Core & core) {
     core.last_sequence_ = sequence;
-    if (core.isClosed()) {
-      return;
-    }
     core.awaitKeyFrameOnWorker();
   });
   if (!posted) {

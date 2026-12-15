@@ -544,26 +544,6 @@ INSTANTIATE_TEST_SUITE_P(
     return info.param == StuckCall::Publish ? std::string("Publish") : std::string("Capture");
   });
 
-TEST_F(StuckAudioSdkTest, CaptureFailureRestartsThePipelineAndIsLogged)
-{
-  using test_support::ControlledStartElement;
-  ControlledStartElement::registerFactory();
-  ControlledStartElement::setMode(ControlledStartElement::Mode::Normal);
-  const ScopeExit restore_mode([]() { ControlledStartElement::setMode(ControlledStartElement::Mode::Normal); });
-  // Not a std::exception, so capture() lets it through to the failure path.
-  seams_.capture_frame = [](livekit::AudioSource &, const livekit::AudioFrame &) { throw 42; };
-  test_support::ScopedLogCapture logs;
-  const std::size_t attempts_before = ControlledStartElement::startAttempts();
-
-  startPublisher(std::string("audiotestsrc is-live=true ! ") + ControlledStartElement::kFactoryName);
-
-  const bool restarted =
-    test_support::waitUntil([&]() { return startAttemptsSince(attempts_before) >= 2U; }, kHangTimeout);
-  EXPECT_TRUE(restarted) << "start attempts: " << startAttemptsSince(attempts_before);
-  EXPECT_GE(logs.countLines({"audio_stream_capture_failed"}), 1U);
-  EXPECT_TRUE(closesWithin(std::move(publisher_))) << "close() did not return.";
-}
-
 }  // namespace
 
 }  // namespace livekit_ros2_bridge::audio

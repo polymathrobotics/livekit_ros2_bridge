@@ -81,21 +81,15 @@ public:
   void capture(const livekit::AudioFrame & frame);
 
   // The pipeline's entry: queues the frame for the publisher's worker and returns without waiting
-  // for any SDK call. Beyond kMaxQueuedAudioDuration the oldest frames are dropped. Throws the
-  // failure that the capture of an earlier frame left behind, so the pipeline's failure path runs.
+  // for any SDK call. Beyond kMaxQueuedAudioDuration the oldest frames are dropped, and the
+  // drops are logged, throttled, as audio_stream_frames_dropped.
   void submitFrame(livekit::AudioFrame frame);
-
-  // Frames dropped because the queue held too much audio or the runner refused to run them.
-  std::size_t droppedFrameCount() const;
 
 private:
   friend class GStreamerStream;
-  friend struct TrackPublisherTestAccess;
   class Core;
 
   // May be invoked from GStreamer or LiveKit worker threads after close() starts.
-  void onSampleUnpackFailed(const std::string & error);
-  void onCaptureFailed(const std::string & error);
   void onRestartFailed(const std::string & error);
 
   PipelineCallbacks makePipelineCallbacks(

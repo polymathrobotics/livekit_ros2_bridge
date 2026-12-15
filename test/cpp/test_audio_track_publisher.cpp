@@ -17,7 +17,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <functional>
 #include <initializer_list>
 #include <memory>
 #include <mutex>
@@ -26,7 +25,6 @@
 #include <utility>
 #include <vector>
 
-#include "audio/gstreamer_pipeline.hpp"
 #include "audio/track_publisher.hpp"
 #include "gtest/gtest.h"
 #include "livekit/audio_frame.h"
@@ -39,20 +37,6 @@
 
 namespace livekit_ros2_bridge::audio
 {
-
-// Hands tests the callbacks a pipeline calls, so they can play the pipeline's thread.
-struct TrackPublisherTestAccess
-{
-  static PipelineCallbacks callbacks(TrackPublisher & publisher)
-  {
-    return publisher.makePipelineCallbacks([]() { return false; }, [](const std::string &) {});
-  }
-
-  static void restartFailed(TrackPublisher & publisher, const std::string & error)
-  {
-    publisher.onRestartFailed(error);
-  }
-};
 
 namespace
 {
@@ -314,33 +298,6 @@ protected:
   const std::shared_ptr<CapturedFrames> captured_ = std::make_shared<CapturedFrames>();
 };
 
-TEST_F(AudioTrackPublisherQueueTest, CaptureFailureThrowsOnTheNextSubmittedFrameOnly)
-{
-  const auto connection = makeConnection(FakeSpawnMode::Thread);
-  TrackPublisher::Seams seams;
-  // Not a std::exception, so capture() lets it through instead of dropping the frame.
-  seams.capture_frame = [captured = captured_](livekit::AudioSource &, const livekit::AudioFrame & frame) {
-    const std::lock_guard<std::mutex> lock(captured->mutex);
-    captured->markers.push_back(frame.data().front());
-    throw 42;
-  };
-  TrackPublisher publisher(
-    *connection,
-    makeSpec("other_audio:failure", "lkros.audio.other.failure"),
-    TrackPublisher::kDefaultPublishRetryInterval,
-    std::move(seams));
-
-  EXPECT_NO_THROW(publisher.submitFrame(makeMarkedFrame(1)));
-  ASSERT_TRUE(connection->blockingCalls()->waitIdle(std::chrono::seconds(5)));
-
-  EXPECT_THROW(publisher.submitFrame(makeMarkedFrame(2)), int);
-  // The failure is reported once, and the frame that carried it is not captured.
-  EXPECT_NO_THROW(publisher.submitFrame(makeMarkedFrame(3)));
-  ASSERT_TRUE(connection->blockingCalls()->waitIdle(std::chrono::seconds(5)));
-  const std::lock_guard<std::mutex> lock(captured_->mutex);
-  EXPECT_EQ(captured_->markers, (std::vector<int>{1, 3}));
-}
-
 // The queue is capped by the audio it holds, not by a frame count, so the delay it adds stays the
 // same whatever size of buffers the source delivers.
 TEST_F(AudioTrackPublisherQueueTest, QueueIsBoundedByTheDurationOfTheAudioItHolds)
@@ -371,7 +328,6 @@ TEST_F(AudioTrackPublisherQueueTest, QueueIsBoundedByTheDurationOfTheAudioItHold
   for (int marker = 2; marker <= kLastMarker; ++marker) {
     publisher.submitFrame(makeTwentyMillisecondMarkedFrame(marker));
   }
-  EXPECT_EQ(publisher.droppedFrameCount(), static_cast<std::size_t>(kLastMarker - 1 - kQueuedFrames));
 
   first_capture_gate.open();
   ASSERT_TRUE(connection->blockingCalls()->waitIdle(std::chrono::seconds(5)));
@@ -410,9 +366,8 @@ TEST_F(AudioTrackPublisherQueueTest, DropsDuringTheFirstPublishAreNotWarnedAbout
   for (int marker = 2; marker <= kBurstFrames; ++marker) {
     publisher.submitFrame(makeTwentyMillisecondMarkedFrame(marker));
   }
-  ASSERT_GT(publisher.droppedFrameCount(), 0U);
   EXPECT_EQ(logs.countLines(RCUTILS_LOG_SEVERITY_WARN, {"event=audio_stream_frames_dropped"}), 0U);
-  EXPECT_EQ(logs.countLines(RCUTILS_LOG_SEVERITY_INFO, {"event=audio_stream_frames_dropped"}), 1U);
+  EXPECT_EQ(logs.countLines(RCUTILS_LOG_SEVERITY_INFO, {"event=audio_stream_frames_dropped", "count=1"}), 1U);
 
   publish_gate.open();
   ASSERT_TRUE(connection->blockingCalls()->waitIdle(std::chrono::seconds(5)));
@@ -423,85 +378,6 @@ TEST_F(AudioTrackPublisherQueueTest, DropsDuringTheFirstPublishAreNotWarnedAbout
   }
 
   EXPECT_EQ(logs.countLines(RCUTILS_LOG_SEVERITY_WARN, {"event=audio_stream_frames_dropped"}), 1U);
-}
-
-// A restart ends the pipeline whose frame failed, so the failure it left behind must not be thrown
-// into the pipeline that replaces it.
-TEST_F(AudioTrackPublisherQueueTest, AFailureStoredBeforeARestartIsNotThrownIntoTheNewPipeline)
-{
-  const auto connection = makeConnection(FakeSpawnMode::Thread);
-  TrackPublisher::Seams seams;
-  seams.capture_frame = [captured = captured_](livekit::AudioSource &, const livekit::AudioFrame & frame) {
-    const std::lock_guard<std::mutex> lock(captured->mutex);
-    captured->markers.push_back(frame.data().front());
-    if (frame.data().front() == 1) {
-      throw 42;
-    }
-  };
-  TrackPublisher publisher(
-    *connection,
-    makeSpec("other_audio:stale_failure", "lkros.audio.other.stale_failure"),
-    TrackPublisher::kDefaultPublishRetryInterval,
-    std::move(seams));
-  const PipelineCallbacks callbacks = TrackPublisherTestAccess::callbacks(publisher);
-
-  callbacks.on_frame(makeMarkedFrame(1));
-  ASSERT_TRUE(connection->blockingCalls()->waitIdle(std::chrono::seconds(5)));
-  callbacks.on_failed("the pipeline failed");
-
-  EXPECT_NO_THROW(callbacks.on_frame(makeMarkedFrame(2)));
-}
-
-TEST_F(AudioTrackPublisherQueueTest, AFailureStoredBeforeARestartThatFailedToStartIsNotThrownEither)
-{
-  const auto connection = makeConnection(FakeSpawnMode::Thread);
-  TrackPublisher::Seams seams;
-  seams.capture_frame = [](livekit::AudioSource &, const livekit::AudioFrame & frame) {
-    if (frame.data().front() == 1) {
-      throw 42;
-    }
-  };
-  TrackPublisher publisher(
-    *connection,
-    makeSpec("other_audio:stale_restart", "lkros.audio.other.stale_restart"),
-    TrackPublisher::kDefaultPublishRetryInterval,
-    std::move(seams));
-
-  publisher.submitFrame(makeMarkedFrame(1));
-  ASSERT_TRUE(connection->blockingCalls()->waitIdle(std::chrono::seconds(5)));
-  TrackPublisherTestAccess::restartFailed(publisher, "the source is gone");
-
-  EXPECT_NO_THROW(publisher.submitFrame(makeMarkedFrame(2)));
-}
-
-// The worker can still be inside the old pipeline's capture when the restart happens, and that capture
-// fails afterwards. Its failure belongs to the old pipeline too.
-TEST_F(AudioTrackPublisherQueueTest, AFailureThatArrivesAfterARestartIsDiscarded)
-{
-  const auto connection = makeConnection(FakeSpawnMode::Thread);
-  const test_support::Gate capture_gate = makeGate();
-  TrackPublisher::Seams seams;
-  seams.capture_frame = [capture_gate](livekit::AudioSource &, const livekit::AudioFrame & frame) {
-    if (frame.data().front() != 1) {
-      return;
-    }
-    capture_gate.pass();
-    throw 42;
-  };
-  TrackPublisher publisher(
-    *connection,
-    makeSpec("other_audio:late_failure", "lkros.audio.other.late_failure"),
-    TrackPublisher::kDefaultPublishRetryInterval,
-    std::move(seams));
-  const PipelineCallbacks callbacks = TrackPublisherTestAccess::callbacks(publisher);
-
-  callbacks.on_frame(makeMarkedFrame(1));
-  ASSERT_TRUE(capture_gate.waitEntered());
-  callbacks.on_failed("the pipeline failed");
-  capture_gate.open();
-  ASSERT_TRUE(connection->blockingCalls()->waitIdle(std::chrono::seconds(5)));
-
-  EXPECT_NO_THROW(callbacks.on_frame(makeMarkedFrame(2)));
 }
 
 // The runner refuses at its cap. These publishers have no stream attached, so they say what the
@@ -543,7 +419,7 @@ TEST_F(RefusedSdkCallAudioTrackPublisherTest, ARefusedDrainDropsTheFrameLogsItAn
   EXPECT_NO_THROW(publisher.submitFrame(makeMarkedFrame(1)));
   EXPECT_EQ(connection->runAll(), 1U);
 
-  EXPECT_EQ(publisher.droppedFrameCount(), 1U);
+  EXPECT_EQ(logs.countLines({"event=audio_stream_frames_dropped", "count=1"}), 1U);
   EXPECT_EQ(logs.countLines({"event=blocking_call_dropped", "label=audio_capture:other_audio:refused_drain"}), 1U);
   {
     const std::lock_guard<std::mutex> lock(captured_->mutex);

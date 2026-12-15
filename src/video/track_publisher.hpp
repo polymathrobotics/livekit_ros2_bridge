@@ -134,8 +134,6 @@ private:
   class Core;
 
   // May be invoked from ROS, GStreamer, or LiveKit worker threads after close() starts.
-  void onSampleUnpackFailed(const std::string & error);
-  void onCaptureFailed(const std::string & error);
   void onRestartFailed(const std::string & error);
   void onAppsrcPushFailed(const std::string & error);
 
