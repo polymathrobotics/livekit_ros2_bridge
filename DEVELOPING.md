@@ -47,7 +47,7 @@ Log through `LogEvent` (`src/utils/log_event.hpp`), not raw `RCLCPP_*` calls. A 
   state it recovers from, `info` lifecycle and state changes, and `debug` diagnostic detail.
 - Warnings that can repeat use `EventThrottle`, which adds a `count` field.
 - Renaming or removing an event or field can break an alert someone wrote on it, so list it under
-  Changed in the release notes. It isn't a breaking change.
+  Changed in the release notes.
 
 ## Releasing
 
