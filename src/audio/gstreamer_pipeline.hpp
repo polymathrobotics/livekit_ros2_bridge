@@ -33,7 +33,7 @@ using GstAppSinkPtr = utils::GstObjectPtr<GstAppSink>;
 struct PipelineCallbacks
 {
   std::function<bool()> is_shutdown;
-  std::function<void(const livekit::AudioFrame & frame)> on_frame;
+  std::function<void(livekit::AudioFrame frame)> on_frame;
   std::function<void(const std::string & error)> on_unpack_failed;
   std::function<void(const std::string & error)> on_capture_failed;
   std::function<void(const std::string & reason)> on_failed;

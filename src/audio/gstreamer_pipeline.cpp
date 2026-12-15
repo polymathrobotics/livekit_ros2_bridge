@@ -256,7 +256,7 @@ GstFlowReturn GStreamerPipeline::onSample(GstAppSink * sink)
   }
 
   try {
-    callbacks_.on_frame(frame);
+    callbacks_.on_frame(std::move(frame));
     return GST_FLOW_OK;
   } catch (const std::exception & exc) {
     callbacks_.on_capture_failed(exc.what());

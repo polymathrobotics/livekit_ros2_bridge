@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -34,6 +35,7 @@
 #include "support/fake_room_connection.hpp"
 #include "support/ros_test_support.hpp"
 #include "support/scoped_log_capture.hpp"
+#include "support/zombie_test_support.hpp"
 #include "utils/gstreamer_resources.hpp"
 #include "utils/log_event.hpp"
 #include "utils/scope_exit.hpp"
@@ -309,6 +311,191 @@ TEST_F(AudioStreamTest, RealPipelineProducesMono48kFrames)
   ASSERT_TRUE(captured) << "no audio frame captured from the real pipeline";
   EXPECT_EQ(sample_rate, 48000);
   EXPECT_EQ(channels, 1);
+}
+
+// Production wiring: TrackPublisher::create() starts a real GStreamer pipeline whose callbacks feed
+// the publisher, over a fake connection that runs its blocking calls on real threads. A held SDK
+// call blocks only the thread that runs it, as in production.
+class StuckAudioSdkTest : public test_support::ZombieSafeFixture
+{
+protected:
+  static constexpr char kTrackName[] = "lkros.audio.other.stuck";
+  static constexpr char kSineSource[] = "audiotestsrc is-live=true wave=sine";
+  // About 130 ms of audio, then EOS, so the stream restarts on its own.
+  static constexpr char kEndingSource[] =
+    "audiotestsrc is-live=true num-buffers=4 samplesperbuffer=1600 ! audio/x-raw,rate=48000 ! lkroscontrolledstart";
+
+  static void SetUpTestSuite()
+  {
+    utils::ensureGStreamerInitialized();
+    rclcpp_init_.emplace();
+  }
+
+  static void TearDownTestSuite()
+  {
+    rclcpp_init_.reset();
+  }
+
+  void SetUp() override
+  {
+    connection_ = makeConnection(FakeSpawnMode::Thread);
+    publish_gate_ = makeGate();
+    capture_gate_ = makeGate();
+    // Never closed: it only counts the unpublish calls that arrive.
+    unpublish_events_ = makeGate();
+    unpublish_events_.open();
+    connection_->state->unpublish_audio_track_hook = [gate = unpublish_events_](const std::string &) { gate.pass(); };
+  }
+
+  void TearDown() override
+  {
+    // Release every held call before the publisher goes, so a failed test cannot hang here.
+    GateFixture::TearDown();
+    publisher_.reset();
+    ZombieSafeFixture::TearDown();
+  }
+
+  void holdPublishes()
+  {
+    connection_->state->publish_audio_track_hook = [gate = publish_gate_](const std::string &) { gate.pass(); };
+  }
+
+  void holdCaptures()
+  {
+    seams_.capture_frame = [gate = capture_gate_](livekit::AudioSource &, const livekit::AudioFrame &) { gate.pass(); };
+  }
+
+  void startPublisher(const std::string & source_fragment)
+  {
+    StreamSpec spec;
+    spec.stream_key = "other_audio:stuck";
+    spec.track_name = kTrackName;
+    spec.input = OtherInput{"test", source_fragment, ""};
+    publisher_ = TrackPublisher::create(
+      *connection_, std::move(spec), TrackPublisher::kDefaultPublishRetryInterval, std::move(seams_));
+  }
+
+  // Destroys the publisher on its own thread; false when that did not finish in time.
+  static bool closesWithin(std::shared_ptr<TrackPublisher> publisher)
+  {
+    return test_support::finishesWithin(kHangTimeout, [owned = std::move(publisher)]() mutable { owned.reset(); });
+  }
+
+  // Waits for the blocking-call jobs to finish, which also makes the fake's records safe to read.
+  bool waitForQuiescence()
+  {
+    return connection_->blockingCalls()->waitIdle(std::chrono::seconds(5));
+  }
+
+  static std::size_t startAttemptsSince(std::size_t attempts_before)
+  {
+    return test_support::ControlledStartElement::startAttempts() - attempts_before;
+  }
+
+  std::shared_ptr<FakeRoomConnection> connection_;
+  std::shared_ptr<TrackPublisher> publisher_;
+  TrackPublisher::Seams seams_;
+  test_support::Gate publish_gate_;
+  test_support::Gate capture_gate_;
+  test_support::Gate unpublish_events_;
+
+private:
+  inline static std::optional<test_support::ScopedRclcppInit> rclcpp_init_;
+};
+
+TEST_F(StuckAudioSdkTest, CloseReturnsWhilePublishIsStuckAndTheLateTrackIsDiscardedOnce)
+{
+  holdPublishes();
+  startPublisher(kSineSource);
+  ASSERT_TRUE(publish_gate_.waitEntered()) << "the publish never started";
+
+  ASSERT_TRUE(closesWithin(std::move(publisher_))) << "close() waited for the stuck publish.";
+  // The publish has not returned, so there is no track to unpublish yet.
+  EXPECT_EQ(unpublish_events_.enteredCount(), 0U);
+
+  publish_gate_.open();
+  ASSERT_TRUE(unpublish_events_.waitEntered(1U)) << "the late track was never unpublished";
+  ASSERT_TRUE(waitForQuiescence());
+  EXPECT_EQ(connection_->state->published_audio_track_names, (std::vector<std::string>{kTrackName}));
+  EXPECT_EQ(connection_->state->unpublished_audio_track_names, (std::vector<std::string>{kTrackName}));
+}
+
+TEST_F(StuckAudioSdkTest, CloseReturnsWhileCaptureIsStuckAndUnpublishesOnce)
+{
+  holdCaptures();
+  startPublisher(kSineSource);
+  ASSERT_TRUE(capture_gate_.waitEntered()) << "no frame reached the source";
+
+  ASSERT_TRUE(closesWithin(std::move(publisher_))) << "close() waited for the stuck capture.";
+  // The unpublish runs on its own job, so it does not wait for the stuck capture either.
+  ASSERT_TRUE(unpublish_events_.waitEntered(1U)) << "the unpublish waited for the stuck capture";
+
+  capture_gate_.open();
+  ASSERT_TRUE(waitForQuiescence());
+  EXPECT_EQ(connection_->state->published_audio_track_names, (std::vector<std::string>{kTrackName}));
+  EXPECT_EQ(connection_->state->unpublished_audio_track_names, (std::vector<std::string>{kTrackName}));
+}
+
+enum class StuckCall
+{
+  Publish,
+  Capture
+};
+
+class StuckAudioSdkRestartTest : public StuckAudioSdkTest, public ::testing::WithParamInterface<StuckCall>
+{};
+
+TEST_P(StuckAudioSdkRestartTest, PipelineRestartsAfterEosWhileTheCallIsStuck)
+{
+  using test_support::ControlledStartElement;
+  ControlledStartElement::registerFactory();
+  ControlledStartElement::setMode(ControlledStartElement::Mode::Normal);
+  const ScopeExit restore_mode([]() { ControlledStartElement::setMode(ControlledStartElement::Mode::Normal); });
+  const bool hold_publish = GetParam() == StuckCall::Publish;
+  if (hold_publish) {
+    holdPublishes();
+  } else {
+    holdCaptures();
+  }
+  const std::size_t attempts_before = ControlledStartElement::startAttempts();
+
+  startPublisher(kEndingSource);
+  const test_support::Gate & stuck_gate = hold_publish ? publish_gate_ : capture_gate_;
+  ASSERT_TRUE(stuck_gate.waitEntered()) << "the call never started";
+
+  // The restart stops the old pipeline, which must not wait for the stuck call.
+  const bool restarted =
+    test_support::waitUntil([&]() { return startAttemptsSince(attempts_before) >= 2U; }, std::chrono::seconds(5));
+  EXPECT_TRUE(restarted) << "start attempts: " << startAttemptsSince(attempts_before);
+  EXPECT_TRUE(closesWithin(std::move(publisher_))) << "close() did not return.";
+}
+
+INSTANTIATE_TEST_SUITE_P(
+  StuckCalls,
+  StuckAudioSdkRestartTest,
+  ::testing::Values(StuckCall::Publish, StuckCall::Capture),
+  [](const ::testing::TestParamInfo<StuckCall> & info) {
+    return info.param == StuckCall::Publish ? std::string("Publish") : std::string("Capture");
+  });
+
+TEST_F(StuckAudioSdkTest, CaptureFailureRestartsThePipelineAndIsLogged)
+{
+  using test_support::ControlledStartElement;
+  ControlledStartElement::registerFactory();
+  ControlledStartElement::setMode(ControlledStartElement::Mode::Normal);
+  const ScopeExit restore_mode([]() { ControlledStartElement::setMode(ControlledStartElement::Mode::Normal); });
+  // Not a std::exception, so capture() lets it through to the failure path.
+  seams_.capture_frame = [](livekit::AudioSource &, const livekit::AudioFrame &) { throw 42; };
+  test_support::ScopedLogCapture logs;
+  const std::size_t attempts_before = ControlledStartElement::startAttempts();
+
+  startPublisher(std::string("audiotestsrc is-live=true ! ") + ControlledStartElement::kFactoryName);
+
+  const bool restarted =
+    test_support::waitUntil([&]() { return startAttemptsSince(attempts_before) >= 2U; }, std::chrono::seconds(5));
+  EXPECT_TRUE(restarted) << "start attempts: " << startAttemptsSince(attempts_before);
+  EXPECT_GE(logs.countLines({"audio_stream_capture_failed"}), 1U);
+  EXPECT_TRUE(closesWithin(std::move(publisher_))) << "close() did not return.";
 }
 
 }  // namespace
