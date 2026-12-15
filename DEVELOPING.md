@@ -46,23 +46,22 @@ Log through `LogEvent` (`src/utils/log_event.hpp`), not raw `RCLCPP_*` calls. A 
 - `error` means the bridge couldn't do something it needs, `warn` a request it refused or a degraded
   state it recovers from, `info` lifecycle and state changes, and `debug` diagnostic detail.
 - Warnings that can repeat use `EventThrottle`, which adds a `count` field.
-- Renaming or removing an event or field breaks anyone alerting on it, so treat it as breaking (see
-  [Releasing](#releasing)).
+- Renaming or removing an event or field can break an alert someone wrote on it, so list it under
+  Changed in the release notes. It isn't a breaking change.
 
 ## Releasing
 
 The bridge follows [semantic versioning](https://semver.org). A release is a `vX.Y.Z` tag on
 `main` with a GitHub release.
 
-A change is breaking when it can stop a deployed client, parameter file, or alert on the logs from
-working. That includes:
+A change is breaking when it can stop a deployed client or parameter file from working. That
+includes:
 
 - a protocol change that existing clients can't handle, such as a renamed or removed RPC, field,
   or data-packet topic
 - a renamed or removed ROS parameter, or a changed default
 - a renamed or removed track, or a change to what the bridge publishes on ROS topics such as
   `/diagnostics`
-- a renamed or removed log event or field (see [Logging](#logging))
 - dropping a supported ROS distro
 
 Before 1.0.0, breaking changes and new features bump the minor version, and fixes bump the patch
