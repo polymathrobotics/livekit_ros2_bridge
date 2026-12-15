@@ -34,26 +34,35 @@ In the PR description:
 - describe what changes for users of the bridge
 - say clearly if the change is breaking (see [Releasing](#releasing))
 
-If the change renames or removes a log event or field, update
-[docs/logging.md](docs/logging.md) in the same PR.
-
 Don't change the version in `package.xml`; that happens in release PRs.
+
+## Logging
+
+Log through `LogEvent` (`src/utils/log_event.hpp`), not raw `RCLCPP_*` calls. A line is
+`event=<snake_case_name>` followed by `key=value` fields.
+
+- Free text such as errors and hints goes through `fieldQuoted`. Other strings are quoted
+  automatically when they contain a space, quote, backslash, `=` or control character.
+- `error` means the bridge couldn't do something it needs, `warn` a request it refused or a degraded
+  state it recovers from, `info` lifecycle and state changes, and `debug` diagnostic detail.
+- Warnings that can repeat use `EventThrottle`, which adds a `count` field.
+- Renaming or removing an event or field breaks anyone alerting on it, so treat it as breaking (see
+  [Releasing](#releasing)).
 
 ## Releasing
 
 The bridge follows [semantic versioning](https://semver.org). A release is a `vX.Y.Z` tag on
 `main` with a GitHub release.
 
-A change is breaking when it can stop a deployed client, parameter file, or log consumer such as an
-alert, dashboard or parser from working. That includes:
+A change is breaking when it can stop a deployed client, parameter file, or alert on the logs from
+working. That includes:
 
 - a protocol change that existing clients can't handle, such as a renamed or removed RPC, field,
   or data-packet topic
 - a renamed or removed ROS parameter, or a changed default
 - a renamed or removed track, or a change to what the bridge publishes on ROS topics such as
   `/diagnostics`
-- a renamed or removed log event or field (see [Stability](docs/logging.md#stability) for what
-  is covered)
+- a renamed or removed log event or field (see [Logging](#logging))
 - dropping a supported ROS distro
 
 Before 1.0.0, breaking changes and new features bump the minor version, and fixes bump the patch
