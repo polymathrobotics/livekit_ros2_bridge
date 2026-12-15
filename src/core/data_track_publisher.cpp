@@ -68,19 +68,41 @@ std::string makeTrackName(const std::string & ros_topic)
 std::optional<SubscriptionQos> PublishProbe::waitSettled(TimePoint deadline) const
 {
   std::unique_lock<std::mutex> lock(mutex_);
-  settled_changed_.wait_until(lock, deadline, [this]() { return settled_; });
-  return settled_ ? qos_ : std::nullopt;
+  settled_changed_.wait_until(lock, deadline, [this]() { return settled_ || retired_; });
+  if (retired_ || !settled_) {
+    return std::nullopt;
+  }
+  return qos_;
+}
+
+std::optional<SubscriptionQos> PublishProbe::publishedQos() const
+{
+  const std::lock_guard<std::mutex> lock(mutex_);
+  if (retired_ || !settled_) {
+    return std::nullopt;
+  }
+  return qos_;
 }
 
 void PublishProbe::settle(std::optional<SubscriptionQos> qos)
 {
   {
     const std::lock_guard<std::mutex> lock(mutex_);
-    if (settled_) {
+    if (settled_ || retired_) {
       return;
     }
     settled_ = true;
     qos_ = std::move(qos);
+  }
+  settled_changed_.notify_all();
+}
+
+void PublishProbe::retire()
+{
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    retired_ = true;
+    qos_.reset();
   }
   settled_changed_.notify_all();
 }
@@ -292,19 +314,34 @@ public:
       }
 
       if (probe != nullptr) {
-        probe->settle(std::nullopt);
+        probe->retire();
       }
       if (track == nullptr) {
         return;
       }
 
       // The task keeps the lanes alive, so closing a lane set never drops a queued unpublish.
-      (void)track_lanes_->post(
+      const bool queued = track_lanes_->post(
         track_name_,
         [&room_connection = room_connection_, track, keep_lanes = track_lanes_]() {
           unpublishQuietly(room_connection, track);
         },
         utils::BlockingCallRunner::Priority::Required);
+      if (queued) {
+        return;
+      }
+
+      const std::size_t pending = unpublish_dropped_throttle_.record();
+      if (pending == 0U) {
+        return;
+      }
+
+      LogEvent(kLogger, "data_track_unpublish_dropped")
+        .field("resource", ros_topic_)
+        .field("track_name", track_name_)
+        .field("reason", "refused")
+        .field("count", pending)
+        .warn();
     }
 
   private:
@@ -443,6 +480,7 @@ public:
     // Per publication, so a failing topic is counted on its own.
     EventThrottle push_failed_throttle_{kLogThrottle};
     EventThrottle create_failed_throttle_{kLogThrottle};
+    EventThrottle unpublish_dropped_throttle_{kLogThrottle};
 
     mutable std::mutex state_mutex_;
     Phase phase_ = Phase::NotStarted;

@@ -62,15 +62,21 @@ public:
   // the publication was retired, or the deadline passed first.
   std::optional<SubscriptionQos> waitSettled(TimePoint deadline) const;
 
+  // Returns the QoS while the track is still published, or nullopt once retired or unsettled.
+  std::optional<SubscriptionQos> publishedQos() const;
+
 private:
   friend class DataTrackPublisher;
 
   // Called by the publisher; the first call wins and wakes every waiter.
   void settle(std::optional<SubscriptionQos> qos);
+  // Marks the publication retired, so waiters and later checks see no QoS.
+  void retire();
 
   mutable std::mutex mutex_;
   mutable std::condition_variable settled_changed_;
   bool settled_ = false;
+  bool retired_ = false;
   std::optional<SubscriptionQos> qos_;
 };
 

@@ -764,6 +764,29 @@ TEST_F(DataTrackPublisherAsyncTest, DestroyingAPublishedTrackReturnsWhileTheUnpu
   EXPECT_EQ(unpublish_calls->load(), 1);
 }
 
+TEST_F(DataTrackPublisherAsyncTest, UnpublishRefusedByTheRunnerIsLoggedAndNotRetried)
+{
+  const auto connection = makeConnection(FakeSpawnMode::Inline);
+  const std::string topic = "/battery/async_unpublish_refused";
+  auto ros_publisher = advertise(topic);
+  (void)ros_publisher;
+
+  auto track_publisher = createDataTrackPublisher(*node_, *connection, topic);
+  const std::string track_name = track_publisher->trackName();
+  track_publisher->publish();
+  ASSERT_TRUE(track_publisher->isPublished());
+  connection->blockingCalls()->close();
+
+  test_support::ScopedLogCapture logs;
+  track_publisher.reset();
+
+  EXPECT_TRUE(connection->state->unpublish_attempted_data_track_names.empty());
+  EXPECT_TRUE(connection->state->unpublished_data_track_names.empty());
+  const std::string expected_track_name = "track_name=" + track_name;
+  EXPECT_EQ(logs.countLines({"event=data_track_unpublish_dropped", expected_track_name.c_str(), "reason=refused"}), 1U);
+  EXPECT_EQ(logs.fieldValues({"event=data_track_unpublish_dropped"}, "count"), std::vector<std::string>{"1"});
+}
+
 // The same track name must not be published while its previous track is still being unpublished.
 TEST_F(DataTrackPublisherAsyncTest, RepublishingAfterDestructionWaitsForTheHeldUnpublish)
 {
