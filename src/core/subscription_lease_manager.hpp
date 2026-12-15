@@ -68,6 +68,8 @@ class SubscriptionLeaseManager final
 public:
   using Clock = std::chrono::steady_clock;
   using ExecutorSubmitter = std::function<void(std::function<void()> work)>;
+  // Optional test seam called on the status worker when a report starts, with its wait deadline.
+  using StatusSendStartHook = std::function<void(Clock::time_point deadline)>;
 
   SubscriptionLeaseManager(
     rclcpp::node_interfaces::NodeParametersInterface::SharedPtr parameters,
@@ -79,7 +81,8 @@ public:
     const video::StreamConfig * video_stream_config = nullptr,
     const audio::StreamConfig * audio_stream_config = nullptr,
     Clock::duration heartbeat_lease_duration = std::chrono::seconds(45),
-    Clock::duration status_create_wait = std::chrono::seconds(3));
+    Clock::duration status_create_wait = std::chrono::seconds(3),
+    StatusSendStartHook on_status_send_start = {});
   ~SubscriptionLeaseManager();
 
   // Runs lease expiry through the executor path shared with heartbeat handling.

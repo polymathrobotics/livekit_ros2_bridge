@@ -121,8 +121,11 @@ public:
     Clock::time_point deadline;
   };
 
-  StatusOutbox(RoomConnection & room_connection, std::shared_ptr<utils::BlockingCallRunner> runner)
-  : send_context_(std::make_shared<SendContext>(room_connection))
+  StatusOutbox(
+    RoomConnection & room_connection,
+    std::shared_ptr<utils::BlockingCallRunner> runner,
+    std::function<void(Clock::time_point)> on_send_start)
+  : send_context_(std::make_shared<SendContext>(room_connection, std::move(on_send_start)))
   , runner_(std::move(runner))
   {}
 
@@ -144,6 +147,14 @@ public:
       worker->post([send_context = send_context_, job = std::move(job)]() mutable { send(*send_context, job); });
     if (queued) {
       return;
+    }
+
+    // A post refused after close() raced it is shutdown, not a full runner.
+    {
+      const std::lock_guard<std::mutex> lock(mutex_);
+      if (closed_) {
+        return;
+      }
     }
 
     const std::size_t pending = send_context_->dropped_throttle.record();
@@ -193,11 +204,13 @@ private:
   // What a send needs, kept apart from the workers so queued tasks never own their own queue.
   struct SendContext
   {
-    explicit SendContext(RoomConnection & room_connection_in)
+    SendContext(RoomConnection & room_connection_in, std::function<void(Clock::time_point)> on_send_start_in)
     : room_connection(room_connection_in)
+    , on_send_start(std::move(on_send_start_in))
     {}
 
     RoomConnection & room_connection;
+    std::function<void(Clock::time_point)> on_send_start;
     EventThrottle publish_failed_throttle{kLogThrottle};
     EventThrottle dropped_throttle{kLogThrottle};
   };
@@ -219,6 +232,10 @@ private:
   // Runs on the worker thread and never touches lease manager state.
   static void send(SendContext & send_context, Job & job)
   {
+    if (send_context.on_send_start != nullptr) {
+      send_context.on_send_start(job.deadline);
+    }
+
     for (const auto & pending : job.pending_tracks) {
       const auto qos = pending.probe->waitSettled(job.deadline);
       if (!qos.has_value()) {
@@ -230,6 +247,18 @@ private:
       }
       status->track_name = pending.track_name;
       status->qos = *qos;
+    }
+
+    // Recheck right before serializing so a track retired after its probe settled is cleared.
+    for (const auto & pending : job.pending_tracks) {
+      auto * status = std::get_if<SubscriptionStatus>(&job.report.statuses[pending.entry_index]);
+      if (status == nullptr) {
+        continue;
+      }
+      if (!pending.probe->publishedQos().has_value()) {
+        status->track_name.clear();
+        status->qos.reset();
+      }
     }
 
     try {
@@ -269,7 +298,8 @@ SubscriptionLeaseManager::SubscriptionLeaseManager(
   const video::StreamConfig * video_stream_config,
   const audio::StreamConfig * audio_stream_config,
   Clock::duration heartbeat_lease_duration,
-  Clock::duration status_create_wait)
+  Clock::duration status_create_wait,
+  StatusSendStartHook on_status_send_start)
 : node_interfaces_(std::move(parameters), std::move(topics), std::move(graph))
 , room_connection_(room_connection)
 , access_policy_(std::move(access_policy))
@@ -279,7 +309,8 @@ SubscriptionLeaseManager::SubscriptionLeaseManager(
 , heartbeat_lease_duration_(heartbeat_lease_duration)
 , status_create_wait_(status_create_wait)
 , track_lanes_(std::make_shared<TrackLanes>(room_connection.blockingCalls()))
-, status_outbox_(std::make_shared<StatusOutbox>(room_connection, room_connection.blockingCalls()))
+, status_outbox_(
+    std::make_shared<StatusOutbox>(room_connection, room_connection.blockingCalls(), std::move(on_status_send_start)))
 {}
 
 SubscriptionLeaseManager::~SubscriptionLeaseManager()
@@ -290,6 +321,10 @@ SubscriptionLeaseManager::~SubscriptionLeaseManager()
 void SubscriptionLeaseManager::handleHeartbeatPayload(
   const std::string & requester_identity, const std::vector<std::uint8_t> & payload)
 {
+  if (is_shutdown_.load()) {
+    return;
+  }
+
   std::optional<SubscriptionHeartbeat> heartbeat;
   try {
     heartbeat = protocol::subscriptions::parse(payload);
@@ -329,6 +364,10 @@ void SubscriptionLeaseManager::startPruneTimer(
 void SubscriptionLeaseManager::handleHeartbeat(
   const std::string & requester_identity, const SubscriptionHeartbeat & heartbeat)
 {
+  if (is_shutdown_.load()) {
+    return;
+  }
+
   const auto identity = resolveIdentity(requester_identity, heartbeat.session_id);
   if (!identity.has_value()) {
     return;
