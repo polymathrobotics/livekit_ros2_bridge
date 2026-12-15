@@ -1075,7 +1075,9 @@ TEST(SubscriptionLeaseManagerTest, ShutdownWaitsForActiveSerializedMessageCallba
 {
   ScopedRclcppInit init;
   auto node = std::make_shared<rclcpp::Node>("subscription_registry_shutdown_quiesce_test");
-  FakeRoomConnection session;
+  // Heap-owned, so the shutdown task can outlive this test on a timeout without touching freed objects.
+  const auto session_owner = std::make_shared<FakeRoomConnection>();
+  FakeRoomConnection & session = *session_owner;
   const std::string topic = "/battery/shutdown_quiesce";
   auto publisher = node->create_publisher<sensor_msgs::msg::BatteryState>(topic, rclcpp::QoS(10));
 
@@ -1087,10 +1089,10 @@ TEST(SubscriptionLeaseManagerTest, ShutdownWaitsForActiveSerializedMessageCallba
   auto push_entered_future = push_entered->get_future();
   auto release_push = std::make_shared<std::promise<void>>();
   auto release_push_future = release_push->get_future().share();
-  std::atomic<int> push_call_count{0};
-  session.state->try_push_data_track_handler = [push_entered, release_push_future, &push_call_count](
+  auto push_call_count = std::make_shared<std::atomic<int>>(0);
+  session.state->try_push_data_track_handler = [push_entered, release_push_future, push_call_count](
                                                  const std::string &, const livekit::DataTrackFrame &) {
-    const int call_number = push_call_count.fetch_add(1) + 1;
+    const int call_number = push_call_count->fetch_add(1) + 1;
     if (call_number == 1) {
       push_entered->set_value();
       release_push_future.wait();
@@ -1098,7 +1100,9 @@ TEST(SubscriptionLeaseManagerTest, ShutdownWaitsForActiveSerializedMessageCallba
     return livekit::Result<void, livekit::LocalDataTrackTryPushError>::success();
   };
 
-  auto registry = makeLeaseManager(*node, session);
+  const auto registry_owner =
+    std::shared_ptr<SubscriptionLeaseManager>(new SubscriptionLeaseManager(makeLeaseManager(*node, session)));
+  auto & registry = *registry_owner;
   const auto status =
     sendHeartbeatAndExtractStatus(registry, *session.state, "alice", makeHeartbeat({makeTopicDemand(topic, 0)}));
   const std::string track_name = status["delivery"]["track_name"].get<std::string>();
@@ -1109,16 +1113,17 @@ TEST(SubscriptionLeaseManagerTest, ShutdownWaitsForActiveSerializedMessageCallba
   EXPECT_EQ(push_entered_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
 
   auto shutdown_done = std::make_shared<std::atomic<bool>>(false);
-  const bool shutdown_early = finishesWithin(std::chrono::milliseconds(50), [&registry, shutdown_done]() {
-    registry.shutdown();
-    shutdown_done->store(true);
-  });
+  const bool shutdown_early =
+    finishesWithin(std::chrono::milliseconds(50), [registry_owner, session_owner, node, shutdown_done]() {
+      registry_owner->shutdown();
+      shutdown_done->store(true);
+    });
   EXPECT_FALSE(shutdown_early);
 
   release_push->set_value();
 
   EXPECT_TRUE(waitUntil([&shutdown_done]() { return shutdown_done->load(); }));
-  EXPECT_EQ(push_call_count.load(), 1);
+  EXPECT_EQ(push_call_count->load(), 1);
   EXPECT_EQ(session.state->unpublished_data_track_names, std::vector<std::string>{track_name});
 
   executor.cancel();
@@ -1776,30 +1781,9 @@ TEST_F(SubscriptionLeaseManagerEchoOnceTest, DispatchReturnsNoneWhenSendFailsSyn
   const auto result = manager.dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "requester-1");
   EXPECT_EQ(result, EchoOnceResult::None);
   EXPECT_EQ(manager.dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "requester-1"), EchoOnceResult::None);
+  EXPECT_TRUE(state_->sent_byte_streams.empty());
 
   // Both failures are real, but only the first inside the window is logged.
-  EXPECT_EQ(logs.fieldValues({"echo_once_send_failed"}, "count"), std::vector<std::string>{"1"});
-}
-
-TEST_F(SubscriptionLeaseManagerEchoOnceTest, DispatchReturnsNoneWhenTheRunnerRefusesTheSend)
-{
-  const std::string topic = "/battery/echo_once_runner_refusal";
-  rclcpp::QoS transient_local_qos(1);
-  transient_local_qos.transient_local();
-  auto publisher = node_->create_publisher<sensor_msgs::msg::BatteryState>(topic, transient_local_qos);
-  ASSERT_TRUE(waitForTopic<sensor_msgs::msg::BatteryState>(executor_, node_, topic));
-
-  auto manager = makeManager();
-  sendHeartbeatAndClear(manager, "requester-1", makeHeartbeat({makeTopicDemand(topic)}));
-  const auto message = makeBatteryState();
-  ASSERT_TRUE(publishUntil(executor_, publisher, message, [&]() { return !state_->pushed_data_track_frames.empty(); }));
-
-  // A closed runner refuses the send the same way a full one does: the dispatch throws.
-  fake_room_connection_->blockingCalls()->close();
-  test_support::ScopedLogCapture logs;
-  EXPECT_EQ(manager.dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "requester-1"), EchoOnceResult::None);
-
-  EXPECT_TRUE(state_->sent_byte_streams.empty());
   EXPECT_EQ(logs.fieldValues({"echo_once_send_failed"}, "count"), std::vector<std::string>{"1"});
 }
 
@@ -1909,6 +1893,58 @@ protected:
     return std::chrono::steady_clock::now() + wait;
   }
 
+  // Runs one call into the manager on a task that owns the manager and the connection it borrows, so a
+  // call that waits on a held SDK call fails the test instead of hanging it or outliving its objects.
+  template <typename Call>
+  static bool runBounded(
+    const std::shared_ptr<FakeRoomConnection> & connection,
+    const std::shared_ptr<SubscriptionLeaseManager> & manager,
+    Call call)
+  {
+    return finishesWithin(kHeldCallBound, [connection, manager, call = std::move(call)]() { call(*manager); });
+  }
+
+  static bool handleHeartbeatBounded(
+    const std::shared_ptr<FakeRoomConnection> & connection,
+    const std::shared_ptr<SubscriptionLeaseManager> & manager,
+    const std::string & requester_identity,
+    std::vector<std::uint8_t> payload)
+  {
+    return runBounded(
+      connection,
+      manager,
+      [requester_identity, payload = std::move(payload)](SubscriptionLeaseManager & lease_manager) {
+        lease_manager.handleHeartbeatPayload(requester_identity, payload);
+      });
+  }
+
+  static bool pruneBounded(
+    const std::shared_ptr<FakeRoomConnection> & connection, const std::shared_ptr<SubscriptionLeaseManager> & manager)
+  {
+    return runBounded(
+      connection, manager, [](SubscriptionLeaseManager & lease_manager) { lease_manager.pruneExpiredLeases(); });
+  }
+
+  // Prunes until the one subscription's pruning is logged, polling the log from the test thread. False
+  // when a prune does not return in time or the log never appears.
+  static bool pruneUntilPruned(
+    const std::shared_ptr<FakeRoomConnection> & connection,
+    const std::shared_ptr<SubscriptionLeaseManager> & manager,
+    const test_support::ScopedLogCapture & logs)
+  {
+    bool prune_stalled = false;
+    const bool pruned = waitUntil([&]() {
+      if (!pruneBounded(connection, manager)) {
+        prune_stalled = true;
+        return true;
+      }
+      return logs.countLines({"event=subscription_pruned"}) == 1U;
+    });
+    return pruned && !prune_stalled;
+  }
+
+  static constexpr std::chrono::seconds kHeldCallBound{2};
+
   test_support::ScopedRclcppInit rclcpp_init_;
   std::shared_ptr<rclcpp::Node> node_;
   rclcpp::executors::SingleThreadedExecutor executor_;
@@ -1922,14 +1958,11 @@ TEST_F(SubscriptionLeaseManagerAsyncTest, HeartbeatReturnsWhileThePublishDataCal
   recorder_->held_gate = makeGate();
   const auto manager = makeManager(*connection);
 
-  ASSERT_TRUE(finishesWithin(
-    std::chrono::seconds(2), [manager]() { manager->handleHeartbeatPayload("alice", unsupportedHeartbeat("held")); }));
+  ASSERT_TRUE(handleHeartbeatBounded(connection, manager, "alice", unsupportedHeartbeat("held")));
   ASSERT_TRUE(recorder_->held_gate.waitEntered());
 
-  ASSERT_TRUE(finishesWithin(std::chrono::seconds(2), [manager]() {
-    manager->handleHeartbeatPayload("alice", unsupportedHeartbeat("next"));
-    manager->pruneExpiredLeases();
-  }));
+  ASSERT_TRUE(handleHeartbeatBounded(connection, manager, "alice", unsupportedHeartbeat("next")));
+  ASSERT_TRUE(pruneBounded(connection, manager));
 }
 
 TEST_F(SubscriptionLeaseManagerAsyncTest, HeartbeatsDuringAHeldSendKeepOneInFlightAndTheLatestPending)
@@ -1939,10 +1972,10 @@ TEST_F(SubscriptionLeaseManagerAsyncTest, HeartbeatsDuringAHeldSendKeepOneInFlig
   recorder_->held_gate = makeGate();
   const auto manager = makeManager(*connection);
 
-  manager->handleHeartbeatPayload("alice", unsupportedHeartbeat("tab", "first"));
+  ASSERT_TRUE(handleHeartbeatBounded(connection, manager, "alice", unsupportedHeartbeat("tab", "first")));
   ASSERT_TRUE(recorder_->held_gate.waitEntered());
-  manager->handleHeartbeatPayload("alice", unsupportedHeartbeat("tab", "second"));
-  manager->handleHeartbeatPayload("alice", unsupportedHeartbeat("tab", "third"));
+  ASSERT_TRUE(handleHeartbeatBounded(connection, manager, "alice", unsupportedHeartbeat("tab", "second")));
+  ASSERT_TRUE(handleHeartbeatBounded(connection, manager, "alice", unsupportedHeartbeat("tab", "third")));
   EXPECT_EQ(recorder_->count(), 1U);
 
   recorder_->held_gate.open();
@@ -1951,22 +1984,6 @@ TEST_F(SubscriptionLeaseManagerAsyncTest, HeartbeatsDuringAHeldSendKeepOneInFlig
   ASSERT_EQ(recorder_->count(), 2U);
   EXPECT_EQ(extractStatusEntry(recorder_->at(0))["kind"], "first");
   EXPECT_EQ(extractStatusEntry(recorder_->at(1))["kind"], "third");
-}
-
-TEST_F(SubscriptionLeaseManagerAsyncTest, RequestersAreSentIndependently)
-{
-  const auto connection = connect();
-  recorder_->held_session_id = "alice-session";
-  recorder_->held_gate = makeGate();
-  const auto manager = makeManager(*connection);
-
-  manager->handleHeartbeatPayload("alice", unsupportedHeartbeat("alice-session"));
-  ASSERT_TRUE(recorder_->held_gate.waitEntered());
-
-  manager->handleHeartbeatPayload("bob", unsupportedHeartbeat("bob-session"));
-
-  EXPECT_TRUE(test_support::waitUntil([&]() { return recorder_->count() == 2U; }));
-  EXPECT_EQ(recorder_->at(1)["session_id"], "bob-session");
 }
 
 TEST_F(SubscriptionLeaseManagerAsyncTest, StatusSendRefusedByTheRunnerLogsAThrottledWarning)
@@ -2002,11 +2019,9 @@ TEST_F(SubscriptionLeaseManagerAsyncTest, HeartbeatsDuringOneHeldCreateCallPubli
   };
   const auto manager = makeManager(*connection);
 
-  ASSERT_TRUE(finishesWithin(
-    std::chrono::seconds(2), [manager, topic]() { manager->handleHeartbeatPayload("alice", topicHeartbeat(topic)); }));
+  ASSERT_TRUE(handleHeartbeatBounded(connection, manager, "alice", topicHeartbeat(topic)));
   ASSERT_TRUE(create_gate.waitEntered());
-  ASSERT_TRUE(finishesWithin(
-    std::chrono::seconds(2), [manager, topic]() { manager->handleHeartbeatPayload("bob", topicHeartbeat(topic)); }));
+  ASSERT_TRUE(handleHeartbeatBounded(connection, manager, "bob", topicHeartbeat(topic)));
   EXPECT_EQ(recorder_->count(), 0U);
 
   create_gate.open();
@@ -2048,36 +2063,6 @@ TEST_F(SubscriptionLeaseManagerAsyncTest, StatusAfterTheCreateWaitIsThePlacehold
   EXPECT_EQ(named["qos"]["durability"], "volatile");
 }
 
-TEST_F(SubscriptionLeaseManagerAsyncTest, PruneDuringTheCreateCallUnpublishesTheLateTrackExactlyOnce)
-{
-  const auto connection = connect();
-  const std::string topic = "/battery/async_prune_while_creating";
-  auto ros_publisher = advertiseBattery(topic);
-  const auto create_gate = makeGate();
-  auto unpublish_calls = std::make_shared<std::atomic<int>>(0);
-  connection->state->publish_data_track_hook = [create_gate](const std::string &) { create_gate.pass(); };
-  connection->state->unpublish_data_track_hook = [unpublish_calls](const std::string &) {
-    unpublish_calls->fetch_add(1);
-  };
-  const auto manager = makeManager(*connection, std::chrono::milliseconds(1));
-  test_support::ScopedLogCapture logs;
-
-  manager->handleHeartbeatPayload("alice", topicHeartbeat(topic));
-  ASSERT_TRUE(create_gate.waitEntered());
-  ASSERT_TRUE(test_support::waitUntil([&]() {
-    manager->pruneExpiredLeases();
-    return logs.countLines({"event=subscription_pruned"}) == 1U;
-  }));
-  EXPECT_EQ(unpublish_calls->load(), 0);
-
-  create_gate.open();
-  ASSERT_TRUE(test_support::waitUntil([&]() { return unpublish_calls->load() == 1; }));
-  ASSERT_TRUE(connection->blockingCalls()->waitIdle(std::chrono::seconds(2)));
-
-  EXPECT_EQ(unpublish_calls->load(), 1);
-  EXPECT_EQ(connection->state->unpublished_data_track_names.size(), 1U);
-}
-
 // The same data-track name must not be published again while its previous track is being unpublished.
 TEST_F(SubscriptionLeaseManagerAsyncTest, ResubscribeAfterPruneWaitsForTheHeldUnpublish)
 {
@@ -2093,14 +2078,10 @@ TEST_F(SubscriptionLeaseManagerAsyncTest, ResubscribeAfterPruneWaitsForTheHeldUn
 
   manager->handleHeartbeatPayload("alice", topicHeartbeat(topic));
   ASSERT_TRUE(test_support::waitUntil([&]() { return recorder_->count() == 1U; }));
-  ASSERT_TRUE(test_support::waitUntil([&]() {
-    manager->pruneExpiredLeases();
-    return logs.countLines({"event=subscription_pruned"}) == 1U;
-  }));
+  ASSERT_TRUE(pruneUntilPruned(connection, manager, logs)) << "a prune stalled or the subscription was never pruned";
   ASSERT_TRUE(unpublish_gate.waitEntered());
 
-  ASSERT_TRUE(finishesWithin(
-    std::chrono::seconds(2), [manager, topic]() { manager->handleHeartbeatPayload("alice", topicHeartbeat(topic)); }));
+  ASSERT_TRUE(handleHeartbeatBounded(connection, manager, "alice", topicHeartbeat(topic)));
   EXPECT_EQ(create_calls->load(), 1);
 
   unpublish_gate.open();
@@ -2117,25 +2098,27 @@ TEST_F(SubscriptionLeaseManagerAsyncTest, ResubscribeAfterPruneWaitsForTheHeldUn
   EXPECT_EQ(track_events, (std::vector<std::string>{publish_event, "unpublish_data_track", publish_event}));
 }
 
-// Two sessions of one identity are two clients' reports, so neither may replace the other's.
-TEST_F(SubscriptionLeaseManagerAsyncTest, SessionsOfOneIdentityDoNotReplaceEachOthersPendingStatus)
+// Two sessions of one identity are two clients' reports, so neither may replace the other's, and
+// another identity's report is not held up behind a held send either.
+TEST_F(SubscriptionLeaseManagerAsyncTest, SessionsAndIdentitiesAreSentIndependentlyOfAHeldSend)
 {
   const auto connection = connect();
   recorder_->held_session_id = "tab-one";
   recorder_->held_gate = makeGate();
   const auto manager = makeManager(*connection);
 
-  manager->handleHeartbeatPayload("alice", unsupportedHeartbeat("tab-one"));
+  ASSERT_TRUE(handleHeartbeatBounded(connection, manager, "alice", unsupportedHeartbeat("tab-one")));
   ASSERT_TRUE(recorder_->held_gate.waitEntered());
-  manager->handleHeartbeatPayload("alice", unsupportedHeartbeat("tab-two"));
-  manager->handleHeartbeatPayload("alice", unsupportedHeartbeat("tab-three"));
+  ASSERT_TRUE(handleHeartbeatBounded(connection, manager, "alice", unsupportedHeartbeat("tab-two")));
+  ASSERT_TRUE(handleHeartbeatBounded(connection, manager, "alice", unsupportedHeartbeat("tab-three")));
+  ASSERT_TRUE(handleHeartbeatBounded(connection, manager, "bob", unsupportedHeartbeat("bob-session")));
 
-  EXPECT_TRUE(test_support::waitUntil([&]() { return recorder_->count() == 3U; }));
+  EXPECT_TRUE(test_support::waitUntil([&]() { return recorder_->count() == 4U; }));
   std::set<std::string> sessions;
   for (std::size_t index = 0U; index < recorder_->count(); ++index) {
     sessions.insert(recorder_->at(index)["session_id"].get<std::string>());
   }
-  EXPECT_EQ(sessions, (std::set<std::string>{"tab-one", "tab-two", "tab-three"}));
+  EXPECT_EQ(sessions, (std::set<std::string>{"tab-one", "tab-two", "tab-three", "bob-session"}));
 }
 
 // A queued report is refused at shutdown and a send already running is left to finish.
@@ -2146,12 +2129,13 @@ TEST_F(SubscriptionLeaseManagerAsyncTest, ShutdownRefusesQueuedStatusesAndLetsTh
   recorder_->held_gate = makeGate();
   const auto manager = makeManager(*connection);
 
-  manager->handleHeartbeatPayload("alice", unsupportedHeartbeat("tab", "running"));
+  ASSERT_TRUE(handleHeartbeatBounded(connection, manager, "alice", unsupportedHeartbeat("tab", "running")));
   ASSERT_TRUE(recorder_->held_gate.waitEntered());
-  manager->handleHeartbeatPayload("alice", unsupportedHeartbeat("tab", "queued"));
+  ASSERT_TRUE(handleHeartbeatBounded(connection, manager, "alice", unsupportedHeartbeat("tab", "queued")));
 
-  manager->shutdown();
-  manager->handleHeartbeatPayload("alice", unsupportedHeartbeat("tab", "late"));
+  ASSERT_TRUE(
+    runBounded(connection, manager, [](SubscriptionLeaseManager & lease_manager) { lease_manager.shutdown(); }));
+  ASSERT_TRUE(handleHeartbeatBounded(connection, manager, "alice", unsupportedHeartbeat("tab", "late")));
   recorder_->held_gate.open();
   ASSERT_TRUE(connection->blockingCalls()->waitIdle(std::chrono::seconds(2)));
 
@@ -2182,27 +2166,38 @@ TEST_F(SubscriptionLeaseManagerAsyncTest, StatusQueuedBehindASlowOneKeepsItsArri
   EXPECT_LT(gap, kCreateWait / 2);
 }
 
-// Retiring a publication settles its probe, so the status waiting on it is sent before the hold ends.
-TEST_F(SubscriptionLeaseManagerAsyncTest, PruneReleasesAStatusWaitingOnItsProbeBeforeTheHoldEnds)
+// Retiring a publication settles its probe, so the status waiting on it is sent before the hold ends,
+// and the track whose create call is still held is unpublished once that call returns.
+TEST_F(
+  SubscriptionLeaseManagerAsyncTest, PruneDuringTheCreateCallReleasesTheWaitingStatusAndUnpublishesTheLateTrackOnce)
 {
   const auto connection = connect();
   const std::string topic = "/battery/async_prune_releases_wait";
   auto ros_publisher = advertiseBattery(topic);
   const auto create_gate = makeGate();
+  auto unpublish_calls = std::make_shared<std::atomic<int>>(0);
   connection->state->publish_data_track_hook = [create_gate](const std::string &) { create_gate.pass(); };
+  connection->state->unpublish_data_track_hook = [unpublish_calls](const std::string &) {
+    unpublish_calls->fetch_add(1);
+  };
   const auto manager = makeManager(*connection, std::chrono::milliseconds(1), std::chrono::seconds(30));
   test_support::ScopedLogCapture logs;
 
-  manager->handleHeartbeatPayload("alice", topicHeartbeat(topic));
+  ASSERT_TRUE(handleHeartbeatBounded(connection, manager, "alice", topicHeartbeat(topic)));
   ASSERT_TRUE(create_gate.waitEntered());
   EXPECT_EQ(recorder_->count(), 0U);
-  ASSERT_TRUE(test_support::waitUntil([&]() {
-    manager->pruneExpiredLeases();
-    return logs.countLines({"event=subscription_pruned"}) == 1U;
-  }));
+  ASSERT_TRUE(pruneUntilPruned(connection, manager, logs)) << "a prune stalled or the subscription was never pruned";
 
   ASSERT_TRUE(test_support::waitUntil([&]() { return recorder_->count() == 1U; }));
   EXPECT_TRUE(extractStatusEntry(recorder_->at(0))["delivery"]["track_name"].get<std::string>().empty());
+  EXPECT_EQ(unpublish_calls->load(), 0);
+
+  create_gate.open();
+  ASSERT_TRUE(test_support::waitUntil([&]() { return unpublish_calls->load() == 1; }));
+  ASSERT_TRUE(connection->blockingCalls()->waitIdle(std::chrono::seconds(2)));
+
+  EXPECT_EQ(unpublish_calls->load(), 1);
+  EXPECT_EQ(connection->state->unpublished_data_track_names.size(), 1U);
 }
 
 }  // namespace

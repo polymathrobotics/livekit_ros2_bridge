@@ -159,43 +159,6 @@ TEST(DataTrackPublisherTest, SuppressesMessagesAccordingToAppliedInterval)
   ASSERT_TRUE(publishUntilFrameCount(executor, publisher, message, room_connection, 2U));
 }
 
-TEST(DataTrackPublisherTest, RecoversFromPublishFailureWithoutStartingSuppressionWindow)
-{
-  ScopedRclcppInit init;
-  auto node = std::make_shared<rclcpp::Node>("data_track_publisher_publish_failure_test");
-  FakeRoomConnection room_connection;
-  const std::string topic = "/battery/per_track_publish_failure";
-  auto publisher = node->create_publisher<sensor_msgs::msg::BatteryState>(topic, rclcpp::QoS(10));
-
-  rclcpp::executors::SingleThreadedExecutor executor;
-  executor.add_node(node);
-  ASSERT_TRUE(waitForTopicType(executor, node, topic, batteryStateInterfaceType()));
-
-  int publish_attempt_count = 0;
-  room_connection.state->publish_data_track_handler =
-    [&publish_attempt_count, &room_connection](const std::string &) -> std::shared_ptr<livekit::LocalDataTrack> {
-    publish_attempt_count++;
-    if (publish_attempt_count == 1) {
-      throw std::runtime_error("simulated publish failure");
-    }
-
-    return room_connection.makeSyntheticDataTrack();
-  };
-
-  auto track_publisher = createDataTrackPublisher(*node, room_connection, topic);
-  track_publisher->setIntervalMs(500);
-  track_publisher->publish();
-  const auto message = makeBatteryState();
-
-  publishAndDrain(executor, publisher, message, std::chrono::milliseconds(40));
-  EXPECT_TRUE(room_connection.state->pushed_data_track_frames.empty());
-
-  track_publisher->publish();
-
-  ASSERT_TRUE(
-    publishUntilFrameCount(executor, publisher, message, room_connection, 1U, std::chrono::milliseconds(120)));
-}
-
 // Each publication owns its throttle, so one failing topic cannot hide another's push failure.
 TEST(DataTrackPublisherTest, PushFailureIsLoggedOncePerPublicationWithCount)
 {
@@ -310,7 +273,9 @@ TEST(DataTrackPublisherTest, DestructionWaitsForActiveSerializedMessageCallback)
 {
   ScopedRclcppInit init;
   auto node = std::make_shared<rclcpp::Node>("data_track_publisher_shutdown_quiesce_test");
-  FakeRoomConnection room_connection;
+  // Heap-owned, so the destroying task can outlive this test on a timeout without touching freed objects.
+  const auto room_connection_owner = std::make_shared<FakeRoomConnection>();
+  FakeRoomConnection & room_connection = *room_connection_owner;
   const std::string topic = "/battery/per_track_shutdown_quiesce";
   auto publisher = node->create_publisher<sensor_msgs::msg::BatteryState>(topic, rclcpp::QoS(10));
 
@@ -339,8 +304,12 @@ TEST(DataTrackPublisherTest, DestructionWaitsForActiveSerializedMessageCallback)
   EXPECT_EQ(push_entered_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
 
   auto destroyed = std::make_shared<std::atomic<bool>>(false);
-  const bool destroyed_early =
-    finishesWithin(std::chrono::milliseconds(50), [owned_publisher = std::move(track_publisher), destroyed]() mutable {
+  const bool destroyed_early = finishesWithin(
+    std::chrono::milliseconds(50),
+    [owned_publisher = std::move(track_publisher),
+     owned_connection = room_connection_owner,
+     node,
+     destroyed]() mutable {
       owned_publisher.reset();
       destroyed->store(true);
     });
@@ -581,8 +550,9 @@ TEST_F(DataTrackPublisherAsyncTest, PublishReturnsWhileTheCreateCallIsHeld)
 
   const auto track_publisher = createDataTrackPublisher(*node_, *connection, topic);
   const auto probe_box = std::make_shared<std::shared_ptr<PublishProbe>>();
-  ASSERT_TRUE(finishesWithin(
-    std::chrono::seconds(2), [track_publisher, probe_box]() { *probe_box = track_publisher->publish(); }));
+  ASSERT_TRUE(finishesWithin(std::chrono::seconds(2), [owned_connection = connection, track_publisher, probe_box]() {
+    *probe_box = track_publisher->publish();
+  }));
 
   ASSERT_NE(*probe_box, nullptr);
   ASSERT_TRUE(create_gate.waitEntered());
@@ -677,15 +647,23 @@ TEST_F(DataTrackPublisherAsyncTest, FailedCreateKeepsTheSubscriptionAndRetriesOn
   };
 
   const auto track_publisher = createDataTrackPublisher(*node_, *connection, topic);
+  track_publisher->setIntervalMs(60000);
   EXPECT_EQ(track_publisher->publish(), nullptr);
 
   EXPECT_FALSE(track_publisher->isPublished());
   EXPECT_FALSE(track_publisher->cachedMessage().has_value());
   EXPECT_TRUE(test_support::spinUntil(executor_, [&]() { return ros_publisher->get_subscription_count() == 1U; }));
 
+  // Messages that arrive while the create has failed must not start the suppression window.
+  const auto deliveries = countDeliveries(topic);
+  const auto message = makeBatteryState();
+  ASSERT_TRUE(publishUntil(executor_, ros_publisher, message, [&]() { return deliveries->load() >= 3; }));
+  EXPECT_TRUE(connection->state->pushed_data_track_frames.empty());
+
   EXPECT_EQ(track_publisher->publish(), nullptr);
   EXPECT_TRUE(track_publisher->isPublished());
   EXPECT_EQ(attempts->load(), 2);
+  ASSERT_TRUE(publishUntilFrameCount(executor_, ros_publisher, message, *connection, 1U));
 }
 
 TEST_F(DataTrackPublisherAsyncTest, CreateRefusedByTheRunnerSettlesAsFailedAndRetriesLater)
@@ -750,8 +728,9 @@ TEST_F(DataTrackPublisherAsyncTest, DestroyingDuringTheCreateCallUnpublishesTheL
   ASSERT_NE(probe, nullptr);
   ASSERT_TRUE(create_gate.waitEntered());
 
-  ASSERT_TRUE(
-    finishesWithin(std::chrono::seconds(2), [owned = std::move(track_publisher)]() mutable { owned.reset(); }));
+  ASSERT_TRUE(finishesWithin(
+    std::chrono::seconds(2),
+    [owned_connection = connection, owned = std::move(track_publisher)]() mutable { owned.reset(); }));
   EXPECT_EQ(unpublish_calls->load(), 0);
 
   create_gate.open();
@@ -775,8 +754,9 @@ TEST_F(DataTrackPublisherAsyncTest, DestroyingAPublishedTrackReturnsWhileTheUnpu
   track_publisher->publish();
   ASSERT_TRUE(waitUntil([&]() { return track_publisher->isPublished(); }));
 
-  ASSERT_TRUE(
-    finishesWithin(std::chrono::seconds(2), [owned = std::move(track_publisher)]() mutable { owned.reset(); }));
+  ASSERT_TRUE(finishesWithin(
+    std::chrono::seconds(2),
+    [owned_connection = connection, owned = std::move(track_publisher)]() mutable { owned.reset(); }));
   ASSERT_TRUE(unpublish_gate.waitEntered());
   EXPECT_EQ(unpublish_calls->load(), 1);
 }
@@ -837,8 +817,9 @@ TEST_F(DataTrackPublisherAsyncTest, StuckCreatesForManyNamesNeverRefuseAnUnpubli
   }
   EXPECT_EQ(connection->blockingCalls()->aliveCount(), defaults.max_alive);
 
-  ASSERT_TRUE(
-    finishesWithin(std::chrono::seconds(2), [owned = std::move(kept_publisher)]() mutable { owned.reset(); }));
+  ASSERT_TRUE(finishesWithin(
+    std::chrono::seconds(2),
+    [owned_connection = connection, owned = std::move(kept_publisher)]() mutable { owned.reset(); }));
   EXPECT_TRUE(waitUntil([&]() { return unpublish_calls->load() == 1; }));
 }
 
