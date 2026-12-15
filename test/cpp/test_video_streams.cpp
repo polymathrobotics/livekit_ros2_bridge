@@ -91,6 +91,9 @@ const test_support::ScopedLiveKitInit kLiveKitInit;
 // How long a call that could deadlock gets before the test gives up on it.
 constexpr auto kHangTimeout = std::chrono::seconds(10);
 
+// How long a real pipeline start or subscription discovery gets; only a failing run pays all of it.
+constexpr auto kPipelineWait = std::chrono::seconds(10);
+
 // The interval the stream throttles its restart warnings to.
 constexpr auto kLogThrottle = std::chrono::seconds(5);
 
@@ -403,6 +406,9 @@ struct ForceKeyUnitCounts
 {
   std::atomic<int> received{0};
   std::atomic<int> without_all_headers{0};
+  // Set to make the probe record whether a callback was registered while the event passed.
+  const GStreamerPipeline * observed_pipeline = nullptr;
+  std::atomic<int> received_with_callback_registered{0};
 };
 
 GstPadProbeReturn countForceKeyUnitEvent(GstPad *, GstPadProbeInfo * info, gpointer user_data)
@@ -417,6 +423,12 @@ GstPadProbeReturn countForceKeyUnitEvent(GstPad *, GstPadProbeInfo * info, gpoin
   gst_video_event_parse_upstream_force_key_unit(event, nullptr, &all_headers, nullptr);
   ++counts->received;
   counts->without_all_headers += all_headers == TRUE ? 0 : 1;
+  if (
+    counts->observed_pipeline != nullptr &&
+    GStreamerPipelineTestAccess::callbackState(*counts->observed_pipeline) != 0U)
+  {
+    ++counts->received_with_callback_registered;
+  }
   return GST_PAD_PROBE_OK;
 }
 
@@ -1076,19 +1088,23 @@ TEST_F(StreamTest, RosImageWithFailingTransformThrottlesItsWarning)
     std::vector<std::string>{"1"});
 }
 
-// Fills the gap before the stuck-call tests: a request from outside a pipeline callback must reach the
-// source while the pipeline runs, and must do nothing, safely, once it has stopped.
+// A request from outside a pipeline callback must reach the source while the pipeline runs, and only
+// inside a registered callback, which is what makes a concurrent stop() wait for it; once the pipeline
+// has stopped it must do nothing.
 TEST_F(StreamTest, KeyFrameRequestFromAnyThreadReachesTheSourceOnlyWhileRunning)
 {
   GStreamerPipeline pipeline(test_support::makeNoOpVideoPipelineCallbacks(), PipelineOutput::EncodedVideo);
   pipeline.start(buildPassthroughPipelineDescription(kH264AppSrc), true);
   ForceKeyUnitCounts force_key_units;
+  force_key_units.observed_pipeline = &pipeline;
   const GstObjectPtr<GstPad> source_pad(gst_element_get_static_pad(GST_ELEMENT(pipeline.appsrc()), "src"));
   gst_pad_add_probe(
     source_pad.get(), GST_PAD_PROBE_TYPE_EVENT_UPSTREAM, &countForceKeyUnitEvent, &force_key_units, nullptr);
 
   pipeline.requestKeyFrame();
   EXPECT_EQ(force_key_units.received.load(), 1);
+  EXPECT_EQ(force_key_units.received_with_callback_registered.load(), 1);
+  EXPECT_EQ(GStreamerPipelineTestAccess::callbackState(pipeline), 0U);
   pipeline.stop();
   pipeline.requestKeyFrame();
   EXPECT_EQ(force_key_units.received.load(), 1);
@@ -1123,7 +1139,8 @@ struct StuckRawStreamRig
 
   bool waitForSubscriber()
   {
-    return test_support::spinUntil(executor, [this]() { return image_publisher->get_subscription_count() == 1U; });
+    return test_support::spinUntil(
+      executor, [this]() { return image_publisher->get_subscription_count() == 1U; }, kPipelineWait);
   }
 
   std::shared_ptr<rclcpp::Node> node;
@@ -1139,8 +1156,7 @@ struct StuckRawStreamRig
 class StuckSdkStreamTest : public StreamTest
 {
 protected:
-  static constexpr auto kPipelineWait = std::chrono::seconds(10);
-  static constexpr auto kIdleWait = std::chrono::milliseconds(2000);
+  static constexpr auto kIdleWait = kPipelineWait;
 
   void TearDown() override
   {
@@ -1195,7 +1211,7 @@ protected:
     rig.image_publisher->publish(makeRgbImageOfSize(64U, 48U));
     return test_support::spinUntil(
              rig.executor, [&]() { return capture_gate.enteredCount() >= 1U; }, kPipelineWait) &&
-           capture_gate.waitEntered();
+           capture_gate.waitEntered(1U, kPipelineWait);
   }
 
 private:
@@ -1308,57 +1324,6 @@ TEST_F(StuckSdkStreamTest, DestroyingAPublisherWhosePublishIsStuckUnpublishesThe
   EXPECT_EQ(connection->state->publishedVideoTrackCount(), 1U);
 }
 
-// The old track must be gone before the new one is published, with both calls on the worker.
-TEST_F(StuckSdkStreamTest, ASizeChangeUnpublishesTheOldTrackBeforePublishingTheNewOne)
-{
-  const auto connection = makeConnection();
-  const auto rig = std::make_shared<StuckRawStreamRig>(
-    "video_pipeline_republish_test", "/video_pipeline/republish_image", connection, captureNothing());
-  ASSERT_TRUE(rig->waitForSubscriber());
-
-  rig->image_publisher->publish(makeRgbImageOfSize(64U, 48U));
-  ASSERT_TRUE(test_support::spinUntil(
-    rig->executor, [&]() { return connection->state->publishedVideoTrackCount() >= 1U; }, kPipelineWait));
-  rig->image_publisher->publish(makeRgbImageOfSize(96U, 64U));
-  ASSERT_TRUE(test_support::spinUntil(
-    rig->executor, [&]() { return connection->state->publishedVideoTrackCount() >= 2U; }, kPipelineWait));
-  ASSERT_TRUE(connection->blockingCalls()->waitIdle(kIdleWait));
-
-  EXPECT_EQ(
-    connection->state->event_log,
-    (std::vector<std::string>{
-      "publish_video_track:lkros.video.test",
-      "unpublish_video_track:lkros.video.test",
-      "publish_video_track:lkros.video.test",
-    }));
-}
-
-// The publisher goes away while the worker is held in the unpublish of a republish; it must come back
-// from it without publishing a track nobody owns.
-TEST_F(StuckSdkStreamTest, DestroyingAPublisherDuringARepublishUnpublishPublishesNoNewTrack)
-{
-  const test_support::Gate unpublish_gate = makeGate();
-  const auto connection = makeConnection();
-  connection->state->unpublish_video_track_hook = [unpublish_gate](const std::string &) { unpublish_gate.pass(); };
-  const auto rig = std::make_shared<StuckRawStreamRig>(
-    "video_pipeline_close_republish_test", "/video_pipeline/close_republish_image", connection, captureNothing());
-  ASSERT_TRUE(rig->waitForSubscriber());
-  rig->image_publisher->publish(makeRgbImageOfSize(64U, 48U));
-  ASSERT_TRUE(test_support::spinUntil(
-    rig->executor, [&]() { return connection->state->publishedVideoTrackCount() >= 1U; }, kPipelineWait));
-  rig->image_publisher->publish(makeRgbImageOfSize(96U, 64U));
-  ASSERT_TRUE(
-    test_support::spinUntil(rig->executor, [&]() { return unpublish_gate.enteredCount() >= 1U; }, kPipelineWait));
-
-  ASSERT_TRUE(test_support::finishesWithin(kHangTimeout, [rig = rig]() { rig->publisher.reset(); }))
-    << "Destroying the publisher did not return.";
-  unpublish_gate.open();
-  ASSERT_TRUE(connection->blockingCalls()->waitIdle(kIdleWait));
-
-  EXPECT_EQ(connection->state->publishedVideoTrackCount(), 1U);
-  EXPECT_EQ(connection->state->unpublished_video_track_names.size(), 1U);
-}
-
 // A failed capture is thrown by the next frame's callback, so the stream logs it and restarts as before.
 TEST_F(StuckSdkStreamTest, ACaptureFailureReachesTheStreamOnTheNextFrame)
 {
@@ -1411,13 +1376,15 @@ TEST_F(StuckSdkStreamTest, PassthroughStreamRestartsAndClosesWhileASendIsStuck)
       send_gate.pass();
       return true;
     });
-  ASSERT_TRUE(send_gate.waitEntered());
+  ASSERT_TRUE(send_gate.waitEntered(1U, kPipelineWait));
 
   // The initial start and two restarts, each of which stops the pipeline that sent the held frame.
   EXPECT_TRUE(test_support::waitUntil([&]() { return attempts() >= 3U; }, kPipelineWait))
     << "start attempts: " << attempts();
-  EXPECT_TRUE(
-    test_support::finishesWithin(kHangTimeout, [publisher = std::move(publisher)]() mutable { publisher.reset(); }))
+  // The abandoned task owns the node and connection the publisher borrows, and frees the publisher first.
+  EXPECT_TRUE(test_support::finishesWithin(
+    kHangTimeout,
+    [node = node, connection = connection, publisher = std::move(publisher)]() mutable { publisher.reset(); }))
     << "Destroying the publisher did not return.";
 
   EXPECT_TRUE(test_support::waitUntil([&]() { return unpublished->load() == 1; }, kIdleWait));

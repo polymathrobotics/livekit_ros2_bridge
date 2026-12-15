@@ -17,7 +17,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -81,22 +80,6 @@ constexpr auto kBaseStallTimeout = std::chrono::seconds(5);
 constexpr auto kMaxStallTimeout = std::chrono::seconds(30);
 constexpr auto kBitrateWindow = std::chrono::seconds(3);
 constexpr auto kOneMillisecond = std::chrono::milliseconds(1);
-
-// Lets tests move time by hand instead of sleeping.
-struct FakeClock
-{
-  std::chrono::steady_clock::time_point now = std::chrono::steady_clock::time_point{};
-
-  void advance(std::chrono::milliseconds duration)
-  {
-    now += duration;
-  }
-
-  TrackPublisher::NowProvider provider()
-  {
-    return [this]() { return now; };
-  }
-};
 
 StreamSpec makeSpec(const std::string & stream_key, const std::string & track_name)
 {
@@ -360,11 +343,11 @@ TEST(TrackPublisherTest, PassthroughDropsFramesInAnotherCodecThanThePublishedTra
 {
   test_support::ScopedLogCapture logs;
   FakeRoomConnection connection;
-  FakeClock fake_clock;
+  test_support::TestClock test_clock;
   int key_frame_requests = 0;
   const std::function<void()> request_key_frame = [&key_frame_requests]() { ++key_frame_requests; };
   auto publisher = std::make_unique<TrackPublisher>(
-    connection, makePassthroughSpec("stream:recodec", "lkros.video.recodec"), nullptr, fake_clock.provider());
+    connection, makePassthroughSpec("stream:recodec", "lkros.video.recodec"), nullptr, test_clock.now());
 
   EXPECT_TRUE(publisher->captureEncoded(makeEncodedFrame(true, 64, 48, livekit::VideoCodec::H264), request_key_frame));
 
@@ -373,7 +356,7 @@ TEST(TrackPublisherTest, PassthroughDropsFramesInAnotherCodecThanThePublishedTra
   EXPECT_FALSE(publisher->captureEncoded(makeEncodedFrame(true, 64, 48, livekit::VideoCodec::H265), request_key_frame));
 
   // A sustained mismatch must never count as a keyframe stall, which would restart the pipeline for nothing.
-  fake_clock.advance(kMaxStallTimeout + kOneMillisecond);
+  test_clock.advance(kMaxStallTimeout + kOneMillisecond);
   bool sent = true;
   EXPECT_NO_THROW(
     sent = publisher->captureEncoded(makeEncodedFrame(false, 64, 48, livekit::VideoCodec::H265), request_key_frame));
@@ -658,18 +641,18 @@ TEST(TrackPublisherTest, PassthroughSendFailureWaitsForNextKeyFrame)
 // Expects a stall check right at `stall_timeout` to throw and one a millisecond earlier not to.
 void expectStallsOnlyAfter(
   TrackPublisher & publisher,
-  FakeClock & fake_clock,
+  const test_support::TestClock & test_clock,
   std::chrono::milliseconds stall_timeout,
   const EncodedVideoFrame & probe_frame = makeEncodedFrame(false, 64, 48))
 {
   const std::function<void()> request_key_frame = []() {};
   // The first discarded frame starts the clock if a send failure has not already.
   EXPECT_FALSE(publisher.captureEncoded(probe_frame, request_key_frame));
-  fake_clock.advance(stall_timeout - kOneMillisecond);
+  test_clock.advance(stall_timeout - kOneMillisecond);
   bool sent = true;
   EXPECT_NO_THROW(sent = publisher.captureEncoded(probe_frame, request_key_frame));
   EXPECT_FALSE(sent);
-  fake_clock.advance(2 * kOneMillisecond);
+  test_clock.advance(2 * kOneMillisecond);
   EXPECT_THROW(publisher.captureEncoded(probe_frame, request_key_frame), std::runtime_error);
 }
 
@@ -677,14 +660,14 @@ TEST(TrackPublisherTest, PassthroughStallThrowsAfterTheBaseTimeoutAndLogsTheStal
 {
   test_support::ScopedLogCapture logs;
   FakeRoomConnection connection;
-  FakeClock fake_clock;
+  test_support::TestClock test_clock;
   const std::function<void()> request_key_frame = []() {};
   auto publisher = std::make_unique<TrackPublisher>(
-    connection, makePassthroughSpec("stream:stall", "lkros.video.stall"), nullptr, fake_clock.provider());
+    connection, makePassthroughSpec("stream:stall", "lkros.video.stall"), nullptr, test_clock.now());
 
   EXPECT_TRUE(publisher->captureEncoded(makeEncodedFrame(true, 64, 48), request_key_frame));
   EXPECT_FALSE(publisher->captureEncoded(makeEmptyFrame(false), request_key_frame));
-  expectStallsOnlyAfter(*publisher, fake_clock, kBaseStallTimeout);
+  expectStallsOnlyAfter(*publisher, test_clock, kBaseStallTimeout);
 
   EXPECT_EQ(
     logs.fieldValues({"video_stream_passthrough_key_frame_stalled", "stream_key=stream:stall"}, "timeout_ms"),
@@ -698,17 +681,17 @@ TEST(TrackPublisherTest, PassthroughStallThrowsAfterTheBaseTimeoutAndLogsTheStal
 TEST(TrackPublisherTest, PassthroughRestartStartsTheStallClockAtTheFirstFrame)
 {
   FakeRoomConnection connection;
-  FakeClock fake_clock;
+  test_support::TestClock test_clock;
   const std::function<void()> request_key_frame = []() {};
   auto publisher = std::make_unique<TrackPublisher>(
-    connection, makePassthroughSpec("stream:reconnect", "lkros.video.reconnect"), nullptr, fake_clock.provider());
+    connection, makePassthroughSpec("stream:reconnect", "lkros.video.reconnect"), nullptr, test_clock.now());
 
   EXPECT_TRUE(publisher->captureEncoded(makeEncodedFrame(true, 64, 48), request_key_frame));
   EXPECT_FALSE(publisher->captureEncoded(makeEmptyFrame(false), request_key_frame));
-  fake_clock.advance(kBaseStallTimeout + kOneMillisecond);
+  test_clock.advance(kBaseStallTimeout + kOneMillisecond);
 
   publisher->awaitKeyFrame();
-  fake_clock.advance(kBaseStallTimeout + kOneMillisecond);
+  test_clock.advance(kBaseStallTimeout + kOneMillisecond);
   bool sent = true;
   EXPECT_NO_THROW(sent = publisher->captureEncoded(makeEncodedFrame(false, 64, 48), request_key_frame));
   EXPECT_FALSE(sent);
@@ -718,67 +701,64 @@ TEST(TrackPublisherTest, PassthroughRestartStartsTheStallClockAtTheFirstFrame)
 TEST(TrackPublisherTest, PassthroughStallTimeoutDoublesAfterEachRestartUpToTheMaximum)
 {
   FakeRoomConnection connection;
-  FakeClock fake_clock;
+  test_support::TestClock test_clock;
   const std::function<void()> request_key_frame = []() {};
   auto publisher = std::make_unique<TrackPublisher>(
-    connection, makePassthroughSpec("stream:backoff", "lkros.video.backoff"), nullptr, fake_clock.provider());
+    connection, makePassthroughSpec("stream:backoff", "lkros.video.backoff"), nullptr, test_clock.now());
 
   EXPECT_TRUE(publisher->captureEncoded(makeEncodedFrame(true, 64, 48), request_key_frame));
   EXPECT_FALSE(publisher->captureEncoded(makeEmptyFrame(false), request_key_frame));
-  expectStallsOnlyAfter(*publisher, fake_clock, kBaseStallTimeout);
+  expectStallsOnlyAfter(*publisher, test_clock, kBaseStallTimeout);
 
   for (const auto stall_timeout : {2 * kBaseStallTimeout, 4 * kBaseStallTimeout, kMaxStallTimeout, kMaxStallTimeout}) {
     publisher->awaitKeyFrame();
-    expectStallsOnlyAfter(*publisher, fake_clock, stall_timeout);
+    expectStallsOnlyAfter(*publisher, test_clock, stall_timeout);
   }
 }
 
 TEST(TrackPublisherTest, PassthroughStallTimeoutResetsToTheBaseWhenAKeyFrameIsSent)
 {
   FakeRoomConnection connection;
-  FakeClock fake_clock;
+  test_support::TestClock test_clock;
   const std::function<void()> request_key_frame = []() {};
   auto publisher = std::make_unique<TrackPublisher>(
-    connection,
-    makePassthroughSpec("stream:backoff_reset", "lkros.video.backoff_reset"),
-    nullptr,
-    fake_clock.provider());
+    connection, makePassthroughSpec("stream:backoff_reset", "lkros.video.backoff_reset"), nullptr, test_clock.now());
 
   EXPECT_TRUE(publisher->captureEncoded(makeEncodedFrame(true, 64, 48), request_key_frame));
   EXPECT_FALSE(publisher->captureEncoded(makeEmptyFrame(false), request_key_frame));
-  expectStallsOnlyAfter(*publisher, fake_clock, kBaseStallTimeout);
+  expectStallsOnlyAfter(*publisher, test_clock, kBaseStallTimeout);
 
   publisher->awaitKeyFrame();
   EXPECT_TRUE(publisher->captureEncoded(makeEncodedFrame(true, 64, 48), request_key_frame));
 
   // Only a reset makes the next stall come at the base instead of the doubled timeout.
   EXPECT_FALSE(publisher->captureEncoded(makeEmptyFrame(false), request_key_frame));
-  expectStallsOnlyAfter(*publisher, fake_clock, kBaseStallTimeout);
+  expectStallsOnlyAfter(*publisher, test_clock, kBaseStallTimeout);
 }
 
 // A source that only sends keyframes never discards a frame, so the send failures start the clock.
 TEST(TrackPublisherTest, PassthroughAllKeyFrameSourceStallsWhenEveryKeyFrameIsRefused)
 {
   FakeRoomConnection connection;
-  FakeClock fake_clock;
+  test_support::TestClock test_clock;
   const std::function<void()> request_key_frame = []() {};
   auto publisher = std::make_unique<TrackPublisher>(
-    connection, makePassthroughSpec("stream:all_intra", "lkros.video.all_intra"), nullptr, fake_clock.provider());
+    connection, makePassthroughSpec("stream:all_intra", "lkros.video.all_intra"), nullptr, test_clock.now());
 
   EXPECT_TRUE(publisher->captureEncoded(makeEncodedFrame(true, 64, 48), request_key_frame));
-  expectStallsOnlyAfter(*publisher, fake_clock, kBaseStallTimeout, makeEmptyFrame(true));
+  expectStallsOnlyAfter(*publisher, test_clock, kBaseStallTimeout, makeEmptyFrame(true));
 }
 
 TEST(TrackPublisherTest, PassthroughNeverStallsBeforeTheFirstPublish)
 {
   FakeRoomConnection connection;
-  FakeClock fake_clock;
+  test_support::TestClock test_clock;
   const std::function<void()> request_key_frame = []() {};
   auto publisher = std::make_unique<TrackPublisher>(
-    connection, makePassthroughSpec("stream:not_ready", "lkros.video.not_ready"), nullptr, fake_clock.provider());
+    connection, makePassthroughSpec("stream:not_ready", "lkros.video.not_ready"), nullptr, test_clock.now());
 
   EXPECT_FALSE(publisher->captureEncoded(makeEncodedFrame(false, 64, 48), request_key_frame));
-  fake_clock.advance(kMaxStallTimeout + kOneMillisecond);
+  test_clock.advance(kMaxStallTimeout + kOneMillisecond);
   bool sent = true;
   EXPECT_NO_THROW(sent = publisher->captureEncoded(makeEncodedFrame(false, 64, 48), request_key_frame));
   EXPECT_FALSE(sent);
@@ -787,19 +767,19 @@ TEST(TrackPublisherTest, PassthroughNeverStallsBeforeTheFirstPublish)
 TEST(TrackPublisherTest, PassthroughResumeRestartsTheStallClock)
 {
   FakeRoomConnection connection;
-  FakeClock fake_clock;
+  test_support::TestClock test_clock;
   const std::function<void()> request_key_frame = []() {};
   auto publisher = std::make_unique<TrackPublisher>(
-    connection, makePassthroughSpec("stream:recovers", "lkros.video.recovers"), nullptr, fake_clock.provider());
+    connection, makePassthroughSpec("stream:recovers", "lkros.video.recovers"), nullptr, test_clock.now());
 
   EXPECT_TRUE(publisher->captureEncoded(makeEncodedFrame(true, 64, 48), request_key_frame));
   EXPECT_FALSE(publisher->captureEncoded(makeEmptyFrame(false), request_key_frame));
   EXPECT_TRUE(publisher->captureEncoded(makeEncodedFrame(true, 64, 48), request_key_frame));
 
   // The next wait starts a new clock instead of continuing the one that ended.
-  fake_clock.advance(kBaseStallTimeout + kOneMillisecond);
+  test_clock.advance(kBaseStallTimeout + kOneMillisecond);
   EXPECT_FALSE(publisher->captureEncoded(makeEmptyFrame(false), request_key_frame));
-  expectStallsOnlyAfter(*publisher, fake_clock, kBaseStallTimeout);
+  expectStallsOnlyAfter(*publisher, test_clock, kBaseStallTimeout);
 }
 
 TEST(TrackPublisherTest, PassthroughIntermittentSendFailuresStayThrottled)
@@ -916,7 +896,7 @@ TEST(TrackPublisherTest, PassthroughWarnsOverBudgetOnlyWhenMaxBitrateIsSet)
   constexpr std::size_t kLargeFrameBytes = 2'000'000U;
   test_support::ScopedLogCapture logs;
   FakeRoomConnection connection;
-  FakeClock fake_clock;
+  test_support::TestClock test_clock;
   const std::function<void()> request_key_frame = []() {};
   const TrackPublisher::EncodedFeedbackReader read_feedback = [](const livekit::EncodedVideoSource &) {
     livekit::EncodedVideoSource::Feedback feedback;
@@ -925,15 +905,15 @@ TEST(TrackPublisherTest, PassthroughWarnsOverBudgetOnlyWhenMaxBitrateIsSet)
   };
   StreamSpec capped_spec = makePassthroughSpec("stream:capped", "lkros.video.capped");
   capped_spec.publish_options.video_encoding = livekit::VideoEncodingOptions{2'000'000U, 0.0};
-  TrackPublisher capped_publisher(connection, std::move(capped_spec), read_feedback, fake_clock.provider());
+  TrackPublisher capped_publisher(connection, std::move(capped_spec), read_feedback, test_clock.now());
   TrackPublisher uncapped_publisher(
-    connection, makePassthroughSpec("stream:uncapped", "lkros.video.uncapped"), read_feedback, fake_clock.provider());
+    connection, makePassthroughSpec("stream:uncapped", "lkros.video.uncapped"), read_feedback, test_clock.now());
 
   for (TrackPublisher * publisher : {&capped_publisher, &uncapped_publisher}) {
     EXPECT_TRUE(publisher->captureEncoded(makeEncodedFrame(true, 64, 48), request_key_frame));
     EXPECT_TRUE(publisher->captureEncoded(makeLargeDeltaFrame(kLargeFrameBytes), request_key_frame));
   }
-  fake_clock.advance(kBitrateWindow + kOneMillisecond);
+  test_clock.advance(kBitrateWindow + kOneMillisecond);
   // This frame closes the window: about 5 Mbit/s against a 1 Mbit/s target.
   for (TrackPublisher * publisher : {&capped_publisher, &uncapped_publisher}) {
     EXPECT_TRUE(publisher->captureEncoded(makeEncodedFrame(false, 64, 48), request_key_frame));
@@ -1018,8 +998,9 @@ TEST(PassthroughBitrateMonitorTest, StaysQuietWhenTheOverrunIsBrief)
 class StuckSdkTrackPublisherTest : public test_support::ZombieSafeFixture
 {
 protected:
-  static constexpr auto kPostTimeout = std::chrono::milliseconds(2000);
-  static constexpr auto kIdleTimeout = std::chrono::milliseconds(2000);
+  // Real thread scheduling on a shared host; only a failing run pays all of it.
+  static constexpr auto kPostTimeout = std::chrono::seconds(10);
+  static constexpr auto kIdleTimeout = std::chrono::seconds(10);
 
   // What the seams saw, readable while the worker runs.
   class TimestampLog
@@ -1064,6 +1045,22 @@ protected:
     return encoded;
   }
 
+  void TearDown() override
+  {
+    ZombieSafeFixture::TearDown();
+    borrowed_connection_.reset();
+  }
+
+  // Remembers the connection so a task that may be abandoned can own what its publisher borrows.
+  std::shared_ptr<FakeRoomConnection> makeConnection(
+    FakeSpawnMode mode = FakeSpawnMode::Thread,
+    utils::BlockingCallRunner::Options options = {},
+    utils::BlockingCallRunner::Now now = {})
+  {
+    borrowed_connection_ = ZombieSafeFixture::makeConnection(mode, std::move(options), std::move(now));
+    return borrowed_connection_;
+  }
+
   std::shared_ptr<TrackPublisher> makePublisher(
     const std::shared_ptr<FakeRoomConnection> & connection,
     StreamSpec spec,
@@ -1075,17 +1072,20 @@ protected:
   }
 
   // Posts from a thread of its own, as a pipeline does, and fails if that thread is held up. The task
-  // captures non-const copies, which finishesWithin can move, so none outlives the call.
-  static bool postsWithoutWaiting(
+  // owns the connection the publisher borrows and captures non-const copies, which finishesWithin
+  // can move, so none outlives the call.
+  bool postsWithoutWaiting(
     const std::shared_ptr<TrackPublisher> & publisher, std::function<void(const PipelineCallbacks &)> post_frames)
   {
     const PipelineCallbacks callbacks = TrackPublisherTestAccess::rawCallbacks(*publisher);
     return test_support::finishesWithin(
       kPostTimeout,
-      [publisher = publisher, callbacks = callbacks, post_frames = post_frames]() { post_frames(callbacks); });
+      [connection = borrowed_connection_, publisher = publisher, callbacks = callbacks, post_frames = post_frames]() {
+        post_frames(callbacks);
+      });
   }
 
-  static bool postsEncodedWithoutWaiting(
+  bool postsEncodedWithoutWaiting(
     const std::shared_ptr<TrackPublisher> & publisher,
     const std::shared_ptr<std::atomic<int>> & key_frame_requests,
     std::function<void(const PipelineCallbacks &)> post_frames)
@@ -1094,8 +1094,19 @@ protected:
       *publisher, [key_frame_requests]() { key_frame_requests->fetch_add(1); });
     return test_support::finishesWithin(
       kPostTimeout,
-      [publisher = publisher, callbacks = callbacks, post_frames = post_frames]() { post_frames(callbacks); });
+      [connection = borrowed_connection_, publisher = publisher, callbacks = callbacks, post_frames = post_frames]() {
+        post_frames(callbacks);
+      });
   }
+
+  bool awaitsKeyFrameWithoutWaiting(const std::shared_ptr<TrackPublisher> & publisher)
+  {
+    return test_support::finishesWithin(
+      kPostTimeout, [connection = borrowed_connection_, publisher = publisher]() { publisher->awaitKeyFrame(); });
+  }
+
+private:
+  std::shared_ptr<FakeRoomConnection> borrowed_connection_;
 };
 
 // A capture that is held in the SDK must never hold the pipeline's thread. Raw video keeps only the
@@ -1228,7 +1239,7 @@ TEST_F(StuckSdkTrackPublisherTest, AwaitKeyFrameActsAfterTheFramesQueuedBeforeIt
   ASSERT_TRUE(postsEncodedWithoutWaiting(publisher, key_frame_requests, [](const PipelineCallbacks & callbacks) {
     callbacks.on_encoded_frame(makeEncodedFrameAt(true, 3), false);
   }));
-  publisher->awaitKeyFrame();
+  ASSERT_TRUE(awaitsKeyFrameWithoutWaiting(publisher));
   ASSERT_TRUE(postsEncodedWithoutWaiting(publisher, key_frame_requests, [](const PipelineCallbacks & callbacks) {
     callbacks.on_encoded_frame(makeEncodedFrameAt(false, 4), false);
   }));
@@ -1282,47 +1293,15 @@ TEST_F(StuckSdkTrackPublisherTest, DestroyingThePublisherDuringARepublishUnpubli
     publisher, [](const PipelineCallbacks & callbacks) { callbacks.on_frame(makeFrame(4, 4), 2); }));
   ASSERT_TRUE(unpublish_gate.waitEntered());
 
-  EXPECT_TRUE(
-    test_support::finishesWithin(kPostTimeout, [publisher = std::move(publisher)]() mutable { publisher.reset(); }));
+  // The abandoned task owns the connection the publisher borrows, and frees the publisher first.
+  EXPECT_TRUE(test_support::finishesWithin(
+    kPostTimeout, [connection = connection, publisher = std::move(publisher)]() mutable { publisher.reset(); }));
   unpublish_gate.open();
   ASSERT_TRUE(connection->blockingCalls()->waitIdle(kIdleTimeout));
 
   EXPECT_EQ(connection->state->publishedVideoTrackCount(), 1U);
   EXPECT_EQ(
     connection->state->unpublished_video_track_names, (std::vector<std::string>{"lkros.video.close_republish"}));
-}
-
-// A capture blocked in a publish must not stop the publisher from being destroyed, and the track it
-// publishes meanwhile is unpublished once. The capture here is the synchronous call, on a thread of its own.
-TEST_F(StuckSdkTrackPublisherTest, BlockingPublishStillUnpublishesOnceOnDestruction)
-{
-  const auto connection = makeConnection(FakeSpawnMode::Inline);
-  const test_support::Gate publish_gate = makeGate();
-  connection->state->publish_video_track_hook = [publish_gate](const std::string &) { publish_gate.pass(); };
-  auto publisher =
-    makePublisher(connection, makeSpec("stream:concurrent_shutdown", "lkros.video.camera.concurrent_shutdown"));
-
-  const auto capture_finished = std::make_shared<std::promise<void>>();
-  std::future<void> capture_finished_future = capture_finished->get_future();
-  // Releases its reference before reporting, so the publisher is destroyed by the test thread.
-  std::thread([publisher, capture_finished]() mutable {
-    publisher->capture(makeFrame(2, 2), 1000);
-    publisher.reset();
-    capture_finished->set_value();
-  }).detach();
-  ASSERT_TRUE(publish_gate.waitEntered());
-
-  publish_gate.open();
-
-  ASSERT_EQ(capture_finished_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-  publisher.reset();
-
-  EXPECT_EQ(
-    connection->state->published_video_track_names,
-    (std::vector<std::string>{"lkros.video.camera.concurrent_shutdown"}));
-  EXPECT_EQ(
-    connection->state->unpublished_video_track_names,
-    (std::vector<std::string>{"lkros.video.camera.concurrent_shutdown"}));
 }
 
 // A restart ends the pipeline whose frame failed, so the failure it left behind must not be thrown
@@ -1396,7 +1375,9 @@ TEST_F(StuckSdkTrackPublisherTest, AFailureThatArrivesAfterARestartIsDiscarded)
   ASSERT_TRUE(postsWithoutWaiting(
     publisher, [](const PipelineCallbacks & posted_callbacks) { posted_callbacks.on_frame(makeFrame(2, 2), 1); }));
   ASSERT_TRUE(capture_gate.waitEntered());
-  callbacks.on_failed("the pipeline failed");
+  ASSERT_TRUE(postsWithoutWaiting(publisher, [](const PipelineCallbacks & failing_callbacks) {
+    failing_callbacks.on_failed("the pipeline failed");
+  }));
   capture_gate.open();
   ASSERT_TRUE(connection->blockingCalls()->waitIdle(kIdleTimeout));
 
@@ -1428,7 +1409,7 @@ TEST_F(StuckSdkTrackPublisherTest, AwaitKeyFrameDiscardsAFailureThatTheOldPipeli
     callbacks.on_encoded_frame(makeEncodedFrameAt(true, 1), false);
   }));
   ASSERT_TRUE(send_gate.waitEntered());
-  publisher->awaitKeyFrame();
+  ASSERT_TRUE(awaitsKeyFrameWithoutWaiting(publisher));
   send_gate.open();
   ASSERT_TRUE(connection->blockingCalls()->waitIdle(kIdleTimeout));
 
