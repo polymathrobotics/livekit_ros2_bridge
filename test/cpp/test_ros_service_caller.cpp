@@ -30,6 +30,7 @@
 #include "rosidl_runtime_cpp/traits.hpp"
 #include "std_srvs/srv/set_bool.hpp"
 #include "support/ros_test_support.hpp"
+#include "support/scoped_log_capture.hpp"
 #include "utils/serialized_message.hpp"
 
 namespace livekit_ros2_bridge
@@ -552,6 +553,31 @@ TEST_F(RosServiceCallerTest, RejectsEmptyRequesterIdentity)
   auto anonymous_future = caller.call("", makeSetBoolRequest("/blocked_service", kStandardRequestTimeoutMs));
   ASSERT_EQ(anonymous_future.wait_for(std::chrono::milliseconds(0)), std::future_status::ready);
   EXPECT_EQ(expectInvalidArgumentMessage(anonymous_future), "requester_identity is required");
+
+  caller.shutdown();
+}
+
+TEST_F(RosServiceCallerTest, LogsHostileClientServiceNameAndInterfaceTypeAsQuotedEscapedValues)
+{
+  auto caller_node = std::make_shared<rclcpp::Node>("ros_service_caller_hostile_log_node");
+  auto caller = makeServiceCaller(caller_node);
+  const auto request = makeSetBoolRequest("bad\"service\nx", kStandardRequestTimeoutMs, std::string("bad\"type\nx"));
+
+  test_support::ScopedLogCapture logs;
+  auto future = caller.call("requester-1", request);
+  ASSERT_EQ(future.wait_for(std::chrono::milliseconds(0)), std::future_status::ready);
+  EXPECT_THROW(future.get(), std::runtime_error);
+
+  EXPECT_EQ(
+    logs.countLines(
+      {"event=service_call_failed",
+       " reason=start_failed",
+       " service=\"bad\\\"service\\nx\"",
+       " interface_type=\"bad\\\"type\\nx\"",
+       " requester_identity=requester-1"}),
+    1U);
+  EXPECT_EQ(logs.countLines({"bad\"service"}), 0U);
+  EXPECT_EQ(logs.countLines({"bad\"type"}), 0U);
 
   caller.shutdown();
 }

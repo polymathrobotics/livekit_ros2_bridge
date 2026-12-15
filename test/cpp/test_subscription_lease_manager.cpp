@@ -446,6 +446,19 @@ TEST_F(SubscriptionLeaseManagerHeartbeatTest, InvalidHeartbeatPayloadIsDroppedWi
   EXPECT_TRUE(state_->published_data_track_names.empty());
 }
 
+TEST_F(SubscriptionLeaseManagerHeartbeatTest, LogsHostileSessionIdAsQuotedEscapedValue)
+{
+  auto manager = makeManager(access_policy_);
+  const auto bind_heartbeat = makeHeartbeat({}, std::string("bad\"id\nx"));
+  sendHeartbeat(manager, *state_, "requester-1", bind_heartbeat);
+
+  test_support::ScopedLogCapture logs;
+  sendHeartbeat(manager, *state_, "requester-2", bind_heartbeat);
+
+  EXPECT_EQ(logs.countLines({"event=heartbeat_client_session_conflict", " session_id=\"bad\\\"id\\nx\""}), 1U);
+  EXPECT_EQ(logs.countLines({"bad\"id"}), 0U);
+}
+
 TEST_F(SubscriptionLeaseManagerHeartbeatTest, UnsupportedKindEntryIsAnsweredWithRemainingTargetsHandled)
 {
   rclcpp::executors::SingleThreadedExecutor executor;
