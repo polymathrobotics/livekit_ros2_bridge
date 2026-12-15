@@ -19,7 +19,6 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include "core/room_connection.hpp"
@@ -78,7 +77,7 @@ TEST(RoomConnectionRemoteTrackTest, SubscribeAndSnapshotRefuseOutsideARoomEvent)
 class QueuedBlockingCallTest : public test_support::ZombieSafeFixture
 {
 protected:
-  static constexpr std::chrono::milliseconds kReturnsWithin{2000};
+  static constexpr std::chrono::milliseconds kReturnsWithin = test_support::Gate::kDefaultWait;
   static constexpr const char * kRunnerRefusedMessage =
     "Blocking SDK call was refused: too many outstanding or the thread could not start.";
 
@@ -129,28 +128,16 @@ TEST_F(QueuedBlockingCallTest, SubscribeReturnsQueuedAndRunsOffTheCallingThread)
   const auto connection = makeConnection();
   const auto gate = makeGate();
   const auto pending = std::make_shared<PendingRemoteSubscribes>();
-
-  struct ThreadIds
-  {
-    std::thread::id caller;
-    std::thread::id job;
-  };
-
-  const auto thread_ids = std::make_shared<ThreadIds>();
-
   const auto runner = connection->blockingCalls();
   auto queued = std::make_shared<std::atomic<bool>>(false);
-  ASSERT_TRUE(test_support::finishesWithin(kReturnsWithin, [runner, pending, gate, thread_ids, queued]() {
-    thread_ids->caller = std::this_thread::get_id();
-    queued->store(queueRemoteTrackSubscribe(*runner, pending, "participant-1", "TR_a", [gate, thread_ids]() {
-      thread_ids->job = std::this_thread::get_id();
-      gate.pass();
-    }));
+
+  // The held job cannot finish, so returning at all means it did not run on the calling thread.
+  ASSERT_TRUE(test_support::finishesWithin(kReturnsWithin, [runner, pending, gate, queued]() {
+    queued->store(queueRemoteTrackSubscribe(*runner, pending, "participant-1", "TR_a", [gate]() { gate.pass(); }));
   }));
 
   EXPECT_TRUE(queued->load());
   ASSERT_TRUE(gate.waitEntered());
-  EXPECT_NE(thread_ids->job, thread_ids->caller);
 }
 
 TEST_F(QueuedBlockingCallTest, SubscribeFailureIsLoggedAsRemoteTrackSubscribeFailed)
@@ -254,26 +241,13 @@ TEST_F(QueuedBlockingCallTest, ByteStreamSendRunsOffTheCallingThread)
   const auto connection = makeConnection();
   const auto gate = makeGate();
   const auto counter = std::make_shared<ByteStreamSendCounter>(0U);
-
-  struct ThreadIds
-  {
-    std::thread::id caller;
-    std::thread::id job;
-  };
-
-  const auto thread_ids = std::make_shared<ThreadIds>();
   const auto runner = connection->blockingCalls();
 
-  ASSERT_TRUE(test_support::finishesWithin(kReturnsWithin, [runner, counter, gate, thread_ids]() {
-    thread_ids->caller = std::this_thread::get_id();
-    queueByteStreamSend(*runner, counter, [gate, thread_ids]() {
-      thread_ids->job = std::this_thread::get_id();
-      gate.pass();
-    });
-  }));
+  // The held job cannot finish, so returning at all means it did not run on the calling thread.
+  ASSERT_TRUE(test_support::finishesWithin(
+    kReturnsWithin, [runner, counter, gate]() { queueByteStreamSend(*runner, counter, [gate]() { gate.pass(); }); }));
 
   ASSERT_TRUE(gate.waitEntered());
-  EXPECT_NE(thread_ids->job, thread_ids->caller);
 }
 
 TEST_F(QueuedBlockingCallTest, ByteStreamSendsAreLimitedWithoutFillingTheRunner)
@@ -341,31 +315,18 @@ TEST_F(QueuedBlockingCallTest, ByteStreamSendThrowsNamingTheClosedRunner)
   EXPECT_EQ(counter->load(), 0U);
 }
 
-TEST_F(QueuedBlockingCallTest, SendByteStreamReturnsPromptlyWhileTheWriteIsHeld)
+TEST_F(QueuedBlockingCallTest, FakeSendByteStreamReturnsWhileWritesAreHeldAndAppliesTheSubLimit)
 {
   const auto connection = makeConnection();
   const auto gate = makeGate();
   connection->state->send_byte_stream_hook = [gate](const std::string &) { gate.pass(); };
 
   ASSERT_TRUE(test_support::finishesWithin(kReturnsWithin, [connection]() {
-    connection->sendByteStream(protocol::kEchoOnceTopic, "/map", protocol::kCdrContentType, makeCdr(), "participant-1");
+    for (std::size_t sent = 0; sent < kMaxOutstandingByteStreamSends; ++sent) {
+      connection->sendByteStream(
+        protocol::kEchoOnceTopic, "/map", protocol::kCdrContentType, makeCdr(), "participant-1");
+    }
   }));
-
-  ASSERT_TRUE(gate.waitEntered());
-  gate.open();
-  ASSERT_TRUE(connection->blockingCalls()->waitIdle(kReturnsWithin));
-  ASSERT_EQ(connection->state->sent_byte_streams.size(), 1U);
-  EXPECT_EQ(connection->state->sent_byte_streams.front().name, "/map");
-}
-
-TEST_F(QueuedBlockingCallTest, FakeSendByteStreamAppliesTheSameSubLimit)
-{
-  const auto connection = makeConnection();
-  const auto gate = makeGate();
-  connection->state->send_byte_stream_hook = [gate](const std::string &) { gate.pass(); };
-  for (std::size_t sent = 0; sent < kMaxOutstandingByteStreamSends; ++sent) {
-    connection->sendByteStream(protocol::kEchoOnceTopic, "/map", protocol::kCdrContentType, makeCdr(), "participant-1");
-  }
   ASSERT_TRUE(gate.waitEntered(kMaxOutstandingByteStreamSends));
 
   try {
@@ -374,6 +335,11 @@ TEST_F(QueuedBlockingCallTest, FakeSendByteStreamAppliesTheSameSubLimit)
   } catch (const std::runtime_error & error) {
     EXPECT_STREQ(error.what(), "Too many byte-stream sends outstanding.");
   }
+
+  gate.open();
+  ASSERT_TRUE(connection->blockingCalls()->waitIdle(kReturnsWithin));
+  ASSERT_EQ(connection->state->sent_byte_streams.size(), kMaxOutstandingByteStreamSends);
+  EXPECT_EQ(connection->state->sent_byte_streams.front().name, "/map");
 }
 
 }  // namespace

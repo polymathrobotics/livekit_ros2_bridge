@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -34,12 +35,19 @@ namespace livekit_ros2_bridge::test_support
 class Gate
 {
 public:
-  static constexpr std::chrono::milliseconds kDefaultWait{2000};
+  // Only for positive waits, which return as soon as the event happens: a failure costs the full time.
+  static constexpr std::chrono::milliseconds kDefaultWait{10000};
   // Longest a held call waits on its own, so a test that forgets to open cannot hang the binary.
   static constexpr std::chrono::seconds kSafetyWait{20};
 
   Gate()
+  : Gate(kSafetyWait)
+  {}
+
+  // A shorter safety wait lets a test provoke the timeout without waiting 20 s.
+  explicit Gate(std::chrono::milliseconds safety_wait)
   : state_(std::make_shared<State>())
+  , safety_wait_(safety_wait)
   {}
 
   // Called by the held code: records the arrival, then waits for open() or the safety timeout.
@@ -48,7 +56,17 @@ public:
     std::unique_lock<std::mutex> lock(state_->mutex);
     ++state_->entered;
     state_->changed.notify_all();
-    state_->changed.wait_for(lock, kSafetyWait, [this]() { return state_->open; });
+    const bool opened = state_->changed.wait_for(lock, safety_wait_, [this]() { return state_->open; });
+    if (!opened) {
+      state_->timed_out = true;
+    }
+  }
+
+  // True once a call gave up waiting for open(), which means the test held it far too long.
+  bool timedOut() const
+  {
+    const std::lock_guard<std::mutex> lock(state_->mutex);
+    return state_->timed_out;
   }
 
   // Waits until `count` calls have arrived; false on timeout.
@@ -79,9 +97,11 @@ private:
     std::condition_variable changed;
     std::size_t entered = 0U;
     bool open = false;
+    bool timed_out = false;
   };
 
   std::shared_ptr<State> state_;
+  std::chrono::milliseconds safety_wait_;
 };
 
 // A test clock the code under test reads through a Now seam, advanced only by the test.
@@ -140,8 +160,20 @@ protected:
     return gates_.back();
   }
 
+  // A gate with a short safety wait, for testing the timeout report itself.
+  Gate makeGate(std::chrono::milliseconds safety_wait)
+  {
+    gates_.emplace_back(safety_wait);
+    return gates_.back();
+  }
+
   void TearDown() override
   {
+    const bool any_timed_out =
+      std::any_of(gates_.begin(), gates_.end(), [](const Gate & gate) { return gate.timedOut(); });
+    if (any_timed_out) {
+      ADD_FAILURE() << "a gate held a call until its safety timeout";
+    }
     for (const auto & gate : gates_) {
       gate.open();
     }

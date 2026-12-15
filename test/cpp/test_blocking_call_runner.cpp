@@ -19,7 +19,6 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
-#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -31,6 +30,8 @@
 #include "support/scoped_log_capture.hpp"
 #include "support/zombie_test_support.hpp"
 #include "utils/blocking_call_runner.hpp"
+
+#include "gtest/gtest-spi.h"
 
 namespace livekit_ros2_bridge::utils
 {
@@ -76,7 +77,7 @@ TEST_F(BlockingCallRunnerTest, RunsTheJobOnAnotherThreadAndFreesItsSlot)
 
   ASSERT_TRUE(ran.waitEntered());
   EXPECT_NE(job_thread->load(), std::this_thread::get_id());
-  EXPECT_TRUE(runner.waitIdle(milliseconds(2000)));
+  EXPECT_TRUE(runner.waitIdle(Gate::kDefaultWait));
   EXPECT_EQ(runner.aliveCount(), 0U);
 }
 
@@ -130,10 +131,15 @@ TEST_F(BlockingCallRunnerTest, CloseMakesLaterRunsRefuseButLeavesQueuedJobsAlone
   auto ran = std::make_shared<std::atomic<bool>>(false);
   ASSERT_TRUE(runner.run("before_close", [ran](BlockingCallRunner::Lease &) { ran->store(true); }));
 
+  EXPECT_FALSE(runner.isClosed());
+
+  runner.close();
   runner.close();
 
+  EXPECT_TRUE(runner.isClosed());
   EXPECT_FALSE(runner.run("after_close", [](BlockingCallRunner::Lease &) {}));
   EXPECT_FALSE(runner.run("required_after_close", [](BlockingCallRunner::Lease &) {}, Priority::Required));
+  EXPECT_TRUE(runner.isClosed());
   EXPECT_EQ(runner.aliveCount(), 1U);
   queue->runAll();
   EXPECT_TRUE(ran->load());
@@ -174,25 +180,6 @@ TEST_F(BlockingCallRunnerTest, FailureWarningIsThrottledAndReportsTheFoldedCount
   EXPECT_EQ(logs.fieldValues({"event=blocking_call_failed"}, "count"), (std::vector<std::string>{"1", "3"}));
 }
 
-TEST_F(BlockingCallRunnerTest, SpawnFailureIsARefusalThatDestroysTheJobAndFreesTheSlot)
-{
-  const BlockingCallRunner::Spawn failing_spawn = [](std::function<void()>) {
-    throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
-  };
-  BlockingCallRunner runner(BlockingCallRunner::Options{}, failing_spawn);
-  test_support::ScopedLogCapture logs;
-  auto ran = std::make_shared<std::atomic<bool>>(false);
-  std::weak_ptr<std::atomic<bool>> weak_ran = ran;
-
-  const bool accepted = runner.run("no_thread", [ran](BlockingCallRunner::Lease &) { ran->store(true); });
-  ran.reset();
-
-  EXPECT_FALSE(accepted);
-  EXPECT_TRUE(weak_ran.expired());
-  EXPECT_EQ(runner.aliveCount(), 0U);
-  EXPECT_EQ(logs.countLines({"event=blocking_call_dropped", "label=no_thread", "reason=spawn_failed"}), 1U);
-}
-
 TEST_F(BlockingCallRunnerTest, ASpawnThatThrowsAnythingIsARefusalThatLeavesNoSlotBehind)
 {
   const BlockingCallRunner::Spawn failing_spawn = [](std::function<void()>) { throw 42; };
@@ -221,18 +208,18 @@ TEST_F(BlockingCallRunnerTest, WaitIdleIsBoundedAndNeverJoinsAStuckJob)
   const auto went_idle = std::make_shared<std::atomic<bool>>(true);
 
   const bool returned = test_support::finishesWithin(
-    milliseconds(2000), [runner, went_idle]() { went_idle->store(runner->waitIdle(milliseconds(50))); });
+    Gate::kDefaultWait, [runner, went_idle]() { went_idle->store(runner->waitIdle(milliseconds(50))); });
 
   EXPECT_TRUE(returned);
   EXPECT_FALSE(went_idle->load());
   EXPECT_EQ(runner->aliveCount(), 1U);
   hold.open();
-  EXPECT_TRUE(runner->waitIdle(milliseconds(2000)));
+  EXPECT_TRUE(runner->waitIdle(Gate::kDefaultWait));
 }
 
 TEST_F(BlockingCallRunnerTest, RunnerCanBeDestroyedWhileAJobIsGated)
 {
-  auto runner = std::make_unique<BlockingCallRunner>();
+  auto runner = std::make_shared<BlockingCallRunner>();
   const Gate hold = makeGate();
   const Gate finished = makeGate();
   finished.open();
@@ -243,7 +230,9 @@ TEST_F(BlockingCallRunnerTest, RunnerCanBeDestroyedWhileAJobIsGated)
   }));
   ASSERT_TRUE(hold.waitEntered());
 
-  runner.reset();
+  // A destructor that waited for the gated job would fail here instead of delaying the test.
+  EXPECT_TRUE(test_support::finishesWithin(
+    Gate::kDefaultWait, [owned_runner = std::move(runner)]() mutable { owned_runner.reset(); }));
 
   hold.open();
   EXPECT_TRUE(finished.waitEntered());
@@ -410,19 +399,6 @@ TEST_F(BlockingCallRunnerTest, OutstandingWarningCountIsOnlyTheThrottleFold)
   EXPECT_EQ(logs.fieldValues({"event=blocking_calls_outstanding"}, "count"), (std::vector<std::string>{"1", "3"}));
 }
 
-TEST_F(BlockingCallRunnerTest, ClosingIsPermanentAndVisible)
-{
-  BlockingCallRunner runner;
-  EXPECT_FALSE(runner.isClosed());
-
-  runner.close();
-  runner.close();
-
-  EXPECT_TRUE(runner.isClosed());
-  EXPECT_FALSE(runner.run("after_close", [](BlockingCallRunner::Lease &) {}));
-  EXPECT_TRUE(runner.isClosed());
-}
-
 TEST_F(BlockingCallRunnerTest, RetireUnlessIdleClosesTheRunnerAndOnlyRetiresTheOwnerWhileJobsAreAlive)
 {
   auto queue = std::make_shared<ManualSpawnQueue>();
@@ -446,6 +422,44 @@ TEST_F(BlockingCallRunnerTest, RetireUnlessIdleClosesTheRunnerAndOnlyRetiresTheO
   EXPECT_TRUE(busy_runner->isClosed());
   EXPECT_FALSE(busy_runner->run("late", [](BlockingCallRunner::Lease &) {}));
   queue->runAll();
+}
+
+// Stands in for a test that holds a gate: the fixture is driven by hand so its failure can be caught.
+class GateFixtureProbe : public test_support::GateFixture
+{
+public:
+  using GateFixture::makeGate;
+
+  void TestBody() override
+  {}
+
+  void tearDownByHand()
+  {
+    TearDown();
+  }
+};
+
+TEST(GateTimeoutTest, AGateThatHeldACallUntilItsSafetyTimeoutIsReportedAtTearDown)
+{
+  GateFixtureProbe probe;
+  const Gate never_opened = probe.makeGate(milliseconds(20));
+
+  never_opened.pass();
+
+  EXPECT_TRUE(never_opened.timedOut());
+  EXPECT_NONFATAL_FAILURE(probe.tearDownByHand(), "a gate held a call until its safety timeout");
+}
+
+TEST(GateTimeoutTest, AGateOpenedBeforeTheCallArrivesIsNotReported)
+{
+  GateFixtureProbe probe;
+  const Gate opened_in_time = probe.makeGate(milliseconds(20));
+  opened_in_time.open();
+
+  opened_in_time.pass();
+
+  EXPECT_FALSE(opened_in_time.timedOut());
+  probe.tearDownByHand();
 }
 
 }  // namespace

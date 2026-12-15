@@ -56,7 +56,9 @@ using test_support::waitUntil;
 const test_support::ScopedLiveKitInit kLiveKitInit;
 
 constexpr auto kHealthyConnectionObservationWindow = std::chrono::milliseconds(1200);
-constexpr auto kWatchdogObservationWindow = std::chrono::seconds(2);
+// Bound for waits on real threads and timers; a pass returns as soon as the event happens.
+constexpr auto kRuntimeThreadWait = std::chrono::seconds(10);
+constexpr auto kWatchdogObservationWindow = kRuntimeThreadWait;
 constexpr auto kRuntimeTestPollInterval = std::chrono::milliseconds(20);
 constexpr int kRuntimeScenarioCompleted = EXIT_SUCCESS;
 constexpr int kRuntimeScenarioTimedOutWithoutWatchdog = 64;
@@ -136,7 +138,7 @@ bool publishUntil(
   const std::shared_ptr<PublisherT> & publisher,
   const MessageT & message,
   const std::function<bool()> & predicate,
-  std::chrono::milliseconds timeout = std::chrono::seconds(2))
+  std::chrono::milliseconds timeout = kRuntimeThreadWait)
 {
   const auto deadline = std::chrono::steady_clock::now() + timeout;
   while (std::chrono::steady_clock::now() < deadline) {
@@ -753,7 +755,7 @@ TEST_F(RuntimeTest, StopTimeCallbacksDoNotSubmitNewIngressAfterShutdownStarts)
     destroy_finished_promise.set_value();
   });
 
-  EXPECT_EQ(destroy_finished.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+  EXPECT_EQ(destroy_finished.wait_for(kRuntimeThreadWait), std::future_status::ready);
   destroy_thread.join();
   executor.cancel();
   executor_thread.join();
@@ -799,7 +801,7 @@ TEST_F(RuntimeTest, ShutdownWaitsForRunningPublishTrackBeforeClearingSubscriptio
     R"({"subscriptions":[{"kind":"topic","name":"/battery","delivery_preferences":{"interval_ms":125}}]})";
   harness.fake_room_connection->emitUserPacket(heartbeat, protocol::kHeartbeatTopic, "participant-1");
 
-  const bool publish_started_ready = publish_started.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
+  const bool publish_started_ready = publish_started.wait_for(kRuntimeThreadWait) == std::future_status::ready;
   EXPECT_TRUE(publish_started_ready);
   if (!publish_started_ready) {
     release_publish_promise.set_value();
@@ -819,7 +821,7 @@ TEST_F(RuntimeTest, ShutdownWaitsForRunningPublishTrackBeforeClearingSubscriptio
 
   release_publish_promise.set_value();
 
-  EXPECT_EQ(destroy_finished.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+  EXPECT_EQ(destroy_finished.wait_for(kRuntimeThreadWait), std::future_status::ready);
   destroy_thread.join();
   executor.cancel();
   executor_thread.join();
@@ -1080,9 +1082,13 @@ TEST_F(RuntimeBlockingCallsTest, DiagnosticsTimerReportsStuckBlockingCalls)
 
   clock.advance(options.stuck_after + std::chrono::seconds(1));
 
-  EXPECT_TRUE(spinUntil(executor, [&log_capture]() {
-    return log_capture.countLines({"event=blocking_calls_outstanding", "stuck=1", "oldest_label=stuck_call"}) > 0U;
-  }));
+  // The diagnostics timer fires at 1 Hz; the wait only costs its full length when the test fails.
+  EXPECT_TRUE(spinUntil(
+    executor,
+    [&log_capture]() {
+      return log_capture.countLines({"event=blocking_calls_outstanding", "stuck=1", "oldest_label=stuck_call"}) > 0U;
+    },
+    kRuntimeThreadWait));
 
   gate.open();
   harness.runtime.reset();

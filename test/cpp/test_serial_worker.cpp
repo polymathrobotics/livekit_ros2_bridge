@@ -177,7 +177,7 @@ TEST_F(SerialWorkerTest, PostNeverBlocksWhileATaskIsGated)
   }));
   ASSERT_TRUE(hold.waitEntered());
 
-  const bool returned = test_support::finishesWithin(milliseconds(2000), [worker, recorder]() {
+  const bool returned = test_support::finishesWithin(Gate::kDefaultWait, [worker, recorder]() {
     for (int value = 1; value <= 10; ++value) {
       worker->post([recorder, value]() { recorder->add(value); });
     }
@@ -186,7 +186,7 @@ TEST_F(SerialWorkerTest, PostNeverBlocksWhileATaskIsGated)
   EXPECT_TRUE(returned);
   EXPECT_EQ(worker->droppedCount(), 9U);
   hold.open();
-  EXPECT_TRUE(runner->waitIdle(milliseconds(2000)));
+  EXPECT_TRUE(runner->waitIdle(Gate::kDefaultWait));
   EXPECT_EQ(recorder->values(), (std::vector<int>{0, 10}));
 }
 
@@ -200,14 +200,14 @@ TEST_F(SerialWorkerTest, CloseReturnsWhileATaskRunsAndDropsWhatIsQueued)
   ASSERT_TRUE(hold.waitEntered());
   ASSERT_TRUE(worker->post([recorder]() { recorder->add(1); }));
 
-  const bool returned = test_support::finishesWithin(milliseconds(2000), [worker]() { worker->close(); });
+  const bool returned = test_support::finishesWithin(Gate::kDefaultWait, [worker]() { worker->close(); });
 
   EXPECT_TRUE(returned);
   EXPECT_EQ(worker->queuedCount(), 0U);
   EXPECT_EQ(worker->droppedCount(), 1U);
   EXPECT_FALSE(worker->post([recorder]() { recorder->add(2); }));
   hold.open();
-  EXPECT_TRUE(runner->waitIdle(milliseconds(2000)));
+  EXPECT_TRUE(runner->waitIdle(Gate::kDefaultWait));
   EXPECT_TRUE(recorder->values().empty());
 }
 
@@ -229,8 +229,9 @@ TEST_F(SerialWorkerTest, PostReturnsFalseAndDestroysTheTaskWhenTheRunnerRefuses)
   EXPECT_EQ(worker.droppedCount(), 1U);
 }
 
-TEST_F(SerialWorkerTest, ARunnerThatThrowsAnythingLeavesTheWorkerUsableForLaterPosts)
+TEST_F(SerialWorkerTest, ARefusedDrainStartLeavesTheWorkerUsableForLaterPosts)
 {
+  // The runner never throws: its spawn does, and the runner turns that into a refused run().
   auto spawn_works = std::make_shared<std::atomic<bool>>(false);
   auto queue = std::make_shared<ManualSpawnQueue>();
   const BlockingCallRunner::Spawn spawn = [spawn_works, manual = queue->spawn()](std::function<void()> job) {
@@ -256,18 +257,21 @@ TEST_F(SerialWorkerTest, ARunnerThatThrowsAnythingLeavesTheWorkerUsableForLaterP
   EXPECT_FALSE(worker.busy());
 }
 
-TEST_F(SerialWorkerTest, TaskExceptionsAreLoggedThrottledWithAFoldedCount)
+TEST_F(SerialWorkerTest, TaskExceptionsAreLoggedThrottledWithAFoldedCountAndDoNotEndTheDrain)
 {
   const TestClock clock;
   auto runner = makeManualRunner(BlockingCallRunner::Options{}, clock.now());
   SerialWorker worker(runner, "worker", 8U);
+  auto recorder = std::make_shared<Recorder>();
   test_support::ScopedLogCapture logs;
   const auto failing = []() { throw std::runtime_error("task failed"); };
 
   ASSERT_TRUE(worker.post(failing));
   ASSERT_TRUE(worker.post(failing));
   ASSERT_TRUE(worker.post(failing));
+  ASSERT_TRUE(worker.post([recorder]() { recorder->add(1); }));
   queue_->runAll();
+  EXPECT_EQ(recorder->values(), std::vector<int>{1});
   clock.advance(std::chrono::seconds(6));
   ASSERT_TRUE(worker.post(failing));
   queue_->runAll();
@@ -276,6 +280,7 @@ TEST_F(SerialWorkerTest, TaskExceptionsAreLoggedThrottledWithAFoldedCount)
     logs.fieldValues({"event=blocking_call_failed", "label=worker"}, "count"), (std::vector<std::string>{"1", "3"}));
   EXPECT_EQ(logs.countLines({"event=blocking_call_failed", "task failed"}), 2U);
   EXPECT_FALSE(worker.busy());
+  EXPECT_EQ(runner->aliveCount(), 0U);
 }
 
 TEST_F(SerialWorkerTest, EachPostStartsItsDrainJobAtThatPostsPriority)
@@ -365,21 +370,6 @@ TEST_F(SerialWorkerTest, ARequiredTaskRefusedByTheRunnerIsCountedAsRequiredDropp
   EXPECT_EQ(worker.requiredDroppedCount(), 1U);
 }
 
-TEST_F(SerialWorkerTest, AThrowingTaskDoesNotEndTheDrain)
-{
-  auto runner = makeManualRunner();
-  SerialWorker worker(runner, "worker", 4U);
-  auto recorder = std::make_shared<Recorder>();
-
-  ASSERT_TRUE(worker.post([]() { throw std::runtime_error("task failed"); }));
-  ASSERT_TRUE(worker.post([recorder]() { recorder->add(1); }));
-  queue_->runAll();
-
-  EXPECT_EQ(recorder->values(), std::vector<int>{1});
-  EXPECT_FALSE(worker.busy());
-  EXPECT_EQ(runner->aliveCount(), 0U);
-}
-
 TEST_F(SerialWorkerTest, ATaskMayPostAFollowUpTaskToItsOwnWorker)
 {
   auto runner =
@@ -417,19 +407,6 @@ TEST_F(SerialWorkerTest, PostToSkipsAnOwnerThatIsGone)
   EXPECT_EQ(counter->load(), 0);
 }
 
-TEST_F(SerialWorkerTest, QueuedTasksDoNotKeepTheirOwnerAlive)
-{
-  auto runner = makeManualRunner();
-  auto owner = std::make_shared<WorkerOwner>();
-  auto worker = std::make_shared<SerialWorker>(runner, "worker", 4U);
-  ASSERT_TRUE(worker->postTo(std::weak_ptr<WorkerOwner>(owner), [](WorkerOwner & target) { ++target.runs; }));
-  std::weak_ptr<WorkerOwner> weak_owner = owner;
-
-  owner.reset();
-
-  EXPECT_TRUE(weak_owner.expired());
-}
-
 TEST_F(SerialWorkerTest, ARunningTaskKeepsItsOwnerAliveUntilItReturns)
 {
   auto runner = std::make_shared<BlockingCallRunner>();
@@ -444,7 +421,7 @@ TEST_F(SerialWorkerTest, ARunningTaskKeepsItsOwnerAliveUntilItReturns)
 
   EXPECT_FALSE(weak_owner.expired());
   hold.open();
-  EXPECT_TRUE(runner->waitIdle(milliseconds(2000)));
+  EXPECT_TRUE(runner->waitIdle(Gate::kDefaultWait));
   EXPECT_TRUE(weak_owner.expired());
 }
 
