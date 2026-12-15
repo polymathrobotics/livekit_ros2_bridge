@@ -48,8 +48,8 @@ Log through `LogEvent` (`src/utils/log_event.hpp`), not raw `RCLCPP_*` calls. A 
   `debug` for diagnostic detail.
 - Events that can repeat use an `EventThrottle`: log only when `record()` returns non-zero, and add
   that value as `count`.
-- If you rename or remove an event or field, say so in the PR description so it goes under Changed
-  in the release notes.
+- If you rename or remove an event or field, update any docs that name it, and say so in the PR
+  description so it goes under Changed in the release notes.
 
 ## Releasing
 
