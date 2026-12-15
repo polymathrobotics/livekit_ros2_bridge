@@ -14,7 +14,6 @@
 
 #include "utils/blocking_call_runner.hpp"
 
-#include <algorithm>
 #include <condition_variable>
 #include <exception>
 #include <map>
@@ -148,17 +147,21 @@ struct BlockingCallRunner::State
     return false;
   }
 
-  void warnFailed(const std::string & label, std::exception_ptr error)
+  // Called from a job thread's catch and from Lease::logFailure; logging failures must not escape.
+  void warnFailed(const std::string & label, std::exception_ptr error) noexcept
   {
-    const std::size_t folded = failed_throttle.record(now());
-    if (folded == 0U) {
-      return;
+    try {
+      const std::size_t folded = failed_throttle.record(now());
+      if (folded == 0U) {
+        return;
+      }
+      LogEvent(kLogger, "blocking_call_failed")
+        .fieldOr("label", label)
+        .fieldException("error", error)
+        .field("count", folded)
+        .warn();
+    } catch (...) {
     }
-    LogEvent(kLogger, "blocking_call_failed")
-      .fieldOr("label", label)
-      .fieldException("error", error)
-      .field("count", folded)
-      .warn();
   }
 
   const Options options;
@@ -211,18 +214,22 @@ void BlockingCallRunner::Lease::touch()
 
 void BlockingCallRunner::Lease::logFailure(std::exception_ptr error)
 {
-  if (state_ == nullptr) {
-    return;
-  }
-  std::string label;
-  {
-    const std::lock_guard<std::mutex> lock(state_->mutex);
-    const auto entry = state_->entries.find(id_);
-    if (entry != state_->entries.end()) {
-      label = entry->second.label;
+  try {
+    if (state_ == nullptr) {
+      return;
     }
+    std::string label;
+    {
+      const std::lock_guard<std::mutex> lock(state_->mutex);
+      const auto entry = state_->entries.find(id_);
+      if (entry != state_->entries.end()) {
+        label = entry->second.label;
+      }
+    }
+    state_->warnFailed(label, error);
+  } catch (...) {
+    // Logging a task failure must not escape the drain or skip its cleanup.
   }
-  state_->warnFailed(label, error);
 }
 
 BlockingCallRunner::BlockingCallRunner()
@@ -240,7 +247,7 @@ bool BlockingCallRunner::run(std::string label, std::function<void(Lease &)> job
   Clock::time_point current;
   std::uint64_t id = 0U;
   bool at_cap = false;
-  {
+  try {
     const std::lock_guard<std::mutex> lock(state->mutex);
     if (state->closed) {
       return false;
@@ -254,6 +261,15 @@ bool BlockingCallRunner::run(std::string label, std::function<void(Lease &)> job
       id = state->next_id++;
       state->entries.emplace(id, State::Entry{label, current});
     }
+  } catch (...) {
+    // A failing clock or ledger allocation refuses the job; no inserted entry may stay behind.
+    try {
+      if (id != 0U) {
+        state->removeEntry(id);
+      }
+    } catch (...) {
+    }
+    return false;
   }
 
   if (at_cap) {
@@ -287,8 +303,11 @@ bool BlockingCallRunner::run(std::string label, std::function<void(Lease &)> job
     // Fall through to the refusal below.
   }
 
-  lease.reset();
-  state->removeEntry(id);
+  try {
+    lease.reset();
+    state->removeEntry(id);
+  } catch (...) {
+  }
   return state->refuse(label, "spawn_failed", current);
 }
 

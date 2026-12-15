@@ -71,7 +71,7 @@ public:
     // Marks progress, so a job that is slow but moving on is not reported as stuck.
     void touch();
 
-    // Logs the throttled blocking_call_failed event for an error the job caught itself.
+    // Logs the throttled blocking_call_failed event for an error the job caught itself; never throws.
     void logFailure(std::exception_ptr error);
 
   private:

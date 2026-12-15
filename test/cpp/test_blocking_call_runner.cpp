@@ -176,6 +176,52 @@ TEST_F(BlockingCallRunnerTest, FailureWarningIsThrottledAndReportsTheFoldedCount
   EXPECT_EQ(logs.fieldValues({"event=blocking_call_failed"}, "count"), (std::vector<std::string>{"1", "3"}));
 }
 
+TEST_F(BlockingCallRunnerTest, AThrowingNowSeamRefusesTheJobWithoutEscaping)
+{
+  auto queue = std::make_shared<ManualSpawnQueue>();
+  const BlockingCallRunner::Now now = []() -> BlockingCallRunner::Clock::time_point {
+    throw std::runtime_error("clock failed");
+  };
+  BlockingCallRunner runner(BlockingCallRunner::Options{}, queue->spawn(), now);
+  auto ran = std::make_shared<std::atomic<bool>>(false);
+
+  bool accepted = true;
+  EXPECT_NO_THROW(accepted = runner.run("job", [ran](BlockingCallRunner::Lease &) { ran->store(true); }));
+
+  EXPECT_FALSE(accepted);
+  EXPECT_FALSE(ran->load());
+  EXPECT_EQ(runner.aliveCount(), 0U);
+  EXPECT_EQ(queue->pendingCount(), 0U);
+  EXPECT_TRUE(runner.waitIdle(milliseconds(0)));
+}
+
+TEST_F(BlockingCallRunnerTest, AThrowingFailureLogIsSwallowedAndDoesNotSkipJobCleanup)
+{
+  auto queue = std::make_shared<ManualSpawnQueue>();
+  auto now_calls = std::make_shared<std::atomic<int>>(0);
+  const BlockingCallRunner::Now now = [now_calls]() -> BlockingCallRunner::Clock::time_point {
+    if (now_calls->fetch_add(1) == 1) {
+      throw std::runtime_error("clock failed");
+    }
+    return BlockingCallRunner::Clock::now();
+  };
+  BlockingCallRunner runner(BlockingCallRunner::Options{}, queue->spawn(), now);
+  auto alive_when_job_capture_destroyed = std::make_shared<std::atomic<std::size_t>>(99U);
+  auto capture = std::shared_ptr<int>(new int(0), [&runner, alive_when_job_capture_destroyed](int * owned) {
+    alive_when_job_capture_destroyed->store(runner.aliveCount());
+    delete owned;
+  });
+  ASSERT_TRUE(runner.run("fails", [capture](BlockingCallRunner::Lease &) { throw std::runtime_error("boom"); }));
+  capture.reset();
+  ASSERT_EQ(runner.aliveCount(), 1U);
+
+  EXPECT_NO_THROW(queue->runAll());
+
+  EXPECT_EQ(alive_when_job_capture_destroyed->load(), 1U);
+  EXPECT_EQ(runner.aliveCount(), 0U);
+  EXPECT_TRUE(runner.waitIdle(milliseconds(0)));
+}
+
 TEST_F(BlockingCallRunnerTest, ASpawnThatThrowsAnythingIsARefusalThatLeavesNoSlotBehind)
 {
   const BlockingCallRunner::Spawn failing_spawn = [](std::function<void()>) { throw 42; };
