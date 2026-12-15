@@ -15,10 +15,12 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -198,13 +200,16 @@ TEST_F(SerialWorkerTest, CloseReturnsWhileATaskRunsAndDropsWhatIsQueued)
   const Gate hold = makeGate();
   ASSERT_TRUE(worker->post([hold]() { hold.pass(); }));
   ASSERT_TRUE(hold.waitEntered());
-  ASSERT_TRUE(worker->post([recorder]() { recorder->add(1); }));
+  ASSERT_TRUE(worker->post([recorder]() { recorder->add(1); }, Priority::Required));
+  test_support::ScopedLogCapture logs;
 
   const bool returned = test_support::finishesWithin(Gate::kDefaultWait, [worker]() { worker->close(); });
 
   EXPECT_TRUE(returned);
   EXPECT_EQ(worker->queuedCount(), 0U);
   EXPECT_EQ(worker->droppedCount(), 1U);
+  EXPECT_EQ(worker->requiredDroppedCount(), 1U);
+  EXPECT_EQ(logs.countLines({"event=blocking_call_dropped", "label=worker", "reason=queue_overflow"}), 1U);
   auto late_token = std::make_shared<int>(0);
   std::weak_ptr<int> weak_late_token = late_token;
   EXPECT_FALSE(worker->post([recorder, late_token]() { recorder->add(2); }));
@@ -362,16 +367,78 @@ TEST_F(SerialWorkerTest, OverflowDropsTheOldestRequiredTaskOnlyWhenNoDroppableOn
     logs.fieldValues({"event=blocking_call_dropped", "reason=queue_overflow"}, "count"), std::vector<std::string>{"1"});
 }
 
-TEST_F(SerialWorkerTest, ARequiredTaskRefusedByTheRunnerIsCountedAsRequiredDropped)
+TEST_F(SerialWorkerTest, ARequiredTaskRefusedByTheRunnerIsCountedAndLoggedAsDropped)
 {
   auto runner = makeManualRunner();
   runner->close();
   SerialWorker worker(runner, "worker", 4U);
+  test_support::ScopedLogCapture logs;
 
   EXPECT_FALSE(worker.post([]() {}, Priority::Required));
 
   EXPECT_EQ(worker.droppedCount(), 1U);
   EXPECT_EQ(worker.requiredDroppedCount(), 1U);
+  EXPECT_EQ(logs.countLines({"event=blocking_call_dropped", "label=worker", "reason=queue_overflow"}), 1U);
+}
+
+TEST_F(SerialWorkerTest, ARefusedDrainStartLogsARequiredTaskAcceptedBehindIt)
+{
+  const Gate spawn_refused = makeGate();
+  const BlockingCallRunner::Spawn spawn = [spawn_refused](std::function<void()>) {
+    spawn_refused.pass();
+    throw std::runtime_error("spawn refused");
+  };
+  auto runner = std::make_shared<BlockingCallRunner>(BlockingCallRunner::Options{}, spawn);
+  SerialWorker worker(runner, "worker", 4U);
+  auto first_accepted = std::make_shared<std::atomic<bool>>(true);
+  std::thread first_post(
+    [&worker, first_accepted]() { first_accepted->store(worker.post([]() {}, Priority::Droppable)); });
+  const bool spawn_started = spawn_refused.waitEntered();
+  EXPECT_TRUE(spawn_started);
+  if (!spawn_started) {
+    spawn_refused.open();
+    first_post.join();
+    return;
+  }
+
+  auto behind_token = std::make_shared<int>(0);
+  std::weak_ptr<int> weak_behind = behind_token;
+  test_support::ScopedLogCapture logs;
+  EXPECT_TRUE(worker.post([behind_token]() {}, Priority::Required));
+  behind_token.reset();
+  spawn_refused.open();
+  first_post.join();
+
+  EXPECT_FALSE(first_accepted->load());
+  EXPECT_TRUE(weak_behind.expired());
+  EXPECT_EQ(worker.droppedCount(), 2U);
+  EXPECT_EQ(worker.requiredDroppedCount(), 1U);
+  EXPECT_FALSE(worker.busy());
+  EXPECT_EQ(logs.countLines({"event=blocking_call_dropped", "label=worker", "reason=queue_overflow"}), 1U);
+  EXPECT_EQ(
+    logs.fieldValues({"event=blocking_call_dropped", "reason=queue_overflow"}, "count"), std::vector<std::string>{"1"});
+}
+
+TEST_F(SerialWorkerTest, AThrowingFailureLogDoesNotEscapeTheDrainOrWedgeTheWorker)
+{
+  auto now_calls = std::make_shared<std::atomic<int>>(0);
+  const BlockingCallRunner::Now now = [now_calls]() -> BlockingCallRunner::Clock::time_point {
+    if (now_calls->fetch_add(1) == 1) {
+      throw std::runtime_error("clock failed");
+    }
+    return BlockingCallRunner::Clock::now();
+  };
+  auto runner = makeManualRunner(BlockingCallRunner::Options{}, now);
+  SerialWorker worker(runner, "worker", 4U);
+  auto recorder = std::make_shared<Recorder>();
+
+  ASSERT_TRUE(worker.post([]() { throw std::runtime_error("task failed"); }));
+  ASSERT_TRUE(worker.post([recorder]() { recorder->add(1); }));
+  EXPECT_NO_THROW(queue_->runAll());
+
+  EXPECT_EQ(recorder->values(), std::vector<int>{1});
+  EXPECT_FALSE(worker.busy());
+  EXPECT_EQ(runner->aliveCount(), 0U);
 }
 
 TEST_F(SerialWorkerTest, ATaskMayPostAFollowUpTaskToItsOwnWorker)

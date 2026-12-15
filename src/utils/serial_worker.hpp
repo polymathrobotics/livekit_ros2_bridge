@@ -34,9 +34,10 @@
 namespace livekit_ros2_bridge::utils
 {
 
-// Runs posted tasks one at a time, in order, on a BlockingCallRunner thread; post() never waits.
-// Over capacity the oldest Droppable task is dropped, a Required one only when none is Droppable.
-// A drain job lives only while tasks are queued and holds the shared state, not the worker.
+// Runs posted tasks one at a time, in order, on a BlockingCallRunner thread; post() never waits for a
+// running task (unless the spawn seam runs the drain inline). Over capacity the oldest Droppable task
+// is dropped, a Required one only when none is Droppable. A drain job holds shared state, not the
+// worker.
 class SerialWorker
 {
 public:
@@ -67,11 +68,11 @@ public:
 
   // True means accepted, not that it will run: it is dropped (and counted) on overflow, close or a
   // refused concurrent drain start. False destroys the task unrun: closed, or this post's own drain
-  // start was refused. A drain job this post starts uses `priority`. Never blocks.
+  // start was refused. A drain job this post starts uses `priority`; post() blocks only if the spawn runs inline.
   bool post(Task task, BlockingCallRunner::Priority priority)
   {
     std::vector<Task> discarded;
-    bool required_dropped_by_overflow = false;
+    bool required_dropped = false;
     bool start_drain = false;
     {
       const std::lock_guard<std::mutex> lock(state_->mutex);
@@ -80,12 +81,12 @@ public:
       }
       state_->queue.push_back(Entry{std::move(task), priority});
       if (state_->queue.size() > state_->capacity) {
-        required_dropped_by_overflow = dropOneLocked(*state_, discarded);
+        required_dropped = dropOneLocked(*state_, discarded);
       }
       start_drain = !state_->draining;
       state_->draining = true;
     }
-    state_->logRequiredOverflow(required_dropped_by_overflow);
+    state_->logRequiredOverflow(required_dropped);
     if (!start_drain) {
       return true;
     }
@@ -104,13 +105,17 @@ public:
     }
 
     // The tasks that queued behind this one while the runner refused are lost with it.
+    bool required_dropped_on_refusal = false;
     {
       const std::lock_guard<std::mutex> lock(state->mutex);
       state->draining = false;
       while (!state->queue.empty()) {
-        dropOneLocked(*state, discarded, true);
+        if (dropOneLocked(*state, discarded, true)) {
+          required_dropped_on_refusal = true;
+        }
       }
     }
+    state->logRequiredOverflow(required_dropped_on_refusal);
     return false;
   }
 
@@ -133,18 +138,21 @@ public:
   void close()
   {
     std::vector<Task> discarded;
+    bool required_dropped = false;
     {
       const std::lock_guard<std::mutex> lock(state_->mutex);
       state_->closed = true;
       while (!state_->queue.empty()) {
-        dropOneLocked(*state_, discarded, true);
+        if (dropOneLocked(*state_, discarded, true)) {
+          required_dropped = true;
+        }
       }
     }
+    state_->logRequiredOverflow(required_dropped);
   }
 
-  // Tasks dropped unrun: queue overflow, a refused drain start (this includes the post that
-  // returned false for it, plus anything queued behind it) or close(). A post to a closed worker
-  // returns false without being counted.
+  // Tasks dropped unrun: queue overflow, a refused drain start (the post that returned false plus
+  // tasks accepted behind it) or close(). A post to a closed worker returns false uncounted.
   std::size_t droppedCount() const
   {
     const std::lock_guard<std::mutex> lock(state_->mutex);
@@ -190,20 +198,24 @@ private:
     {}
 
     // Required tasks are dropped rarely and mean lost work, so they are logged, throttled.
-    void logRequiredOverflow(bool required_dropped)
+    // Logging must never escape post() or close() or leave draining set.
+    void logRequiredOverflow(bool required_dropped) noexcept
     {
-      if (!required_dropped) {
-        return;
+      try {
+        if (!required_dropped) {
+          return;
+        }
+        const std::size_t folded = overflow_throttle.record();
+        if (folded == 0U) {
+          return;
+        }
+        LogEvent(rclcpp::get_logger("livekit_ros2_bridge.serial_worker"), "blocking_call_dropped")
+          .fieldOr("label", label)
+          .field("reason", "queue_overflow")
+          .field("count", folded)
+          .warn();
+      } catch (...) {
       }
-      const std::size_t folded = overflow_throttle.record();
-      if (folded == 0U) {
-        return;
-      }
-      LogEvent(rclcpp::get_logger("livekit_ros2_bridge.serial_worker"), "blocking_call_dropped")
-        .fieldOr("label", label)
-        .field("reason", "queue_overflow")
-        .field("count", folded)
-        .warn();
     }
 
     const std::string label;
