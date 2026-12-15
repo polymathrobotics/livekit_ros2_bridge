@@ -380,6 +380,40 @@ TEST_F(AudioTrackPublisherQueueTest, DropsDuringTheFirstPublishAreNotWarnedAbout
   EXPECT_EQ(logs.countLines(RCUTILS_LOG_SEVERITY_WARN, {"event=audio_stream_frames_dropped"}), 1U);
 }
 
+// A throwing capture_frame (the sink is backpressured) costs only that frame. It is a drop, not a
+// pipeline failure, so nothing is restarted and later frames are still captured.
+TEST_F(AudioTrackPublisherQueueTest, AFailingCaptureDropsTheFrameLogsItAndKeepsCapturing)
+{
+  test_support::ScopedLogCapture logs;
+  const auto connection = makeConnection(FakeSpawnMode::Thread);
+  TrackPublisher::Seams seams;
+  seams.capture_frame = [captured = captured_](livekit::AudioSource &, const livekit::AudioFrame & frame) {
+    const int marker = frame.data().front();
+    {
+      const std::lock_guard<std::mutex> lock(captured->mutex);
+      captured->markers.push_back(marker);
+    }
+    if (marker == 1) {
+      throw std::runtime_error("sink backpressured");
+    }
+  };
+  TrackPublisher publisher(
+    *connection,
+    makeSpec("other_audio:capture_failure", "lkros.audio.other.capture_failure"),
+    TrackPublisher::kDefaultPublishRetryInterval,
+    std::move(seams));
+
+  EXPECT_NO_THROW(publisher.submitFrame(makeMarkedFrame(1)));
+  ASSERT_TRUE(connection->blockingCalls()->waitIdle(test_support::Gate::kDefaultWait));
+  EXPECT_NO_THROW(publisher.submitFrame(makeMarkedFrame(2)));
+  ASSERT_TRUE(connection->blockingCalls()->waitIdle(test_support::Gate::kDefaultWait));
+
+  EXPECT_EQ(logs.countLines({"event=audio_stream_capture_failed_drop", "sink backpressured"}), 1U);
+  EXPECT_EQ(logs.countLines({"event=audio_stream_capture_failed "}), 0U);
+  const std::lock_guard<std::mutex> lock(captured_->mutex);
+  EXPECT_EQ(captured_->markers, (std::vector<int>{1, 2}));
+}
+
 // The runner refuses at its cap. These publishers have no stream attached, so they say what the
 // publisher does when a call is refused, not how a stream wires it.
 class RefusedSdkCallAudioTrackPublisherTest : public AudioTrackPublisherQueueTest

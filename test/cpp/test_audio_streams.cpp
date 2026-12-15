@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -500,6 +501,30 @@ TEST_F(StuckAudioSdkTest, CloseReturnsWhileCaptureIsStuckAndUnpublishesOnce)
   ASSERT_TRUE(waitForQuiescence());
   EXPECT_EQ(connection_->state->published_audio_track_names, (std::vector<std::string>{kTrackName}));
   EXPECT_EQ(connection_->state->unpublished_audio_track_names, (std::vector<std::string>{kTrackName}));
+}
+
+// A throwing capture_frame is a dropped frame, not a pipeline failure: the stream keeps running and
+// is never restarted, however many frames fail.
+TEST_F(StuckAudioSdkTest, AFailingCaptureDoesNotRestartThePipeline)
+{
+  using test_support::ControlledStartElement;
+  ControlledStartElement::registerFactory();
+  ControlledStartElement::setMode(ControlledStartElement::Mode::Normal);
+  const ScopeExit restore_mode([]() { ControlledStartElement::setMode(ControlledStartElement::Mode::Normal); });
+  const auto failed_captures = std::make_shared<std::atomic<int>>(0);
+  seams_.capture_frame = [failed_captures](livekit::AudioSource &, const livekit::AudioFrame &) {
+    ++*failed_captures;
+    throw std::runtime_error("sink backpressured");
+  };
+  const std::size_t attempts_before = ControlledStartElement::startAttempts();
+
+  startPublisher(std::string(kSineSource) + " ! audio/x-raw,rate=48000 ! lkroscontrolledstart");
+  constexpr int kFailedCaptures = 3;
+  ASSERT_TRUE(test_support::waitUntil([&]() { return failed_captures->load() >= kFailedCaptures; }, kHangTimeout))
+    << "captures seen: " << failed_captures->load();
+
+  EXPECT_EQ(startAttemptsSince(attempts_before), 1U);
+  EXPECT_TRUE(closesWithin(std::move(publisher_))) << "close() did not return.";
 }
 
 enum class StuckCall
