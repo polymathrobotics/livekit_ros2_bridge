@@ -310,7 +310,7 @@ LiveKit exposes client identity through `caller_identity` on RPCs and `requester
 - `session_id` MUST be included only when the heartbeat carried a non-blank `session_id`.
 - `lease_expires_in_ms` MUST be included on every non-empty status packet.
 - `lease_expires_in_ms` MUST be treated as approximate; the bridge computes it at serialization time.
-- When status packets back up, for example while the server is slow or unreachable, the bridge keeps only the newest unsent status per requester identity and `session_id` and drops the older ones. Order within one requester session is preserved, and no status is sent once the bridge begins shutting down.
+- When status packets back up, for example while the server is slow or unreachable, the bridge keeps only the newest unsent status per requester identity and `session_id` and drops the older ones. Order within one requester session is preserved. When the bridge begins shutting down, queued and later status reports are dropped; a send already in flight may finish.
 - The bridge MUST publish no status packet when the heartbeat produced an empty `subscriptions` array.
 
 ### Entry Requirements
@@ -524,7 +524,7 @@ Frames arrive at 10 ms cadence, 48 kHz mono int16 PCM. The bridge reads the firs
 - The stream MUST be targeted to exactly the requesting client identity; existing subscribers MUST NOT receive it.
 - The subscribe access policy applies exactly as for live delivery; the requesting identity's `access.rules.subscribe.*` is re-checked on every call.
 - The byte-stream dispatch is non-blocking: the bridge hands the cached bytes to an asynchronous sender and reports `"sent"` at that point (see [`ros2.topic.echo.once`](#rpc-ros2topicechoonce)). A transfer failure that occurs after the handoff is logged by the bridge but does not change the already-returned `"sent"` result.
-- If more than 8 byte-stream sends are already outstanding, or the bridge's limit on blocking SDK calls is reached, the bridge does not send and reports `"none"`.
+- If 8 byte-stream sends are already outstanding, or the bridge's limit on blocking SDK calls is reached, the bridge does not send and reports `"none"`.
 
 ### Notes
 

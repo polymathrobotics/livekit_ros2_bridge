@@ -79,13 +79,14 @@ Some blocking work is unchanged in this release:
 - a `captureFrame` call that never returns wedges only that publisher's worker, which drops frames until the track is unpublished when its lease expires
 - a key frame request can wait inside a user-supplied GStreamer element
 - setting a device-backed GStreamer source to `PLAYING` still runs on the executor while the subscription is created
-- RPC method registration, `stop()` and `connect()` on the connection, and the audio-output reader threads still call the SDK as before
+- tearing down a device-backed GStreamer source with `set_state(NULL)` during pipeline stop or close can still block the executor
+- RPC method registration and unregistration (unregistration runs during shutdown), `stop()` and `connect()` on the connection, and the audio-output reader threads still call the SDK as before
 - `livekit::shutdown()` can run while abandoned calls are still inside the SDK
 
 Limits, which are not configurable:
 
-- at most 48 calls run at once; a call refused at that limit is dropped, never run inline
-- unpublish and teardown calls may use 16 more, and an unpublish refused even then is not retried
+- at most 48 Droppable calls run at once; a call refused at that limit is dropped, never run inline
+- unpublish and teardown calls are Required and may use 16 more slots above that limit (64 total); an unpublish refused even then is not retried
 - at most 8 `lkros.echo.once` byte-stream sends are outstanding at a time
 
 Behavior to expect:
@@ -95,7 +96,7 @@ Behavior to expect:
 - if the SDK is slow, raw video keeps only the newest frame and drops the rest
 - if encoded (`pre_encoded`) video queues up beyond 30 frames, the overflow is a discontinuity: the stream waits for the next key frame
 - a video publish or capture failure restarts the pipeline one frame later
-- `lkros.echo.once` returns `none` when more than 8 sends are outstanding or the limit above is reached
+- `lkros.echo.once` returns `none` when 8 sends are already outstanding or the call limit above is reached
 - shutdown can take up to about 1 s longer while calls finish; if calls are still stuck, the bridge logs `blocking_calls_abandoned` and keeps the connection alive for the rest of the process instead of freeing it
 
 Related log events:
