@@ -131,15 +131,11 @@ TEST_F(BlockingCallRunnerTest, CloseMakesLaterRunsRefuseButLeavesQueuedJobsAlone
   auto ran = std::make_shared<std::atomic<bool>>(false);
   ASSERT_TRUE(runner.run("before_close", [ran](BlockingCallRunner::Lease &) { ran->store(true); }));
 
-  EXPECT_FALSE(runner.isClosed());
-
   runner.close();
   runner.close();
 
-  EXPECT_TRUE(runner.isClosed());
   EXPECT_FALSE(runner.run("after_close", [](BlockingCallRunner::Lease &) {}));
   EXPECT_FALSE(runner.run("required_after_close", [](BlockingCallRunner::Lease &) {}, Priority::Required));
-  EXPECT_TRUE(runner.isClosed());
   EXPECT_EQ(runner.aliveCount(), 1U);
   queue->runAll();
   EXPECT_TRUE(ran->load());
@@ -409,7 +405,7 @@ TEST_F(BlockingCallRunnerTest, RetireUnlessIdleClosesTheRunnerAndOnlyRetiresTheO
   test_support::retireUnlessIdle(runner, std::move(idle_owner), milliseconds(0));
 
   EXPECT_TRUE(weak_idle_owner.expired());
-  EXPECT_TRUE(runner->isClosed());
+  EXPECT_FALSE(runner->run("late", [](BlockingCallRunner::Lease &) {}));
 
   auto busy_runner = std::make_shared<BlockingCallRunner>(BlockingCallRunner::Options{}, queue->spawn());
   ASSERT_TRUE(busy_runner->run("held", [](BlockingCallRunner::Lease &) {}));
@@ -419,7 +415,6 @@ TEST_F(BlockingCallRunnerTest, RetireUnlessIdleClosesTheRunnerAndOnlyRetiresTheO
   test_support::retireUnlessIdle(busy_runner, std::move(busy_owner), milliseconds(0));
 
   EXPECT_FALSE(weak_busy_owner.expired());
-  EXPECT_TRUE(busy_runner->isClosed());
   EXPECT_FALSE(busy_runner->run("late", [](BlockingCallRunner::Lease &) {}));
   queue->runAll();
 }

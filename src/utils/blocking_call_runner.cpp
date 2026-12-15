@@ -38,23 +38,6 @@ namespace
 
 const auto kLogger = rclcpp::get_logger("livekit_ros2_bridge.blocking_call_runner");
 
-enum class RefusalReason
-{
-  kCap,
-  kSpawnFailed
-};
-
-std::string_view refusalReasonName(RefusalReason reason)
-{
-  switch (reason) {
-    case RefusalReason::kCap:
-      return "cap";
-    case RefusalReason::kSpawnFailed:
-      return "spawn_failed";
-  }
-  return "unknown";
-}
-
 }  // namespace
 
 struct BlockingCallRunner::State
@@ -132,7 +115,8 @@ struct BlockingCallRunner::State
       .warn();
   }
 
-  void warnDropped(const std::string & label, RefusalReason reason, const Summary & summary, Clock::time_point current)
+  void warnDropped(
+    const std::string & label, std::string_view reason, const Summary & summary, Clock::time_point current)
   {
     const std::size_t folded = dropped_throttle.record(current);
     if (folded == 0U) {
@@ -140,7 +124,7 @@ struct BlockingCallRunner::State
     }
     LogEvent(kLogger, "blocking_call_dropped")
       .fieldOr("label", label)
-      .field("reason", refusalReasonName(reason))
+      .field("reason", reason)
       .field("alive", summary.alive)
       .fieldOr("oldest_label", summary.oldest_label)
       .field("oldest_age_ms", summary.oldest_age.count())
@@ -149,7 +133,7 @@ struct BlockingCallRunner::State
   }
 
   // Logs the refusal and returns false, so run() can end with it; logging problems are swallowed.
-  bool refuse(const std::string & label, RefusalReason reason, Clock::time_point current)
+  bool refuse(const std::string & label, std::string_view reason, Clock::time_point current)
   {
     try {
       Summary summary;
@@ -273,7 +257,7 @@ bool BlockingCallRunner::run(std::string label, std::function<void(Lease &)> job
   }
 
   if (at_cap) {
-    return state->refuse(label, RefusalReason::kCap, current);
+    return state->refuse(label, "cap", current);
   }
 
   // The lease owns the ledger slot from here on, so anything thrown below frees it.
@@ -305,7 +289,7 @@ bool BlockingCallRunner::run(std::string label, std::function<void(Lease &)> job
 
   lease.reset();
   state->removeEntry(id);
-  return state->refuse(label, RefusalReason::kSpawnFailed, current);
+  return state->refuse(label, "spawn_failed", current);
 }
 
 std::size_t BlockingCallRunner::aliveCount() const
@@ -324,12 +308,6 @@ void BlockingCallRunner::close()
 {
   const std::lock_guard<std::mutex> lock(state_->mutex);
   state_->closed = true;
-}
-
-bool BlockingCallRunner::isClosed() const
-{
-  const std::lock_guard<std::mutex> lock(state_->mutex);
-  return state_->closed;
 }
 
 void BlockingCallRunner::reportStuck()

@@ -106,8 +106,6 @@ public:
   // interrupted.
   void close();
 
-  bool isClosed() const;
-
   // Logs the throttled outstanding-calls warning if the alive count or a stuck job calls for it.
   void reportStuck();
 

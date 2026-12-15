@@ -71,19 +71,16 @@ public:
   bool post(Task task, BlockingCallRunner::Priority priority)
   {
     std::vector<Task> discarded;
-    std::size_t required_dropped_by_overflow = 0U;
+    bool required_dropped_by_overflow = false;
     bool start_drain = false;
     {
       const std::lock_guard<std::mutex> lock(state_->mutex);
-      if (state_->closed || runner_ == nullptr) {
-        discarded.push_back(std::move(task));
+      if (state_->closed) {
         return false;
       }
       state_->queue.push_back(Entry{std::move(task), priority});
-      while (state_->queue.size() > state_->capacity) {
-        if (dropOneLocked(*state_, discarded)) {
-          ++required_dropped_by_overflow;
-        }
+      if (state_->queue.size() > state_->capacity) {
+        required_dropped_by_overflow = dropOneLocked(*state_, discarded);
       }
       start_drain = !state_->draining;
       state_->draining = true;
@@ -193,19 +190,20 @@ private:
     {}
 
     // Required tasks are dropped rarely and mean lost work, so they are logged, throttled.
-    void logRequiredOverflow(std::size_t dropped_now)
+    void logRequiredOverflow(bool required_dropped)
     {
-      for (std::size_t index = 0U; index < dropped_now; ++index) {
-        const std::size_t folded = overflow_throttle.record();
-        if (folded == 0U) {
-          continue;
-        }
-        LogEvent(rclcpp::get_logger("livekit_ros2_bridge.serial_worker"), "blocking_call_dropped")
-          .fieldOr("label", label)
-          .field("reason", "queue_overflow")
-          .field("count", folded)
-          .warn();
+      if (!required_dropped) {
+        return;
       }
+      const std::size_t folded = overflow_throttle.record();
+      if (folded == 0U) {
+        return;
+      }
+      LogEvent(rclcpp::get_logger("livekit_ros2_bridge.serial_worker"), "blocking_call_dropped")
+        .fieldOr("label", label)
+        .field("reason", "queue_overflow")
+        .field("count", folded)
+        .warn();
     }
 
     const std::string label;

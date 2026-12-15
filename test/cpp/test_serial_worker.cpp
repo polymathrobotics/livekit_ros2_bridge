@@ -205,7 +205,11 @@ TEST_F(SerialWorkerTest, CloseReturnsWhileATaskRunsAndDropsWhatIsQueued)
   EXPECT_TRUE(returned);
   EXPECT_EQ(worker->queuedCount(), 0U);
   EXPECT_EQ(worker->droppedCount(), 1U);
-  EXPECT_FALSE(worker->post([recorder]() { recorder->add(2); }));
+  auto late_token = std::make_shared<int>(0);
+  std::weak_ptr<int> weak_late_token = late_token;
+  EXPECT_FALSE(worker->post([recorder, late_token]() { recorder->add(2); }));
+  late_token.reset();
+  EXPECT_TRUE(weak_late_token.expired());
   hold.open();
   EXPECT_TRUE(runner->waitIdle(Gate::kDefaultWait));
   EXPECT_TRUE(recorder->values().empty());

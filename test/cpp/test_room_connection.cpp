@@ -79,7 +79,7 @@ class QueuedBlockingCallTest : public test_support::ZombieSafeFixture
 protected:
   static constexpr std::chrono::milliseconds kReturnsWithin = test_support::Gate::kDefaultWait;
   static constexpr const char * kRunnerRefusedMessage =
-    "Blocking SDK call was refused: too many outstanding or the thread could not start.";
+    "Blocking SDK call was refused: the runner is closed, too many are outstanding, or the thread could not start.";
 
   static utils::BlockingCallRunner::Options singleSlotOptions()
   {
@@ -168,6 +168,21 @@ TEST_F(QueuedBlockingCallTest, SubscribeReturnsFalseWhenTheRunnerRefusesTheJob)
   occupyRunner(connection);
   auto ran = std::make_shared<std::atomic<bool>>(false);
   const auto pending = std::make_shared<PendingRemoteSubscribes>();
+
+  const bool queued = queueRemoteTrackSubscribe(
+    *connection->blockingCalls(), pending, "participant-1", "TR_a", [ran]() { ran->store(true); });
+
+  EXPECT_FALSE(queued);
+  EXPECT_FALSE(ran->load());
+  EXPECT_FALSE(pending->contains("TR_a"));
+}
+
+TEST_F(QueuedBlockingCallTest, SubscribeOnAClosedRunnerReturnsFalseAndReleasesItsSid)
+{
+  const auto connection = makeConnection();
+  connection->blockingCalls()->close();
+  const auto pending = std::make_shared<PendingRemoteSubscribes>();
+  auto ran = std::make_shared<std::atomic<bool>>(false);
 
   const bool queued = queueRemoteTrackSubscribe(
     *connection->blockingCalls(), pending, "participant-1", "TR_a", [ran]() { ran->store(true); });
@@ -305,13 +320,13 @@ TEST_F(QueuedBlockingCallTest, ByteStreamSendDiscardedUnrunReleasesItsSlot)
   EXPECT_EQ(counter->load(), 0U);
 }
 
-TEST_F(QueuedBlockingCallTest, ByteStreamSendThrowsNamingTheClosedRunner)
+TEST_F(QueuedBlockingCallTest, ByteStreamSendOnAClosedRunnerThrowsAndReleasesItsSlot)
 {
   const auto connection = makeConnection();
   connection->blockingCalls()->close();
   const auto counter = std::make_shared<ByteStreamSendCounter>(0U);
 
-  EXPECT_EQ(refusalMessage(connection, counter), "Blocking SDK calls are closed.");
+  EXPECT_EQ(refusalMessage(connection, counter), kRunnerRefusedMessage);
   EXPECT_EQ(counter->load(), 0U);
 }
 

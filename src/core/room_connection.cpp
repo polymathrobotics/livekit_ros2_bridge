@@ -14,7 +14,6 @@
 
 #include "core/room_connection.hpp"
 
-#include <atomic>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -1151,52 +1150,6 @@ private:
 
 }  // namespace
 
-namespace
-{
-
-// Runs `release` once: on release() or when the last copy is destroyed, whichever comes first. A job
-// holds a copy, so the slot is freed whether the job finishes, throws or is discarded unrun.
-class ReleaseOnce
-{
-public:
-  explicit ReleaseOnce(std::function<void()> release)
-  : state_(std::make_shared<State>(std::move(release)))
-  {}
-
-  void release() const
-  {
-    state_->run();
-  }
-
-private:
-  struct State
-  {
-    explicit State(std::function<void()> action_in)
-    : action(std::move(action_in))
-    {}
-
-    ~State()
-    {
-      run();
-    }
-
-    void run()
-    {
-      if (released.exchange(true)) {
-        return;
-      }
-      action();
-    }
-
-    const std::function<void()> action;
-    std::atomic<bool> released{false};
-  };
-
-  std::shared_ptr<State> state_;
-};
-
-}  // namespace
-
 void queueByteStreamSend(
   utils::BlockingCallRunner & runner,
   const std::shared_ptr<ByteStreamSendCounter> & outstanding,
@@ -1207,17 +1160,15 @@ void queueByteStreamSend(
     throw std::runtime_error("Too many byte-stream sends outstanding.");
   }
 
-  const ReleaseOnce slot([outstanding]() { outstanding->fetch_sub(1U); });
+  // The last copy frees the slot, whether the job finishes, throws, is refused or is discarded unrun.
+  const std::shared_ptr<void> slot(nullptr, [outstanding](void *) { outstanding->fetch_sub(1U); });
   const bool queued =
     runner.run("byte_stream_send", [slot, write = std::move(write)](utils::BlockingCallRunner::Lease &) { write(); });
   if (queued) {
     return;
   }
-  slot.release();
-  if (runner.isClosed()) {
-    throw std::runtime_error("Blocking SDK calls are closed.");
-  }
-  throw std::runtime_error("Blocking SDK call was refused: too many outstanding or the thread could not start.");
+  throw std::runtime_error(
+    "Blocking SDK call was refused: the runner is closed, too many are outstanding, or the thread could not start.");
 }
 
 bool PendingRemoteSubscribes::contains(const std::string & track_sid) const
@@ -1250,8 +1201,8 @@ bool queueRemoteTrackSubscribe(
   }
 
   // Not under the pending lock: an inline spawn runs the job, and its release, before run() returns.
-  const ReleaseOnce entry([pending, track_sid]() { pending->remove(track_sid); });
-  const bool queued = runner.run(
+  const std::shared_ptr<void> entry(nullptr, [pending, track_sid](void *) { pending->remove(track_sid); });
+  return runner.run(
     "remote_track_subscribe",
     [entry, participant_identity, track_sid, subscribe = std::move(subscribe)](utils::BlockingCallRunner::Lease &) {
       try {
@@ -1264,10 +1215,6 @@ bool queueRemoteTrackSubscribe(
           .warn();
       }
     });
-  if (!queued) {
-    entry.release();
-  }
-  return queued;
 }
 
 std::unique_ptr<RoomConnection> createRoomConnection()
