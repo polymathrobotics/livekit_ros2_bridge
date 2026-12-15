@@ -70,6 +70,16 @@ The status is named `livekit_ros2_bridge: connection` and carries a `connection_
 
 Each change also logs a `connection_state_changed` event with the new `state`.
 
+#### Blocking SDK calls
+
+The bridge runs calls into the LiveKit SDK that can block, such as publishing, unpublishing and sending, on worker threads, so a slow or unreachable server does not stall ROS callbacks or `/diagnostics`. These calls are capped, and a call that never returns is left behind rather than waited for. Related log events:
+
+- `blocking_calls_outstanding`: 16 or more calls are running, or one has made no progress for 5 s; carries `alive`, `stuck` and the oldest call (at most every 5 s)
+- `blocking_call_dropped`: a call was refused at the cap and not run, for example a frame or an echo-once send (at most every 5 s)
+- `blocking_call_failed`: a call threw an error nothing else handled
+- `blocking_calls_abandoned`: shutdown waited 1 s and left `count` calls running
+- `status_send_dropped`: an `lkros.status` packet was not sent because the cap was reached (at most every 5 s); while a send to one client is still running, only its newest pending packet is kept
+
 ### Service calls
 
 | Parameter | Default | Allowed values | Notes |
@@ -215,6 +225,7 @@ Notes:
 
 - `auto` leaves the LiveKit SDK default (off) in place
 - per-source `publish.*` values override these globals; `-1` (bitrate) or `""` (dtx/red) inherit the global
+- if the SDK is slow to take audio, the bridge drops the oldest queued frames and logs `audio_stream_frames_dropped` with a `count` (at most every 5 s)
 
 #### Other audio sources
 
@@ -260,6 +271,7 @@ Behavior notes:
 - a non-empty `audio.out.sink` enables the feature and advertises `audio.out`, with the `track_name` to publish, through the [`lkros.capability`](protocol.md#rpc-lkroscapability) RPC, so clients can tell whether a bridge plays audio output
 - the bridge connects with auto-subscribe disabled and subscribes only to the fixed-name audio output track (`lkros.audio.out`); other published media is never received
 - the bridge performs no identity checks on the audio output publisher; who may publish is enforced by the application layer
+- subscribing to the output track is a blocking SDK request that runs on a worker thread; a failure is logged as `remote_track_subscribe_failed`
 - the playback pipeline is `appsrc ! audioconvert ! audioresample ! <audio.out.sink>`; appsrc is the only bridge-owned buffer and holds at most 200 ms, dropping the oldest audio beyond that, so an output that falls behind skips instead of building up delay; the fragment is inserted verbatim after those bridge-owned stages
 - `audio.out.sink` must not define `appsrc` or `appsink`; the bridge owns those endpoints
 - playback is paced by arrival: the bridge sets `sync=false` on every sink in the fragment, overriding the fragment's own setting, so outputs that buffer more than they declare (e.g. `alsasink` through the ALSA pulse plugin) still play

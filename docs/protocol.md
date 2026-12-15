@@ -409,6 +409,8 @@ Non-video ROS topics are delivered on a LiveKit data track.
 - `delivery.content_type` MUST be `application/x-ros-cdr`.
 - `delivery.interval_ms` MUST always be present for data deliveries, including `0`.
 - Bytes on the data track MUST be raw serialized CDR, not nested JSON.
+- For a data subscription whose track does not exist yet, the bridge MAY hold the status packet for up to about 3 seconds while the track is created. If it still does not exist, the entry is sent with an empty `delivery.track_name` and no `qos`, and a later heartbeat reports the name once the track exists.
+- Unpublishing a data track is asynchronous: the track may remain published briefly after the last lease ends.
 
 ### Video-Track Delivery
 

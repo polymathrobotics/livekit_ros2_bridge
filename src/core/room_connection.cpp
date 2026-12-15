@@ -467,18 +467,10 @@ public:
       return true;
     }
 
-    // setSubscribed() is a blocking FFI request; never hold mutex_ across it.
-    try {
-      publication->setSubscribed(true);
-    } catch (const std::exception & exception) {
-      LogEvent(kLogger, "remote_track_subscribe_failed")
-        .fieldOr("participant_identity", participant_identity)
-        .fieldOr("track_sid", track_sid)
-        .fieldQuoted("error", exception.what())
-        .warn();
-      return false;
-    }
-    return true;
+    // setSubscribed() is a blocking FFI request: it runs as a job that holds only the publication,
+    // never mutex_ or this.
+    return queueRemoteTrackSubscribe(
+      *blocking_calls_, participant_identity, track_sid, [publication]() { publication->setSubscribed(true); });
   }
 
   std::vector<RoomConnection::RemoteTrackSnapshotEntry> remoteTrackSnapshot() override
@@ -513,7 +505,7 @@ public:
     const std::string & destination_identity) override
   {
     // Defend the interface: callers dispatch only when a cached value exists, so a null buffer is a
-    // caller bug. Reject it before spawning a thread, and as an invalid argument (not a silent skip)
+    // caller bug. Reject it before queueing a job, and as an invalid argument (not a silent skip)
     // so the caller can't mistake "nothing sent" for a successful send.
     if (payload == nullptr) {
       throw std::invalid_argument("Byte-stream payload is required.");
@@ -524,56 +516,45 @@ public:
       throw std::runtime_error(kLocalParticipantUnavailable);
     }
 
-    // STOPGAP — converge with the broader uncancellable-blocking-.get() sweep.
-    //
-    // livekit::ByteStreamWriter::write() sends each chunk through an uncancellable blocking SDK
-    // call. On robot networks these block far more often than the SDK surface suggests, and a
-    // stalled client can hang it indefinitely. Running write()/close() on the ROS executor or a
-    // LiveKit callback thread would therefore freeze live data relay, heartbeats, and every other
-    // ROS callback. So the whole construct + write() + close() runs on a *detached, sacrificial*
-    // thread that holds a strong reference to the room (keeping the local participant alive for the
-    // transfer). A hung client wedges a sacrificial thread instead of a load-bearing one.
-    //
-    // This is a deliberately localized fix; it must merge into the systemic blocking-call sweep so
-    // both land on one policy. Do not move write()/close() back onto a caller thread.
-    std::thread([room = ref.room, topic, name, content_type, payload, destination_identity]() {
-      // One backstop for the whole body: the ByteStreamWriter constructor, the write, and both
-      // close() calls are uncancellable FFI that throw (per the SDK header) on transfer errors and
-      // teardown races. An exception escaping a detached thread calls std::terminate() and aborts
-      // the process, so — like RosExecutorQueue::drain() — nothing is allowed past this boundary,
-      // and every failure is logged here exactly once.
-      try {
-        auto participant = lockedLocalParticipant(room);
-        if (participant == nullptr) {
-          LogEvent(kLogger, "byte_stream_send_skipped")
-            .field("topic", topic)
-            .field("reason", "local_participant_unavailable")
-            .warn();
-          return;
-        }
-
-        livekit::ByteStreamWriter writer(
-          *participant, name, topic, {}, "", payload->size(), content_type, {destination_identity});
+    // write()/close() are uncancellable blocking calls, so they run as a runner job that holds a strong
+    // reference to the room (keeping the local participant alive) and never the connection.
+    queueByteStreamSend(
+      *blocking_calls_, [room = ref.room, topic, name, content_type, payload, destination_identity]() {
+        // One backstop for the whole body: the writer constructor, write and both close() calls are
+        // uncancellable FFI that throw on transfer errors and teardown races. Every failure is
+        // logged here exactly once.
         try {
-          writer.write(*payload);
-          writer.close();
-        } catch (...) {
-          // The writer does not close on destruction; an unterminated stream leaves the remote
-          // reader waiting forever, so close with a reason before letting the boundary below log it.
-          try {
-            writer.close("send failed");
-          } catch (...) {
+          auto participant = lockedLocalParticipant(room);
+          if (participant == nullptr) {
+            LogEvent(kLogger, "byte_stream_send_skipped")
+              .field("topic", topic)
+              .field("reason", "local_participant_unavailable")
+              .warn();
+            return;
           }
-          throw;
+
+          livekit::ByteStreamWriter writer(
+            *participant, name, topic, {}, "", payload->size(), content_type, {destination_identity});
+          try {
+            writer.write(*payload);
+            writer.close();
+          } catch (...) {
+            // The writer does not close on destruction; an unterminated stream leaves the remote
+            // reader waiting forever, so close with a reason before letting the boundary below log it.
+            try {
+              writer.close("send failed");
+            } catch (...) {
+            }
+            throw;
+          }
+        } catch (...) {
+          LogEvent(kLogger, "byte_stream_send_failed")
+            .field("topic", topic)
+            .field("destination_identity", destination_identity)
+            .fieldException("error", std::current_exception())
+            .warn();
         }
-      } catch (...) {
-        LogEvent(kLogger, "byte_stream_send_failed")
-          .field("topic", topic)
-          .field("destination_identity", destination_identity)
-          .fieldException("error", std::current_exception())
-          .warn();
-      }
-    }).detach();
+      });
   }
 
 private:
@@ -1159,6 +1140,36 @@ private:
 };
 
 }  // namespace
+
+void queueByteStreamSend(utils::BlockingCallRunner & runner, std::function<void()> write)
+{
+  const bool queued =
+    runner.run("byte_stream_send", [write = std::move(write)](utils::BlockingCallRunner::Lease &) { write(); });
+  if (!queued) {
+    throw std::runtime_error("Too many blocking SDK calls outstanding.");
+  }
+}
+
+bool queueRemoteTrackSubscribe(
+  utils::BlockingCallRunner & runner,
+  const std::string & participant_identity,
+  const std::string & track_sid,
+  std::function<void()> subscribe)
+{
+  return runner.run(
+    "remote_track_subscribe",
+    [participant_identity, track_sid, subscribe = std::move(subscribe)](utils::BlockingCallRunner::Lease &) {
+      try {
+        subscribe();
+      } catch (...) {
+        LogEvent(kLogger, "remote_track_subscribe_failed")
+          .fieldOr("participant_identity", participant_identity)
+          .fieldOr("track_sid", track_sid)
+          .fieldException("error", std::current_exception())
+          .warn();
+      }
+    });
+}
 
 std::unique_ptr<RoomConnection> createRoomConnection()
 {

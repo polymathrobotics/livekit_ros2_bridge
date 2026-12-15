@@ -37,15 +37,18 @@
 #include "rclcpp/serialization.hpp"
 #include "sensor_msgs/msg/battery_state.hpp"
 #include "sensor_msgs/msg/image.hpp"
+#include "support/detached_task.hpp"
 #include "support/fake_room_connection.hpp"
 #include "support/ros_test_support.hpp"
 #include "support/scoped_log_capture.hpp"
+#include "support/zombie_test_support.hpp"
 
 namespace livekit_ros2_bridge
 {
 
 namespace
 {
+using test_support::Gate;
 using test_support::ScopedRclcppInit;
 using test_support::spinUntil;
 using test_support::waitForTopicType;
@@ -197,6 +200,19 @@ RuntimeHarness makeRuntimeHarness(const rclcpp::NodeOptions & options, Configure
 RuntimeHarness makeRuntimeHarness(const rclcpp::NodeOptions & options)
 {
   return makeRuntimeHarness(options, [](FakeRoomConnection &) {});
+}
+
+// The runtime shares ownership of `connection`, so a test can watch whether it outlives the runtime.
+RuntimeHarness makeRuntimeHarnessSharing(
+  const rclcpp::NodeOptions & options, std::shared_ptr<FakeRoomConnection> connection)
+{
+  RuntimeHarness harness;
+  harness.node = std::make_shared<rclcpp::Node>(nextNodeName("runtime_test_node"), options);
+  harness.fake_room_connection = connection.get();
+  harness.state = connection->state;
+  RuntimeConfig config = loadRuntimeConfig(harness.node->get_node_parameters_interface());
+  harness.runtime = std::make_unique<Runtime>(*harness.node, std::move(connection), std::move(config));
+  return harness;
 }
 
 [[noreturn]] void runRuntimeScenario(
@@ -972,6 +988,103 @@ TEST_F(RuntimeTest, AudioOutputEnabledShutdownUnregistersRpcsBeforeRoomStop)
   harness.runtime.reset();
 
   expectRpcUnregistersBeforeStop(*harness.state);
+}
+
+// Shutdown with blocking SDK calls in flight. Gates are opened in TearDown. A retired connection is
+// parked in the graveyard for good by design, so these tests keep their fakes out of the fixture's
+// own connection and hand them to the runtime.
+class RuntimeBlockingCallsTest : public test_support::ZombieSafeFixture
+{
+protected:
+  static constexpr std::chrono::milliseconds kShutdownBound =
+    Runtime::kBlockingCallShutdownGrace + std::chrono::milliseconds(4000);
+
+  static void SetUpTestSuite()
+  {
+    rclcpp_init_.emplace();
+  }
+
+  static void TearDownTestSuite()
+  {
+    rclcpp_init_.reset();
+  }
+
+  // Destroys the runtime on another thread and reports whether that finished within the bound.
+  static bool destroysWithinBound(RuntimeHarness & harness)
+  {
+    std::shared_ptr<Runtime> runtime(std::move(harness.runtime));
+    return test_support::finishesWithin(kShutdownBound, [runtime = std::move(runtime)]() mutable { runtime.reset(); });
+  }
+
+private:
+  inline static std::optional<ScopedRclcppInit> rclcpp_init_;
+};
+
+TEST_F(RuntimeBlockingCallsTest, ShutdownRetiresTheConnectionWhileABlockingCallIsStillRunning)
+{
+  auto connection = std::make_shared<FakeRoomConnection>(FakeSpawnMode::Thread);
+  const std::weak_ptr<FakeRoomConnection> watched_connection = connection;
+  const auto state = connection->state;
+  const auto runner = connection->blockingCalls();
+  auto harness = makeRuntimeHarnessSharing(makeStaticTokenOptions(), std::move(connection));
+  const auto gate = makeGate();
+  ASSERT_TRUE(runner->run("held_call", [gate](utils::BlockingCallRunner::Lease &) { gate.pass(); }));
+  ASSERT_TRUE(gate.waitEntered());
+  const test_support::ScopedLogCapture log_capture;
+
+  ASSERT_TRUE(destroysWithinBound(harness));
+
+  EXPECT_TRUE(state->stopped);
+  EXPECT_FALSE(watched_connection.expired());
+  EXPECT_EQ(runner->aliveCount(), 1U);
+  EXPECT_EQ(log_capture.countLines({"event=blocking_calls_abandoned", "count=1"}), 1U);
+  EXPECT_FALSE(runner->run("late_call", [](utils::BlockingCallRunner::Lease &) {}));
+
+  gate.open();
+  EXPECT_TRUE(runner->waitIdle(Gate::kDefaultWait));
+}
+
+TEST_F(RuntimeBlockingCallsTest, ShutdownDestroysTheConnectionWhenNoBlockingCallIsAlive)
+{
+  auto connection = std::make_shared<FakeRoomConnection>(FakeSpawnMode::Thread);
+  const std::weak_ptr<FakeRoomConnection> watched_connection = connection;
+  const auto state = connection->state;
+  const auto runner = connection->blockingCalls();
+  auto harness = makeRuntimeHarnessSharing(makeStaticTokenOptions(), std::move(connection));
+  ASSERT_TRUE(runner->run("finished_call", [](utils::BlockingCallRunner::Lease &) {}));
+  ASSERT_TRUE(runner->waitIdle(Gate::kDefaultWait));
+  const test_support::ScopedLogCapture log_capture;
+
+  ASSERT_TRUE(destroysWithinBound(harness));
+
+  EXPECT_TRUE(state->stopped);
+  EXPECT_TRUE(watched_connection.expired());
+  EXPECT_EQ(log_capture.countLines({"event=blocking_calls_abandoned"}), 0U);
+}
+
+TEST_F(RuntimeBlockingCallsTest, DiagnosticsTimerReportsStuckBlockingCalls)
+{
+  const test_support::TestClock clock;
+  utils::BlockingCallRunner::Options options;
+  const auto connection = makeConnection(FakeSpawnMode::Thread, options, clock.now());
+  auto harness = makeRuntimeHarnessSharing(makeStaticTokenOptions(), connection);
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(harness.node);
+  const auto gate = makeGate();
+  ASSERT_TRUE(
+    connection->blockingCalls()->run("stuck_call", [gate](utils::BlockingCallRunner::Lease &) { gate.pass(); }));
+  ASSERT_TRUE(gate.waitEntered());
+  const test_support::ScopedLogCapture log_capture;
+  EXPECT_EQ(log_capture.countLines({"event=blocking_calls_outstanding"}), 0U);
+
+  clock.advance(options.stuck_after + std::chrono::seconds(1));
+
+  EXPECT_TRUE(spinUntil(executor, [&log_capture]() {
+    return log_capture.countLines({"event=blocking_calls_outstanding", "stuck=1", "oldest_label=stuck_call"}) > 0U;
+  }));
+
+  gate.open();
+  harness.runtime.reset();
 }
 
 }  // namespace livekit_ros2_bridge

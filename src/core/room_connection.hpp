@@ -151,8 +151,9 @@ public:
   // only from inside on_remote_tracks_ready or a remote-track callback; elsewhere they log and return
   // false or an empty snapshot.
 
-  // Requests media delivery for one already-published remote track by identity. A false return
-  // means the subscription request could not be issued; the subscriber may retry on a later event.
+  // Requests media delivery for one already-published remote track by identity. The blocking SDK
+  // request runs as a runner job: true means queued, and a later failure is only logged. False means
+  // it was not queued; the subscriber may retry on a later event.
   virtual bool subscribeRemoteTrack(const std::string & participant_identity, const std::string & track_sid) = 0;
 
   // Snapshots the remote participants' media-track publications currently in the room so a
@@ -173,11 +174,11 @@ public:
   // `topic` is the fixed stream topic (e.g. lkros.echo.once); `name` is the per-delivery label the
   // recipient reads to route the stream (e.g. the requested ROS topic). `payload` is a shared,
   // immutable buffer (typically aliased from the publisher's cached last message), so dispatch never
-  // copies the bytes. Non-blocking: the actual SDK write runs on a detached thread, so a slow/hung
+  // copies the bytes. Non-blocking: the SDK write runs as a blocking-call runner job, so a slow/hung
   // client never blocks the caller. See the implementation for the threading rationale.
-  // Each call spawns one detached sender; sends are not rate-limited, so callers are responsible for
-  // any throttling. Throws synchronously if the payload is null or the local participant is
-  // unavailable; a transfer failure after handoff is logged by the sender, not thrown.
+  // Sends are limited only by the runner's cap, so callers are responsible for any throttling.
+  // Throws synchronously if the payload is null, the local participant is unavailable, or the runner
+  // refuses the job; a transfer failure after handoff is logged by the sender, not thrown.
   virtual void sendByteStream(
     const std::string & topic,
     const std::string & name,
@@ -187,5 +188,17 @@ public:
 };
 
 std::unique_ptr<RoomConnection> createRoomConnection();
+
+// Shared by the SDK connection and the test fake so both queue blocking calls the same way.
+// Runs `write` as a droppable runner job; throws std::runtime_error when the runner refuses it.
+void queueByteStreamSend(utils::BlockingCallRunner & runner, std::function<void()> write);
+
+// Runs `subscribe` as a droppable runner job and logs its failure as remote_track_subscribe_failed.
+// Returns false when the runner refuses the job.
+bool queueRemoteTrackSubscribe(
+  utils::BlockingCallRunner & runner,
+  const std::string & participant_identity,
+  const std::string & track_sid,
+  std::function<void()> subscribe);
 
 }  // namespace livekit_ros2_bridge

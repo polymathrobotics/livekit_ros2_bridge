@@ -1782,6 +1782,28 @@ TEST_F(SubscriptionLeaseManagerEchoOnceTest, DispatchReturnsNoneWhenSendFailsSyn
   EXPECT_EQ(logs.fieldValues({"echo_once_send_failed"}, "count"), std::vector<std::string>{"1"});
 }
 
+TEST_F(SubscriptionLeaseManagerEchoOnceTest, DispatchReturnsNoneWhenTheRunnerRefusesTheSend)
+{
+  const std::string topic = "/battery/echo_once_runner_refusal";
+  rclcpp::QoS transient_local_qos(1);
+  transient_local_qos.transient_local();
+  auto publisher = node_->create_publisher<sensor_msgs::msg::BatteryState>(topic, transient_local_qos);
+  ASSERT_TRUE(waitForTopic<sensor_msgs::msg::BatteryState>(executor_, node_, topic));
+
+  auto manager = makeManager();
+  sendHeartbeatAndClear(manager, "requester-1", makeHeartbeat({makeTopicDemand(topic)}));
+  const auto message = makeBatteryState();
+  ASSERT_TRUE(publishUntil(executor_, publisher, message, [&]() { return !state_->pushed_data_track_frames.empty(); }));
+
+  // A closed runner refuses the send the same way a full one does: the dispatch throws.
+  fake_room_connection_->blockingCalls()->close();
+  test_support::ScopedLogCapture logs;
+  EXPECT_EQ(manager.dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "requester-1"), EchoOnceResult::None);
+
+  EXPECT_TRUE(state_->sent_byte_streams.empty());
+  EXPECT_EQ(logs.fieldValues({"echo_once_send_failed"}, "count"), std::vector<std::string>{"1"});
+}
+
 // Runs the fake's blocking calls on runner threads, so a gate can hold any of them.
 class SubscriptionLeaseManagerAsyncTest : public test_support::ZombieSafeFixture
 {

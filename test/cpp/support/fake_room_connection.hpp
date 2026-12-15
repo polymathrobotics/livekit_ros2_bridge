@@ -119,6 +119,8 @@ struct FakeRoomConnectionState
     try_push_data_track_handler;
   // Run outside the fake's lock after the call is recorded, so a test can hold the call there.
   std::function<void(const std::vector<std::uint8_t> & payload, const std::string & topic)> publish_data_hook;
+  // Run inside the byte-stream send job, before the stream is recorded, so a test can hold the write.
+  std::function<void(const std::string & name)> send_byte_stream_hook;
   std::function<void(const std::string & name)> publish_data_track_hook;
   std::function<void(const std::string & name)> unpublish_data_track_hook;
   std::function<void(const std::string & name)> publish_video_track_hook;
@@ -342,13 +344,27 @@ public:
     std::shared_ptr<const std::vector<std::uint8_t>> payload,
     const std::string & destination_identity) override
   {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (state->throw_on_send_byte_stream) {
-      throw std::runtime_error("simulated sendByteStream failure");
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (state->throw_on_send_byte_stream) {
+        throw std::runtime_error("simulated sendByteStream failure");
+      }
     }
-    state->event_log.push_back("send_byte_stream:" + topic);
-    state->sent_byte_streams.push_back(
-      {topic, name, content_type, payload ? *payload : std::vector<std::uint8_t>{}, destination_identity});
+    // Queued the way the SDK connection does it, so a refusal at the cap throws here too.
+    queueByteStreamSend(*blocking_calls_, [this, topic, name, content_type, payload, destination_identity]() {
+      std::function<void(const std::string & name)> hook;
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        hook = state->send_byte_stream_hook;
+      }
+      if (hook) {
+        hook(name);
+      }
+      std::lock_guard<std::mutex> lock(mutex_);
+      state->event_log.push_back("send_byte_stream:" + topic);
+      state->sent_byte_streams.push_back(
+        {topic, name, content_type, payload ? *payload : std::vector<std::uint8_t>{}, destination_identity});
+    });
   }
 
   void unpublishVideoTrack(const std::shared_ptr<livekit::LocalVideoTrack> & track) override
