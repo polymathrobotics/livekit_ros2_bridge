@@ -41,13 +41,15 @@ Don't change the version in `package.xml`; that happens in release PRs.
 Log through `LogEvent` (`src/utils/log_event.hpp`), not raw `RCLCPP_*` calls. A line is
 `event=<snake_case_name>` followed by `key=value` fields.
 
-- Free text such as errors and hints goes through `fieldQuoted`. Other strings are quoted
-  automatically when they contain a space, quote, backslash, `=` or control character.
-- `error` means the bridge couldn't do something it needs, `warn` a request it refused or a degraded
-  state it recovers from, `info` lifecycle and state changes, and `debug` diagnostic detail.
-- Warnings that can repeat use `EventThrottle`, which adds a `count` field.
-- Renaming or removing an event or field can break an alert someone wrote on it, so list it under
-  Changed in the release notes.
+- Free text such as errors and hints goes through `fieldQuoted` or `fieldOrQuoted`. Other strings
+  are quoted automatically when they need it; the header comment explains the rule.
+- Levels are a rule of thumb: `error` for a failure the bridge can't continue past, `warn` for a
+  refused request or a degraded state it recovers from, `info` for lifecycle and state changes, and
+  `debug` for diagnostic detail.
+- Events that can repeat use an `EventThrottle`: log only when `record()` returns non-zero, and add
+  that value as `count`.
+- If you rename or remove an event or field, say so in the PR description so it goes under Changed
+  in the release notes.
 
 ## Releasing
 
