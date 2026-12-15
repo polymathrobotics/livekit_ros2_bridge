@@ -45,6 +45,7 @@
 #include "support/ros_test_support.hpp"
 #include "support/scoped_log_capture.hpp"
 #include "support/video_pipeline_callbacks.hpp"
+#include "support/zombie_test_support.hpp"
 #include "utils/log_event.hpp"
 #include "utils/scope_exit.hpp"
 #include "video/gstreamer_pipeline.hpp"
@@ -711,6 +712,47 @@ const AccessUnit kH264ParameterSets = {
 const AccessUnit kH264IdrSlice = {0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x00};
 const AccessUnit kH264DeltaSlice = {0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x00};
 
+// Files that multifilesrc reads, one buffer each; removed on destruction.
+class AccessUnitFiles final
+{
+public:
+  AccessUnitFiles(const char * file_extension, const std::vector<AccessUnit> & access_units)
+  : path_prefix_(
+      (std::filesystem::temp_directory_path() / ("lkros_access_unit_" + std::to_string(::getpid()))).string())
+  , path_suffix_(std::string(".") + file_extension)
+  {
+    for (std::size_t index = 0U; index < access_units.size(); ++index) {
+      paths_.push_back(path_prefix_ + "_" + std::to_string(index) + path_suffix_);
+      std::ofstream file(paths_.back(), std::ios::binary);
+      file.write(
+        reinterpret_cast<const char *>(access_units[index].data()),
+        static_cast<std::streamsize>(access_units[index].size()));
+    }
+  }
+
+  ~AccessUnitFiles()
+  {
+    for (const std::filesystem::path & path : paths_) {
+      std::filesystem::remove(path);
+    }
+  }
+
+  AccessUnitFiles(const AccessUnitFiles &) = delete;
+  AccessUnitFiles & operator=(const AccessUnitFiles &) = delete;
+
+  // A source fragment that sends the files and then ends, so the stream keeps restarting it.
+  std::string sourceFragment(const char * caps) const
+  {
+    return "multifilesrc location=" + path_prefix_ + "_%d" + path_suffix_ + " caps=\"" + caps +
+           ",width=64,height=48\" ! " + test_support::ControlledStartElement::kFactoryName;
+  }
+
+private:
+  std::string path_prefix_;
+  std::string path_suffix_;
+  std::vector<std::filesystem::path> paths_;
+};
+
 // multifilesrc sends one buffer per file and ends at the first missing one; the stream then restarts it.
 void runPassthroughStreamOverAccessUnits(
   const char * file_extension, const char * caps, const std::vector<AccessUnit> & access_units)
@@ -718,25 +760,9 @@ void runPassthroughStreamOverAccessUnits(
   using test_support::ControlledStartElement;
   ControlledStartElement::registerFactory();
   ControlledStartElement::setMode(ControlledStartElement::Mode::Normal);
-  const std::string path_prefix =
-    (std::filesystem::temp_directory_path() / ("lkros_access_unit_" + std::to_string(::getpid()))).string();
-  const std::string path_suffix = std::string(".") + file_extension;
-  std::vector<std::filesystem::path> access_unit_paths;
-  for (std::size_t index = 0U; index < access_units.size(); ++index) {
-    access_unit_paths.push_back(path_prefix + "_" + std::to_string(index) + path_suffix);
-    std::ofstream file(access_unit_paths.back(), std::ios::binary);
-    file.write(
-      reinterpret_cast<const char *>(access_units[index].data()),
-      static_cast<std::streamsize>(access_units[index].size()));
-  }
-  const ScopeExit remove_access_units([&]() {
-    for (const std::filesystem::path & path : access_unit_paths) {
-      std::filesystem::remove(path);
-    }
-  });
-  const auto harness = std::make_shared<OtherStreamHarness>(makePassthroughSpec(
-    "multifilesrc location=" + path_prefix + "_%d" + path_suffix + " caps=\"" + caps + ",width=64,height=48\" ! " +
-    ControlledStartElement::kFactoryName));
+  const AccessUnitFiles access_unit_files(file_extension, access_units);
+  const auto harness =
+    std::make_shared<OtherStreamHarness>(makePassthroughSpec(access_unit_files.sourceFragment(caps)));
   const auto attempts_before = ControlledStartElement::startAttempts();
   // The third start follows the second run's end, so its frames have arrived.
   const auto second_run_ended = [attempts_before]() {
@@ -985,6 +1011,356 @@ TEST_F(StreamTest, RosImageWithFailingTransformThrottlesItsWarning)
   EXPECT_EQ(
     logs.fieldValues({"video_stream_pipeline_recovery_disabled", stream_key_field.c_str()}, "count"),
     std::vector<std::string>{"1"});
+}
+
+// Fills the gap before the stuck-call tests: a request from outside a pipeline callback must reach the
+// source while the pipeline runs, and must do nothing, safely, once it has stopped.
+TEST_F(StreamTest, KeyFrameRequestFromAnyThreadReachesTheSourceOnlyWhileRunning)
+{
+  GStreamerPipeline pipeline(test_support::makeNoOpVideoPipelineCallbacks(), PipelineOutput::EncodedVideo);
+  pipeline.start(buildPassthroughPipelineDescription(kH264AppSrc), true);
+  ForceKeyUnitCounts force_key_units;
+  const GstObjectPtr<GstPad> source_pad(gst_element_get_static_pad(GST_ELEMENT(pipeline.appsrc()), "src"));
+  gst_pad_add_probe(
+    source_pad.get(), GST_PAD_PROBE_TYPE_EVENT_UPSTREAM, &countForceKeyUnitEvent, &force_key_units, nullptr);
+
+  pipeline.requestKeyFrame();
+  EXPECT_EQ(force_key_units.received.load(), 1);
+  pipeline.stop();
+  pipeline.requestKeyFrame();
+  EXPECT_EQ(force_key_units.received.load(), 1);
+}
+
+sensor_msgs::msg::Image makeRgbImageOfSize(std::uint32_t width, std::uint32_t height)
+{
+  sensor_msgs::msg::Image image = makeRgbImage();
+  image.width = width;
+  image.height = height;
+  image.step = width * 3U;
+  image.data.assign(static_cast<std::size_t>(image.step) * height, 0U);
+  return image;
+}
+
+// A ROS image stream owned by its publisher, as in production, with the SDK's capture held or replaced.
+struct StuckRawStreamRig
+{
+  StuckRawStreamRig(
+    const std::string & node_name,
+    const std::string & topic,
+    std::shared_ptr<FakeRoomConnection> connection_in,
+    TrackPublisher::RawFrameSender send_raw_frame)
+  : node(std::make_shared<rclcpp::Node>(node_name))
+  , connection(std::move(connection_in))
+  {
+    executor.add_node(node);
+    publisher = TrackPublisher::create(
+      *node, *connection, makeRosTopicSpec(topic, imageInterfaceType()), nullptr, std::move(send_raw_frame));
+    image_publisher = node->create_publisher<sensor_msgs::msg::Image>(topic, 10);
+  }
+
+  bool waitForSubscriber()
+  {
+    return test_support::spinUntil(executor, [this]() { return image_publisher->get_subscription_count() == 1U; });
+  }
+
+  std::shared_ptr<rclcpp::Node> node;
+  rclcpp::executors::SingleThreadedExecutor executor;
+  std::shared_ptr<FakeRoomConnection> connection;
+  std::shared_ptr<TrackPublisher> publisher;
+  std::shared_ptr<rclcpp::Publisher<sensor_msgs::msg::Image>> image_publisher;
+};
+
+// Holds SDK calls made for a stream's frames, then checks that what runs on the ROS executor, in the
+// stream's failure handling and in close() does not wait for them. Every publisher here has its
+// stream attached, as in production.
+class StuckSdkStreamTest : public StreamTest
+{
+protected:
+  static constexpr auto kPipelineWait = std::chrono::seconds(10);
+  static constexpr auto kIdleWait = std::chrono::milliseconds(2000);
+
+  void TearDown() override
+  {
+    for (const auto & gate : gates_) {
+      gate.open();
+    }
+    if (connection_ == nullptr) {
+      return;
+    }
+    test_support::retireUnlessIdle(connection_->blockingCalls(), connection_);
+    connection_.reset();
+  }
+
+  test_support::Gate makeGate()
+  {
+    gates_.emplace_back();
+    return gates_.back();
+  }
+
+  std::shared_ptr<FakeRoomConnection> makeConnection()
+  {
+    connection_ = std::make_shared<FakeRoomConnection>(FakeSpawnMode::Thread);
+    return connection_;
+  }
+
+  // Counts the unpublishes the fake sees; set before any publisher exists.
+  static std::shared_ptr<std::atomic<int>> countUnpublishes(FakeRoomConnection & connection)
+  {
+    auto unpublished = std::make_shared<std::atomic<int>>(0);
+    connection.state->unpublish_video_track_hook = [unpublished](const std::string &) { ++*unpublished; };
+    return unpublished;
+  }
+
+  static TrackPublisher::RawFrameSender holdCaptureAt(const test_support::Gate & gate)
+  {
+    return [gate](livekit::VideoSource &, const livekit::VideoFrame &, const livekit::VideoCaptureOptions &) {
+      gate.pass();
+    };
+  }
+
+  static TrackPublisher::RawFrameSender captureNothing()
+  {
+    return [](livekit::VideoSource &, const livekit::VideoFrame &, const livekit::VideoCaptureOptions &) {};
+  }
+
+  // Starts a pipeline with a first image and waits until its frame is held in the SDK.
+  static bool holdFirstFrame(StuckRawStreamRig & rig, const test_support::Gate & capture_gate)
+  {
+    if (!rig.waitForSubscriber()) {
+      return false;
+    }
+    rig.image_publisher->publish(makeRgbImageOfSize(64U, 48U));
+    return test_support::spinUntil(
+             rig.executor, [&]() { return capture_gate.enteredCount() >= 1U; }, kPipelineWait) &&
+           capture_gate.waitEntered();
+  }
+
+private:
+  std::vector<test_support::Gate> gates_;
+  std::shared_ptr<FakeRoomConnection> connection_;
+};
+
+// Tasks given to finishesWithin capture non-const copies (rig = rig), which it can move, so none
+// outlives the call and destroys the rig later, on another thread.
+
+// The layout change makes the ROS callback stop the pipeline, which used to wait for the frame
+// callback that was stuck in the SDK.
+TEST_F(StuckSdkStreamTest, RawLayoutChangeReturnsWhileACaptureIsStuck)
+{
+  const auto logs = std::make_shared<test_support::ScopedLogCapture>();
+  const test_support::Gate capture_gate = makeGate();
+  const auto rig = std::make_shared<StuckRawStreamRig>(
+    "video_pipeline_stuck_layout_test",
+    "/video_pipeline/stuck_layout_image",
+    makeConnection(),
+    holdCaptureAt(capture_gate));
+  ASSERT_TRUE(holdFirstFrame(*rig, capture_gate));
+
+  rig->image_publisher->publish(makeRgbImageOfSize(96U, 64U));
+  ASSERT_TRUE(test_support::finishesWithin(
+    kHangTimeout,
+    [rig = rig, logs = logs]() {
+      test_support::spinUntil(
+        rig->executor,
+        [logs]() { return logs->countLines({"video_stream_input_layout_changed"}) >= 1U; },
+        kPipelineWait);
+    }))
+    << "The ROS image callback did not return.";
+
+  EXPECT_EQ(logs->countLines({"video_stream_input_layout_changed"}), 1U);
+  EXPECT_EQ(capture_gate.enteredCount(), 1U);
+}
+
+// A failed push stops the pipeline from the ROS callback's catch block.
+TEST_F(StuckSdkStreamTest, RawFailurePathReturnsWhileACaptureIsStuck)
+{
+  const auto logs = std::make_shared<test_support::ScopedLogCapture>();
+  const test_support::Gate capture_gate = makeGate();
+  const auto rig = std::make_shared<StuckRawStreamRig>(
+    "video_pipeline_stuck_failure_test",
+    "/video_pipeline/stuck_failure_image",
+    makeConnection(),
+    holdCaptureAt(capture_gate));
+  ASSERT_TRUE(holdFirstFrame(*rig, capture_gate));
+
+  sensor_msgs::msg::Image unsupported = makeRgbImage();
+  unsupported.encoding = "unsupported_encoding";
+  rig->image_publisher->publish(unsupported);
+  ASSERT_TRUE(test_support::finishesWithin(
+    kHangTimeout,
+    [rig = rig, logs = logs]() {
+      test_support::spinUntil(
+        rig->executor, [logs]() { return logs->countLines({"video_stream_push_failed"}) >= 1U; }, kPipelineWait);
+    }))
+    << "The ROS image callback did not return.";
+
+  EXPECT_EQ(logs->countLines({"video_stream_push_failed"}), 1U);
+  EXPECT_EQ(capture_gate.enteredCount(), 1U);
+}
+
+// Destroying the publisher closes its stream, which used to wait for the stuck frame callback. The
+// track that frame published is still unpublished, on a thread of its own.
+TEST_F(StuckSdkStreamTest, DestroyingAPublisherWhoseCaptureIsStuckReturnsAndUnpublishesTheTrackOnce)
+{
+  const test_support::Gate capture_gate = makeGate();
+  const auto connection = makeConnection();
+  const auto unpublished = countUnpublishes(*connection);
+  const auto rig = std::make_shared<StuckRawStreamRig>(
+    "video_pipeline_stuck_close_test", "/video_pipeline/stuck_close_image", connection, holdCaptureAt(capture_gate));
+  ASSERT_TRUE(holdFirstFrame(*rig, capture_gate));
+
+  ASSERT_TRUE(test_support::finishesWithin(kHangTimeout, [rig = rig]() { rig->publisher.reset(); }))
+    << "Destroying the publisher did not return.";
+
+  EXPECT_TRUE(test_support::waitUntil([&]() { return unpublished->load() == 1; }, kIdleWait));
+  capture_gate.open();
+  ASSERT_TRUE(connection->blockingCalls()->waitIdle(kIdleWait));
+  EXPECT_EQ(unpublished->load(), 1);
+  EXPECT_EQ(connection->state->publishedVideoTrackCount(), 1U);
+}
+
+// Closing while the first publish is stuck finds no track to unpublish; the worker, when the publish
+// returns, sees that the publisher is gone and unpublishes the late track itself, once.
+TEST_F(StuckSdkStreamTest, DestroyingAPublisherWhosePublishIsStuckUnpublishesTheLateTrackOnce)
+{
+  const test_support::Gate publish_gate = makeGate();
+  const auto connection = makeConnection();
+  const auto unpublished = countUnpublishes(*connection);
+  connection->state->publish_video_track_hook = [publish_gate](const std::string &) { publish_gate.pass(); };
+  const auto rig = std::make_shared<StuckRawStreamRig>(
+    "video_pipeline_stuck_publish_test", "/video_pipeline/stuck_publish_image", connection, captureNothing());
+  ASSERT_TRUE(rig->waitForSubscriber());
+  rig->image_publisher->publish(makeRgbImageOfSize(64U, 48U));
+  ASSERT_TRUE(
+    test_support::spinUntil(rig->executor, [&]() { return publish_gate.enteredCount() >= 1U; }, kPipelineWait));
+
+  ASSERT_TRUE(test_support::finishesWithin(kHangTimeout, [rig = rig]() { rig->publisher.reset(); }))
+    << "Destroying the publisher did not return.";
+  EXPECT_EQ(unpublished->load(), 0);
+
+  publish_gate.open();
+  EXPECT_TRUE(test_support::waitUntil([&]() { return unpublished->load() == 1; }, kIdleWait));
+  ASSERT_TRUE(connection->blockingCalls()->waitIdle(kIdleWait));
+  EXPECT_EQ(unpublished->load(), 1);
+  EXPECT_EQ(connection->state->publishedVideoTrackCount(), 1U);
+}
+
+// The old track must be gone before the new one is published, with both calls on the worker.
+TEST_F(StuckSdkStreamTest, ASizeChangeUnpublishesTheOldTrackBeforePublishingTheNewOne)
+{
+  const auto connection = makeConnection();
+  const auto rig = std::make_shared<StuckRawStreamRig>(
+    "video_pipeline_republish_test", "/video_pipeline/republish_image", connection, captureNothing());
+  ASSERT_TRUE(rig->waitForSubscriber());
+
+  rig->image_publisher->publish(makeRgbImageOfSize(64U, 48U));
+  ASSERT_TRUE(test_support::spinUntil(
+    rig->executor, [&]() { return connection->state->publishedVideoTrackCount() >= 1U; }, kPipelineWait));
+  rig->image_publisher->publish(makeRgbImageOfSize(96U, 64U));
+  ASSERT_TRUE(test_support::spinUntil(
+    rig->executor, [&]() { return connection->state->publishedVideoTrackCount() >= 2U; }, kPipelineWait));
+  ASSERT_TRUE(connection->blockingCalls()->waitIdle(kIdleWait));
+
+  EXPECT_EQ(
+    connection->state->event_log,
+    (std::vector<std::string>{
+      "publish_video_track:lkros.video.test",
+      "unpublish_video_track:lkros.video.test",
+      "publish_video_track:lkros.video.test",
+    }));
+}
+
+// The publisher goes away while the worker is held in the unpublish of a republish; it must come back
+// from it without publishing a track nobody owns.
+TEST_F(StuckSdkStreamTest, DestroyingAPublisherDuringARepublishUnpublishPublishesNoNewTrack)
+{
+  const test_support::Gate unpublish_gate = makeGate();
+  const auto connection = makeConnection();
+  connection->state->unpublish_video_track_hook = [unpublish_gate](const std::string &) { unpublish_gate.pass(); };
+  const auto rig = std::make_shared<StuckRawStreamRig>(
+    "video_pipeline_close_republish_test", "/video_pipeline/close_republish_image", connection, captureNothing());
+  ASSERT_TRUE(rig->waitForSubscriber());
+  rig->image_publisher->publish(makeRgbImageOfSize(64U, 48U));
+  ASSERT_TRUE(test_support::spinUntil(
+    rig->executor, [&]() { return connection->state->publishedVideoTrackCount() >= 1U; }, kPipelineWait));
+  rig->image_publisher->publish(makeRgbImageOfSize(96U, 64U));
+  ASSERT_TRUE(
+    test_support::spinUntil(rig->executor, [&]() { return unpublish_gate.enteredCount() >= 1U; }, kPipelineWait));
+
+  ASSERT_TRUE(test_support::finishesWithin(kHangTimeout, [rig = rig]() { rig->publisher.reset(); }))
+    << "Destroying the publisher did not return.";
+  unpublish_gate.open();
+  ASSERT_TRUE(connection->blockingCalls()->waitIdle(kIdleWait));
+
+  EXPECT_EQ(connection->state->publishedVideoTrackCount(), 1U);
+  EXPECT_EQ(connection->state->unpublished_video_track_names.size(), 1U);
+}
+
+// A failed capture is thrown by the next frame's callback, so the stream logs it and restarts as before.
+TEST_F(StuckSdkStreamTest, ACaptureFailureReachesTheStreamOnTheNextFrame)
+{
+  const auto logs = std::make_shared<test_support::ScopedLogCapture>();
+  const auto connection = makeConnection();
+  const auto captures = std::make_shared<std::atomic<int>>(0);
+  const auto rig = std::make_shared<StuckRawStreamRig>(
+    "video_pipeline_capture_failure_test",
+    "/video_pipeline/capture_failure_image",
+    connection,
+    [captures](livekit::VideoSource &, const livekit::VideoFrame &, const livekit::VideoCaptureOptions &) {
+      if (captures->fetch_add(1) == 0) {
+        throw std::runtime_error("capture failed in the SDK");
+      }
+    });
+  ASSERT_TRUE(rig->waitForSubscriber());
+  rig->image_publisher->publish(makeRgbImageOfSize(64U, 48U));
+  ASSERT_TRUE(test_support::spinUntil(rig->executor, [&]() { return captures->load() >= 1; }, kPipelineWait));
+  ASSERT_TRUE(connection->blockingCalls()->waitIdle(kIdleWait));
+
+  rig->image_publisher->publish(makeRgbImageOfSize(64U, 48U));
+  EXPECT_TRUE(test_support::spinUntil(
+    rig->executor,
+    [&]() { return logs->countLines({"video_stream_capture_failed", "capture failed in the SDK"}) >= 1U; },
+    kPipelineWait));
+}
+
+// The restart worker used to wait in stop() for the frame callback stuck in the SDK, so the stream
+// never started again; close() waited the same way.
+TEST_F(StuckSdkStreamTest, PassthroughStreamRestartsAndClosesWhileASendIsStuck)
+{
+  using test_support::ControlledStartElement;
+  ControlledStartElement::registerFactory();
+  ControlledStartElement::setMode(ControlledStartElement::Mode::Normal);
+  const AccessUnitFiles access_unit_files(kH264Extension, {kH264IdrSlice, kH264DeltaSlice, kH264DeltaSlice});
+  const test_support::Gate send_gate = makeGate();
+  const auto connection = makeConnection();
+  const auto unpublished = countUnpublishes(*connection);
+  const auto node = std::make_shared<rclcpp::Node>("video_pipeline_stuck_send_test");
+  const std::size_t attempts_before = ControlledStartElement::startAttempts();
+  const auto attempts = [attempts_before]() { return ControlledStartElement::startAttempts() - attempts_before; };
+
+  auto publisher = TrackPublisher::create(
+    *node,
+    *connection,
+    makePassthroughSpec(access_unit_files.sourceFragment(kH264Caps)),
+    nullptr,
+    nullptr,
+    [send_gate](const livekit::EncodedVideoSource &, const livekit::EncodedVideoSource::Frame &) {
+      send_gate.pass();
+      return true;
+    });
+  ASSERT_TRUE(send_gate.waitEntered());
+
+  // The initial start and two restarts, each of which stops the pipeline that sent the held frame.
+  EXPECT_TRUE(test_support::waitUntil([&]() { return attempts() >= 3U; }, kPipelineWait))
+    << "start attempts: " << attempts();
+  EXPECT_TRUE(
+    test_support::finishesWithin(kHangTimeout, [publisher = std::move(publisher)]() mutable { publisher.reset(); }))
+    << "Destroying the publisher did not return.";
+
+  EXPECT_TRUE(test_support::waitUntil([&]() { return unpublished->load() == 1; }, kIdleWait));
+  send_gate.open();
+  ASSERT_TRUE(connection->blockingCalls()->waitIdle(kIdleWait));
+  EXPECT_EQ(unpublished->load(), 1);
 }
 
 }  // namespace

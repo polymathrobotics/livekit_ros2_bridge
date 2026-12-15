@@ -52,7 +52,8 @@ struct EncodedVideoFrame
 struct PipelineCallbacks
 {
   std::function<bool()> is_shutdown;
-  std::function<void(const livekit::VideoFrame & frame, std::int64_t timestamp_us)> on_frame;
+  // By value, so a callback can hand the frame to another thread.
+  std::function<void(livekit::VideoFrame frame, std::int64_t timestamp_us)> on_frame;
   std::function<void(const std::string & error)> on_unpack_failed;
   std::function<void(const std::string & error)> on_capture_failed;
   std::function<void(const std::string & reason)> on_failed;
@@ -82,8 +83,8 @@ public:
   void start(const std::string & description, bool require_appsrc);
   void stop();
 
-  // Call only from a pipeline callback (stop() waits for those before releasing the pad); the event
-  // runs on the calling thread, so a source element holding its stream lock can block it.
+  // Safe from any thread; stop() waits for it before releasing the pad. The event runs on the
+  // calling thread, so a source element holding its stream lock can block it.
   void requestKeyFrame();
 
 private:
@@ -103,7 +104,7 @@ private:
   std::atomic<std::size_t> callback_state_{0};
   GstElementPtr pipeline_;
   GstAppSrcPtr appsrc_;
-  // Atomic: requestKeyFrame() runs on callback threads.
+  // Atomic: requestKeyFrame() can run on any thread.
   std::atomic<GstPad *> key_frame_pad_{nullptr};
 };
 

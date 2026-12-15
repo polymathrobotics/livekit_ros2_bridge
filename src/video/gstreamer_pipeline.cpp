@@ -498,6 +498,10 @@ void GStreamerPipeline::stop()
 
 void GStreamerPipeline::requestKeyFrame()
 {
+  if (!beginCallback()) {
+    return;
+  }
+  const ScopeExit callback_exit([this]() { endCallback(); });
   GstPad * pad = key_frame_pad_.load(std::memory_order_acquire);
   if (pad == nullptr) {
     return;
@@ -544,7 +548,7 @@ GstFlowReturn GStreamerPipeline::onSample(GstAppSink * sink)
   }
 
   try {
-    callbacks_.on_frame(frame, timestamp_us);
+    callbacks_.on_frame(std::move(frame), timestamp_us);
     return GST_FLOW_OK;
   } catch (const std::exception & exc) {
     callbacks_.on_capture_failed(exc.what());
