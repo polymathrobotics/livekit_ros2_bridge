@@ -72,13 +72,42 @@ Each change also logs a `connection_state_changed` event with the new `state`.
 
 #### Blocking SDK calls
 
-The bridge runs calls into the LiveKit SDK that can block, such as publishing, unpublishing and sending, on worker threads, so a slow or unreachable server does not stall ROS callbacks or `/diagnostics`. These calls are capped, and a call that never returns is left behind rather than waited for. Related log events:
+LiveKit SDK calls that can block no longer run on the ROS executor or on SDK callback threads. They run on bridge-owned worker threads: publishing and unpublishing data, video and audio tracks, capturing video and audio frames, sending `lkros.status` packets and `lkros.echo.once` byte streams, and subscribing to the audio output track. A slow or unreachable server delays only the call involved, and a call that never returns is left behind rather than waited for.
 
-- `blocking_calls_outstanding`: 16 or more calls are running, or one has made no progress for 5 s; carries `alive`, `stuck` and the oldest call (at most every 5 s)
-- `blocking_call_dropped`: a call was refused at the cap and not run, for example a frame or an echo-once send (at most every 5 s)
-- `blocking_call_failed`: a call threw an error nothing else handled
-- `blocking_calls_abandoned`: shutdown waited 1 s and left `count` calls running
-- `status_send_dropped`: an `lkros.status` packet was not sent because the cap was reached (at most every 5 s); while a send to one client is still running, only its newest pending packet is kept
+Some blocking work is unchanged in this release:
+
+- a `captureFrame` call that never returns wedges only that publisher's worker, which drops frames until the track is unpublished when its lease expires
+- a key frame request can wait inside a user-supplied GStreamer element
+- setting a device-backed GStreamer source to `PLAYING` still runs on the executor while the subscription is created
+- RPC method registration, `stop()` and `connect()` on the connection, and the audio-output reader threads still call the SDK as before
+- `livekit::shutdown()` can run while abandoned calls are still inside the SDK
+
+Limits, which are not configurable:
+
+- at most 48 calls run at once; a call refused at that limit is dropped, never run inline
+- unpublish and teardown calls may use 16 more, and an unpublish refused even then is not retried
+- at most 8 `lkros.echo.once` byte-stream sends are outstanding at a time
+
+Behavior to expect:
+
+- unpublishing a data, video or audio track is asynchronous, and at shutdown it is best effort within about 1 s
+- a client that subscribes again to the same video or audio stream right away may briefly see the new track overlap the previous track's unpublish under the same name; the server's behavior in that case is unverified
+- if the SDK is slow, raw video keeps only the newest frame and drops the rest
+- if encoded (`pre_encoded`) video queues up beyond 30 frames, the overflow is a discontinuity: the stream waits for the next key frame
+- a video publish or capture failure restarts the pipeline one frame later
+- `lkros.echo.once` returns `none` when more than 8 sends are outstanding or the limit above is reached
+- shutdown can take up to about 1 s longer while calls finish; if calls are still stuck, the bridge logs `blocking_calls_abandoned` and keeps the connection alive for the rest of the process instead of freeing it
+
+Related log events:
+
+- `blocking_calls_outstanding`: 16 or more calls are running, or one has made no progress for 5 s; carries `alive`, `stuck`, the oldest call, and `count`, the number of events folded by the 5 s throttle
+- `blocking_call_dropped`: a call or task was dropped and not run, with a `reason` of `cap` (at the limit), `spawn_failed` (the thread could not start), or `queue_overflow` (a full worker queue dropped a queued unpublish or other required task); throttled to every 5 s with a folded `count`
+- `blocking_call_failed`: a call or worker task threw an error nothing else handled; throttled to every 5 s with a folded `count`
+- `blocking_calls_abandoned`: shutdown waited 1 s and left `abandoned` calls running
+- `status_send_dropped`: an `lkros.status` packet was not sent because the call limit was reached (at most every 5 s, with a folded `count`); while a send to one client session is still running, only its newest pending packet is kept
+- `remote_track_subscribe_failed`: subscribing to a remote track failed, either when it could not be started or inside the SDK call
+- `audio_stream_frames_dropped`: audio frames were dropped, either because more than 100 ms of audio was waiting for the SDK or because the call limit refused them; logged at info until the first audio publish succeeded and at warn after, at most every 5 s with a folded `count`
+- `data_track_publish_failed`: creating a data track failed; logged once per failed create (errors that do not come from the SDK are throttled to every 5 s with a folded `count`)
 
 ### Service calls
 
@@ -225,7 +254,7 @@ Notes:
 
 - `auto` leaves the LiveKit SDK default (off) in place
 - per-source `publish.*` values override these globals; `-1` (bitrate) or `""` (dtx/red) inherit the global
-- if the SDK is slow to take audio, the bridge drops the oldest queued frames and logs `audio_stream_frames_dropped` with a `count` (at most every 5 s)
+- if the SDK is slow to take audio, the bridge keeps at most 100 ms of queued audio, dropping the oldest frames, and logs `audio_stream_frames_dropped` (see [Blocking SDK calls](#blocking-sdk-calls))
 
 #### Other audio sources
 
@@ -271,7 +300,7 @@ Behavior notes:
 - a non-empty `audio.out.sink` enables the feature and advertises `audio.out`, with the `track_name` to publish, through the [`lkros.capability`](protocol.md#rpc-lkroscapability) RPC, so clients can tell whether a bridge plays audio output
 - the bridge connects with auto-subscribe disabled and subscribes only to the fixed-name audio output track (`lkros.audio.out`); other published media is never received
 - the bridge performs no identity checks on the audio output publisher; who may publish is enforced by the application layer
-- subscribing to the output track is a blocking SDK request that runs on a worker thread; a failure is logged as `remote_track_subscribe_failed`
+- subscribing to the output track is a blocking SDK request that runs on a worker thread; `audio_out_subscribe_failed` is logged only when the subscribe could not be started (no such track, or the call limit refused it), and a failure inside the SDK call is logged as `remote_track_subscribe_failed`
 - the playback pipeline is `appsrc ! audioconvert ! audioresample ! <audio.out.sink>`; appsrc is the only bridge-owned buffer and holds at most 200 ms, dropping the oldest audio beyond that, so an output that falls behind skips instead of building up delay; the fragment is inserted verbatim after those bridge-owned stages
 - `audio.out.sink` must not define `appsrc` or `appsink`; the bridge owns those endpoints
 - playback is paced by arrival: the bridge sets `sync=false` on every sink in the fragment, overriding the fragment's own setting, so outputs that buffer more than they declare (e.g. `alsasink` through the ALSA pulse plugin) still play
@@ -385,7 +414,7 @@ livekit_ros2_bridge:
 - LiveKit's keyframe requests (a viewer joins, or recovers from packet loss) are forwarded to the source and repeated every 500 ms until a keyframe is sent; the bridge logs `video_stream_passthrough_viewer_key_frame_request` (at most every 5 s), and `video_stream_passthrough_feedback_failed` if reading LiveKit's requests fails
 - if `publish.max_bitrate_bps` is set and the bridge sends more than 1.5x LiveKit's target over a 3 s window, it logs `video_stream_passthrough_over_budget` (at most once per window); lower the camera's bitrate or check the network, since LiveKit also lowers its target on a congested link
 - if LiveKit refuses or rejects a frame, the bridge logs `video_stream_passthrough_send_failed` (at most every 5 s) and skips frames until the next keyframe
-- if publishing the track fails, or a send throws an error other than a rejected frame, the bridge restarts the pipeline and logs `video_stream_capture_failed`
+- if publishing the track fails, or a send throws an error other than a rejected frame, the bridge logs `video_stream_capture_failed` and restarts the pipeline, at the next frame rather than at once
 - if a published track is still waiting for a keyframe 5 s after the first frame it discarded or refused, the bridge logs `video_stream_passthrough_key_frame_stalled` and restarts the pipeline
 - the wait doubles after each restart that gets no keyframe, up to 30 s, and resets when a keyframe is sent
 

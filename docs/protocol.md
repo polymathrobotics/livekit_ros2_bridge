@@ -310,6 +310,7 @@ LiveKit exposes client identity through `caller_identity` on RPCs and `requester
 - `session_id` MUST be included only when the heartbeat carried a non-blank `session_id`.
 - `lease_expires_in_ms` MUST be included on every non-empty status packet.
 - `lease_expires_in_ms` MUST be treated as approximate; the bridge computes it at serialization time.
+- When status packets back up, for example while the server is slow or unreachable, the bridge keeps only the newest unsent status per requester identity and `session_id` and drops the older ones. Order within one requester session is preserved, and no status is sent once the bridge begins shutting down.
 - The bridge MUST publish no status packet when the heartbeat produced an empty `subscriptions` array.
 
 ### Entry Requirements
@@ -409,7 +410,7 @@ Non-video ROS topics are delivered on a LiveKit data track.
 - `delivery.content_type` MUST be `application/x-ros-cdr`.
 - `delivery.interval_ms` MUST always be present for data deliveries, including `0`.
 - Bytes on the data track MUST be raw serialized CDR, not nested JSON.
-- For a data subscription whose track does not exist yet, the bridge MAY hold the status packet for up to about 3 seconds while the track is created. If it still does not exist, the entry is sent with an empty `delivery.track_name` and no `qos`, and a later heartbeat reports the name once the track exists.
+- For a data subscription whose track does not exist yet, the bridge MAY hold the whole status packet until the track is created, for at most about 3 seconds counted from the arrival of the heartbeat. If the track still does not exist then, the packet is sent with an empty `delivery.track_name` and no `qos` for that entry, and a later heartbeat reports the name once the track exists.
 - Unpublishing a data track is asynchronous: the track may remain published briefly after the last lease ends.
 
 ### Video-Track Delivery
@@ -439,6 +440,7 @@ Video deliveries use deterministic track names.
 - Active `topic` entries using video delivery MUST still include `interface_type`.
 - Video `track_name` values MUST be deterministic and stable for the target name.
 - `other_video` track names MUST percent-encode any byte outside the RFC 3986 unreserved set.
+- Unpublishing a video track is asynchronous. If a client subscribes to the same stream again right after it ended, the new track may briefly overlap the previous track's unpublish under the same name; the server's behavior in that case has not been verified.
 
 ### Audio-Track Delivery
 
@@ -466,6 +468,7 @@ Audio deliveries use deterministic track names.
 - Audio `track_name` values MUST be deterministic and stable for the target name.
 - `other_audio` track names MUST percent-encode any byte outside the RFC 3986 unreserved set.
 - Each configured other-audio source publishes as exactly one mono audio track; stereo is client-side routing of two mono tracks.
+- Unpublishing an audio track is asynchronous, with the same possible same-name overlap on a quick re-subscribe as for video.
 
 ## Remote Media Track: `lkros.audio.out` (Audio Output)
 
@@ -521,6 +524,7 @@ Frames arrive at 10 ms cadence, 48 kHz mono int16 PCM. The bridge reads the firs
 - The stream MUST be targeted to exactly the requesting client identity; existing subscribers MUST NOT receive it.
 - The subscribe access policy applies exactly as for live delivery; the requesting identity's `access.rules.subscribe.*` is re-checked on every call.
 - The byte-stream dispatch is non-blocking: the bridge hands the cached bytes to an asynchronous sender and reports `"sent"` at that point (see [`ros2.topic.echo.once`](#rpc-ros2topicechoonce)). A transfer failure that occurs after the handoff is logged by the bridge but does not change the already-returned `"sent"` result.
+- If more than 8 byte-stream sends are already outstanding, or the bridge's limit on blocking SDK calls is reached, the bridge does not send and reports `"none"`.
 
 ### Notes
 
@@ -791,7 +795,7 @@ Clients that omit `interface_type` should be prepared for ambiguity to fail the 
 
 - A successful response MUST be a JSON object with a string `result` field whose value is `"sent"` or `"none"`.
 - `result` MUST be `"sent"` when a cached value existed and was handed to the byte-stream sender, targeted to the calling identity.
-- `result` MUST be `"none"` in every other deliverable case: no active subscription for the topic, an empty cache, a volatile topic, a topic delivered as video, or a synchronous dispatch failure. No byte stream is sent in these cases.
+- `result` MUST be `"none"` in every other deliverable case: no active subscription for the topic, an empty cache, a volatile topic, a topic delivered as video, or a synchronous dispatch failure (including too many outstanding byte-stream sends). No byte stream is sent in these cases.
 - The bridge intentionally does not distinguish "no value yet" from "never has a value". Clients SHOULD retry a few times on `"none"` (the last message may still be in flight to the bridge) and then stop.
 
 ## RPC: `lkros.capability`
