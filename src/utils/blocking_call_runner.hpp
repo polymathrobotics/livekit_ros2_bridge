@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <string>
@@ -48,7 +49,7 @@ public:
     std::chrono::seconds warn_interval{5};
   };
 
-  // Starts the function on a new thread (or anywhere else); throwing std::exception means refusal.
+  // Starts the function on a new thread (or anywhere else); throwing anything means refusal.
   using Spawn = std::function<void(std::function<void()>)>;
   using Now = std::function<Clock::time_point()>;
 
@@ -59,18 +60,19 @@ public:
     Required
   };
 
-  // One slot in the alive ledger, held by a job for as long as it runs. Move-only.
+  // One slot in the alive ledger, held by a job for as long as it runs. Neither copyable nor movable.
   class Lease
   {
   public:
-    Lease(Lease && other) noexcept;
-    Lease & operator=(Lease && other) noexcept;
     Lease(const Lease &) = delete;
     Lease & operator=(const Lease &) = delete;
     ~Lease();
 
     // Marks progress, so a job that is slow but moving on is not reported as stuck.
     void touch();
+
+    // Logs the throttled blocking_call_failed event for an error the job caught itself.
+    void logFailure(std::exception_ptr error);
 
   private:
     friend class BlockingCallRunner;
@@ -91,8 +93,8 @@ public:
   BlockingCallRunner(const BlockingCallRunner &) = delete;
   BlockingCallRunner & operator=(const BlockingCallRunner &) = delete;
 
-  // Returns false, after destroying the job unrun, when closed, at the cap or the spawn failed.
-  // The job never runs on the calling thread (unless the spawn seam does that).
+  // Returns false, after destroying the job unrun, when closed, at the cap or the spawn failed;
+  // it never throws. The job never runs on the calling thread (unless the spawn seam does that).
   bool run(std::string label, std::function<void(Lease &)> job, Priority priority = Priority::Droppable);
 
   std::size_t aliveCount() const;
@@ -100,8 +102,11 @@ public:
   // Waits until no job is alive or `grace` passes; returns whether it went idle. Never joins.
   bool waitIdle(std::chrono::milliseconds grace);
 
-  // Makes every later run() return false. Running jobs are not interrupted.
+  // Makes every later run() return false, for good: there is no reopening. Running jobs are not
+  // interrupted.
   void close();
+
+  bool isClosed() const;
 
   // Logs the throttled outstanding-calls warning if the alive count or a stuck job calls for it.
   void reportStuck();
@@ -109,8 +114,8 @@ public:
   // Keeps `owner` alive for the rest of the process, for objects that zombie jobs still borrow.
   static void retire(std::shared_ptr<void> owner);
 
-  // Logs blocking_calls_abandoned for `count` jobs left behind at shutdown.
-  static void logAbandoned(std::size_t count);
+  // Logs blocking_calls_abandoned for `abandoned` jobs left behind at shutdown.
+  static void logAbandoned(std::size_t abandoned);
 
   static Spawn detachedThread();
   static Now steadyNow();

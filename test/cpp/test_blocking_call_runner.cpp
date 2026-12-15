@@ -142,15 +142,36 @@ TEST_F(BlockingCallRunnerTest, CloseMakesLaterRunsRefuseButLeavesQueuedJobsAlone
 
 TEST_F(BlockingCallRunnerTest, SwallowsEveryKindOfExceptionAndFreesTheSlot)
 {
-  BlockingCallRunner runner(BlockingCallRunner::Options{}, inlineSpawn());
+  const TestClock clock;
+  BlockingCallRunner runner(BlockingCallRunner::Options{}, inlineSpawn(), clock.now());
   test_support::ScopedLogCapture logs;
 
   EXPECT_TRUE(runner.run("std_exception", [](BlockingCallRunner::Lease &) { throw std::runtime_error("boom"); }));
+  clock.advance(std::chrono::seconds(6));
   EXPECT_TRUE(runner.run("unknown_exception", [](BlockingCallRunner::Lease &) { throw 42; }));
 
   EXPECT_EQ(runner.aliveCount(), 0U);
   EXPECT_EQ(logs.countLines({"event=blocking_call_failed", "label=std_exception", "boom"}), 1U);
   EXPECT_EQ(logs.countLines({"event=blocking_call_failed", "label=unknown_exception"}), 1U);
+}
+
+TEST_F(BlockingCallRunnerTest, FailureWarningIsThrottledAndReportsTheFoldedCount)
+{
+  const TestClock clock;
+  BlockingCallRunner runner(BlockingCallRunner::Options{}, inlineSpawn(), clock.now());
+  test_support::ScopedLogCapture logs;
+  const auto failing = [](BlockingCallRunner::Lease &) { throw std::runtime_error("boom"); };
+
+  runner.run("first_failure", failing);
+  runner.run("second_failure", failing);
+  runner.run("third_failure", failing);
+  clock.advance(std::chrono::seconds(6));
+  runner.run("fourth_failure", failing);
+
+  EXPECT_EQ(
+    logs.fieldValues({"event=blocking_call_failed"}, "label"),
+    (std::vector<std::string>{"first_failure", "fourth_failure"}));
+  EXPECT_EQ(logs.fieldValues({"event=blocking_call_failed"}, "count"), (std::vector<std::string>{"1", "3"}));
 }
 
 TEST_F(BlockingCallRunnerTest, SpawnFailureIsARefusalThatDestroysTheJobAndFreesTheSlot)
@@ -169,6 +190,25 @@ TEST_F(BlockingCallRunnerTest, SpawnFailureIsARefusalThatDestroysTheJobAndFreesT
   EXPECT_FALSE(accepted);
   EXPECT_TRUE(weak_ran.expired());
   EXPECT_EQ(runner.aliveCount(), 0U);
+  EXPECT_EQ(logs.countLines({"event=blocking_call_dropped", "label=no_thread", "reason=spawn_failed"}), 1U);
+}
+
+TEST_F(BlockingCallRunnerTest, ASpawnThatThrowsAnythingIsARefusalThatLeavesNoSlotBehind)
+{
+  const BlockingCallRunner::Spawn failing_spawn = [](std::function<void()>) { throw 42; };
+  BlockingCallRunner runner(BlockingCallRunner::Options{}, failing_spawn);
+  test_support::ScopedLogCapture logs;
+  auto ran = std::make_shared<std::atomic<bool>>(false);
+  std::weak_ptr<std::atomic<bool>> weak_ran = ran;
+
+  bool accepted = true;
+  EXPECT_NO_THROW(accepted = runner.run("no_thread", [ran](BlockingCallRunner::Lease &) { ran->store(true); }));
+  ran.reset();
+
+  EXPECT_FALSE(accepted);
+  EXPECT_TRUE(weak_ran.expired());
+  EXPECT_EQ(runner.aliveCount(), 0U);
+  EXPECT_TRUE(runner.waitIdle(milliseconds(0)));
   EXPECT_EQ(logs.countLines({"event=blocking_call_dropped", "label=no_thread", "reason=spawn_failed"}), 1U);
 }
 
@@ -298,6 +338,23 @@ TEST_F(BlockingCallRunnerTest, CapDropWarningCarriesTheFoldedCountAndOldestAge)
   EXPECT_EQ(logs.fieldValues({"event=blocking_call_dropped"}, "count"), (std::vector<std::string>{"1", "2"}));
 }
 
+TEST_F(BlockingCallRunnerTest, ATiedOldestJobWithAnEmptyLabelStaysTheOldest)
+{
+  const TestClock clock;
+  auto queue = std::make_shared<ManualSpawnQueue>();
+  BlockingCallRunner::Options options;
+  options.warn_alive = 2U;
+  BlockingCallRunner runner(options, queue->spawn(), clock.now());
+  test_support::ScopedLogCapture logs;
+  const auto noop = [](BlockingCallRunner::Lease &) {};
+
+  ASSERT_TRUE(runner.run("", noop));
+  ASSERT_TRUE(runner.run("later", noop));
+
+  EXPECT_EQ(
+    logs.fieldValues({"event=blocking_calls_outstanding"}, "oldest_label"), std::vector<std::string>{"<unknown>"});
+}
+
 TEST_F(BlockingCallRunnerTest, ReportStuckStaysQuietWhileNothingIsOutstanding)
 {
   const TestClock clock;
@@ -329,7 +386,66 @@ TEST_F(BlockingCallRunnerTest, AbandonedEventCarriesTheCount)
 
   BlockingCallRunner::logAbandoned(3U);
 
-  EXPECT_EQ(logs.fieldValues({"event=blocking_calls_abandoned"}, "count"), std::vector<std::string>{"3"});
+  EXPECT_EQ(logs.fieldValues({"event=blocking_calls_abandoned"}, "abandoned"), std::vector<std::string>{"3"});
+  EXPECT_EQ(logs.countLines({"event=blocking_calls_abandoned", " count="}), 0U);
+}
+
+TEST_F(BlockingCallRunnerTest, OutstandingWarningCountIsOnlyTheThrottleFold)
+{
+  const TestClock clock;
+  auto queue = std::make_shared<ManualSpawnQueue>();
+  BlockingCallRunner::Options options;
+  options.warn_alive = 1U;
+  BlockingCallRunner runner(options, queue->spawn(), clock.now());
+  test_support::ScopedLogCapture logs;
+  const auto noop = [](BlockingCallRunner::Lease &) {};
+
+  ASSERT_TRUE(runner.run("a", noop));
+  ASSERT_TRUE(runner.run("b", noop));
+  ASSERT_TRUE(runner.run("c", noop));
+  clock.advance(std::chrono::seconds(6));
+  runner.reportStuck();
+
+  EXPECT_EQ(logs.fieldValues({"event=blocking_calls_outstanding"}, "alive"), (std::vector<std::string>{"1", "3"}));
+  EXPECT_EQ(logs.fieldValues({"event=blocking_calls_outstanding"}, "count"), (std::vector<std::string>{"1", "3"}));
+}
+
+TEST_F(BlockingCallRunnerTest, ClosingIsPermanentAndVisible)
+{
+  BlockingCallRunner runner;
+  EXPECT_FALSE(runner.isClosed());
+
+  runner.close();
+  runner.close();
+
+  EXPECT_TRUE(runner.isClosed());
+  EXPECT_FALSE(runner.run("after_close", [](BlockingCallRunner::Lease &) {}));
+  EXPECT_TRUE(runner.isClosed());
+}
+
+TEST_F(BlockingCallRunnerTest, RetireUnlessIdleClosesTheRunnerAndOnlyRetiresTheOwnerWhileJobsAreAlive)
+{
+  auto queue = std::make_shared<ManualSpawnQueue>();
+  auto runner = std::make_shared<BlockingCallRunner>(BlockingCallRunner::Options{}, queue->spawn());
+  auto idle_owner = std::make_shared<int>(1);
+  std::weak_ptr<int> weak_idle_owner = idle_owner;
+
+  test_support::retireUnlessIdle(runner, std::move(idle_owner), milliseconds(0));
+
+  EXPECT_TRUE(weak_idle_owner.expired());
+  EXPECT_TRUE(runner->isClosed());
+
+  auto busy_runner = std::make_shared<BlockingCallRunner>(BlockingCallRunner::Options{}, queue->spawn());
+  ASSERT_TRUE(busy_runner->run("held", [](BlockingCallRunner::Lease &) {}));
+  auto busy_owner = std::make_shared<int>(2);
+  std::weak_ptr<int> weak_busy_owner = busy_owner;
+
+  test_support::retireUnlessIdle(busy_runner, std::move(busy_owner), milliseconds(0));
+
+  EXPECT_FALSE(weak_busy_owner.expired());
+  EXPECT_TRUE(busy_runner->isClosed());
+  EXPECT_FALSE(busy_runner->run("late", [](BlockingCallRunner::Lease &) {}));
+  queue->runAll();
 }
 
 }  // namespace

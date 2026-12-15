@@ -1037,7 +1037,8 @@ TEST_F(RuntimeBlockingCallsTest, ShutdownRetiresTheConnectionWhileABlockingCallI
   EXPECT_TRUE(state->stopped);
   EXPECT_FALSE(watched_connection.expired());
   EXPECT_EQ(runner->aliveCount(), 1U);
-  EXPECT_EQ(log_capture.countLines({"event=blocking_calls_abandoned", "count=1"}), 1U);
+  EXPECT_EQ(log_capture.countLines({"event=blocking_calls_abandoned", "abandoned=1"}), 1U);
+  EXPECT_EQ(log_capture.countLines({"event=blocking_calls_abandoned", " count="}), 0U);
   EXPECT_FALSE(runner->run("late_call", [](utils::BlockingCallRunner::Lease &) {}));
 
   gate.open();

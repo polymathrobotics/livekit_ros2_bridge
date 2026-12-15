@@ -18,12 +18,15 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
 #include "support/detached_task.hpp"
 #include "support/manual_spawn_queue.hpp"
 #include "support/ros_test_support.hpp"
+#include "support/scoped_log_capture.hpp"
 #include "support/zombie_test_support.hpp"
 #include "utils/blocking_call_runner.hpp"
 #include "utils/serial_worker.hpp"
@@ -34,7 +37,9 @@ namespace
 {
 
 using std::chrono::milliseconds;
+using Priority = BlockingCallRunner::Priority;
 using test_support::Gate;
+using test_support::TestClock;
 
 // Values that tasks on worker threads append, read back by the test thread.
 class Recorder
@@ -65,6 +70,13 @@ protected:
   {
     queue_ = std::make_shared<ManualSpawnQueue>();
     return std::make_shared<BlockingCallRunner>(BlockingCallRunner::Options{}, queue_->spawn());
+  }
+
+  std::shared_ptr<BlockingCallRunner> makeManualRunner(
+    BlockingCallRunner::Options options, BlockingCallRunner::Now now = {})
+  {
+    queue_ = std::make_shared<ManualSpawnQueue>();
+    return std::make_shared<BlockingCallRunner>(options, queue_->spawn(), std::move(now));
   }
 
   std::shared_ptr<ManualSpawnQueue> queue_;
@@ -214,6 +226,143 @@ TEST_F(SerialWorkerTest, PostReturnsFalseAndDestroysTheTaskWhenTheRunnerRefuses)
   EXPECT_TRUE(weak_token.expired());
   EXPECT_EQ(worker.queuedCount(), 0U);
   EXPECT_FALSE(worker.busy());
+  EXPECT_EQ(worker.droppedCount(), 1U);
+}
+
+TEST_F(SerialWorkerTest, ARunnerThatThrowsAnythingLeavesTheWorkerUsableForLaterPosts)
+{
+  auto spawn_works = std::make_shared<std::atomic<bool>>(false);
+  auto queue = std::make_shared<ManualSpawnQueue>();
+  const BlockingCallRunner::Spawn spawn = [spawn_works, manual = queue->spawn()](std::function<void()> job) {
+    if (!spawn_works->load()) {
+      throw 42;
+    }
+    manual(std::move(job));
+  };
+  auto runner = std::make_shared<BlockingCallRunner>(BlockingCallRunner::Options{}, spawn);
+  SerialWorker worker(runner, "worker", 4U);
+  auto recorder = std::make_shared<Recorder>();
+
+  EXPECT_FALSE(worker.post([recorder]() { recorder->add(1); }));
+  EXPECT_FALSE(worker.busy());
+  EXPECT_EQ(worker.queuedCount(), 0U);
+  EXPECT_EQ(worker.droppedCount(), 1U);
+
+  spawn_works->store(true);
+  EXPECT_TRUE(worker.post([recorder]() { recorder->add(2); }));
+  queue->runAll();
+
+  EXPECT_EQ(recorder->values(), std::vector<int>{2});
+  EXPECT_FALSE(worker.busy());
+}
+
+TEST_F(SerialWorkerTest, TaskExceptionsAreLoggedThrottledWithAFoldedCount)
+{
+  const TestClock clock;
+  auto runner = makeManualRunner(BlockingCallRunner::Options{}, clock.now());
+  SerialWorker worker(runner, "worker", 8U);
+  test_support::ScopedLogCapture logs;
+  const auto failing = []() { throw std::runtime_error("task failed"); };
+
+  ASSERT_TRUE(worker.post(failing));
+  ASSERT_TRUE(worker.post(failing));
+  ASSERT_TRUE(worker.post(failing));
+  queue_->runAll();
+  clock.advance(std::chrono::seconds(6));
+  ASSERT_TRUE(worker.post(failing));
+  queue_->runAll();
+
+  EXPECT_EQ(
+    logs.fieldValues({"event=blocking_call_failed", "label=worker"}, "count"), (std::vector<std::string>{"1", "3"}));
+  EXPECT_EQ(logs.countLines({"event=blocking_call_failed", "task failed"}), 2U);
+  EXPECT_FALSE(worker.busy());
+}
+
+TEST_F(SerialWorkerTest, EachPostStartsItsDrainJobAtThatPostsPriority)
+{
+  BlockingCallRunner::Options options;
+  options.max_alive = 2U;
+  options.required_headroom = 1U;
+  auto runner = makeManualRunner(options);
+  ASSERT_TRUE(runner->run("first_occupier", [](BlockingCallRunner::Lease &) {}));
+  ASSERT_TRUE(runner->run("second_occupier", [](BlockingCallRunner::Lease &) {}));
+  SerialWorker worker(runner, "worker", 4U, Priority::Droppable);
+  auto recorder = std::make_shared<Recorder>();
+
+  EXPECT_FALSE(worker.post([recorder]() { recorder->add(1); }));
+  EXPECT_FALSE(worker.post([recorder]() { recorder->add(2); }, Priority::Droppable));
+  EXPECT_TRUE(worker.post([recorder]() { recorder->add(3); }, Priority::Required));
+  queue_->runAll();
+
+  EXPECT_EQ(recorder->values(), std::vector<int>{3});
+  EXPECT_EQ(worker.droppedCount(), 2U);
+  EXPECT_EQ(worker.requiredDroppedCount(), 0U);
+}
+
+TEST_F(SerialWorkerTest, AWorkerBuiltWithRequiredPriorityStillAcceptsADroppablePostOverrideAtTheCap)
+{
+  BlockingCallRunner::Options options;
+  options.max_alive = 1U;
+  options.required_headroom = 1U;
+  auto runner = makeManualRunner(options);
+  ASSERT_TRUE(runner->run("occupier", [](BlockingCallRunner::Lease &) {}));
+  SerialWorker worker(runner, "worker", 4U, Priority::Required);
+
+  EXPECT_FALSE(worker.post([]() {}, Priority::Droppable));
+  EXPECT_TRUE(worker.post([]() {}));
+}
+
+TEST_F(SerialWorkerTest, OverflowKeepsQueuedRequiredTasksAndDropsDroppableOnesFirst)
+{
+  auto runner = makeManualRunner();
+  SerialWorker worker(runner, "worker", 2U);
+  auto recorder = std::make_shared<Recorder>();
+  test_support::ScopedLogCapture logs;
+
+  ASSERT_TRUE(worker.post([recorder]() { recorder->add(1); }, Priority::Required));
+  ASSERT_TRUE(worker.post([recorder]() { recorder->add(2); }, Priority::Droppable));
+  ASSERT_TRUE(worker.post([recorder]() { recorder->add(3); }, Priority::Droppable));
+  EXPECT_EQ(worker.droppedCount(), 1U);
+  ASSERT_TRUE(worker.post([recorder]() { recorder->add(4); }, Priority::Required));
+
+  EXPECT_EQ(worker.droppedCount(), 2U);
+  EXPECT_EQ(worker.requiredDroppedCount(), 0U);
+  queue_->runAll();
+  EXPECT_EQ(recorder->values(), (std::vector<int>{1, 4}));
+  EXPECT_EQ(logs.countLines({"event=blocking_call_dropped"}), 0U);
+}
+
+TEST_F(SerialWorkerTest, OverflowDropsTheOldestRequiredTaskOnlyWhenNoDroppableOneRemains)
+{
+  auto runner = makeManualRunner();
+  SerialWorker worker(runner, "worker", 2U);
+  auto recorder = std::make_shared<Recorder>();
+  test_support::ScopedLogCapture logs;
+
+  ASSERT_TRUE(worker.post([recorder]() { recorder->add(1); }, Priority::Required));
+  ASSERT_TRUE(worker.post([recorder]() { recorder->add(2); }, Priority::Required));
+  ASSERT_TRUE(worker.post([recorder]() { recorder->add(3); }, Priority::Required));
+  ASSERT_TRUE(worker.post([recorder]() { recorder->add(4); }, Priority::Required));
+
+  EXPECT_EQ(worker.droppedCount(), 2U);
+  EXPECT_EQ(worker.requiredDroppedCount(), 2U);
+  queue_->runAll();
+  EXPECT_EQ(recorder->values(), (std::vector<int>{3, 4}));
+  EXPECT_EQ(logs.countLines({"event=blocking_call_dropped", "label=worker", "reason=queue_overflow"}), 1U);
+  EXPECT_EQ(
+    logs.fieldValues({"event=blocking_call_dropped", "reason=queue_overflow"}, "count"), std::vector<std::string>{"1"});
+}
+
+TEST_F(SerialWorkerTest, ARequiredTaskRefusedByTheRunnerIsCountedAsRequiredDropped)
+{
+  auto runner = makeManualRunner();
+  runner->close();
+  SerialWorker worker(runner, "worker", 4U);
+
+  EXPECT_FALSE(worker.post([]() {}, Priority::Required));
+
+  EXPECT_EQ(worker.droppedCount(), 1U);
+  EXPECT_EQ(worker.requiredDroppedCount(), 1U);
 }
 
 TEST_F(SerialWorkerTest, AThrowingTaskDoesNotEndTheDrain)

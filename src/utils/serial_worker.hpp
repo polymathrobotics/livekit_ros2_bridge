@@ -15,8 +15,10 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -24,14 +26,17 @@
 #include <utility>
 #include <vector>
 
+#include "rclcpp/logging.hpp"
 #include "utils/blocking_call_runner.hpp"
+#include "utils/event_throttle.hpp"
+#include "utils/log_event.hpp"
 
 namespace livekit_ros2_bridge::utils
 {
 
 // Runs posted tasks one at a time, in order, on a BlockingCallRunner thread; post() never waits.
-// Over capacity the oldest queued task is dropped and counted. A drain job lives only while tasks
-// are queued. The drain job holds the shared queue state, never the worker object.
+// Over capacity the oldest Droppable task is dropped, a Required one only when none is Droppable.
+// A drain job lives only while tasks are queued and holds the shared state, not the worker.
 class SerialWorker
 {
 public:
@@ -54,11 +59,19 @@ public:
     close();
   }
 
-  // Queues the task and returns true, or returns false (the task is destroyed unrun) when the worker
-  // is closed or the runner refuses to start a drain job. Never blocks on a running task.
+  // Same as post(task, priority) with the priority the worker was built with.
   bool post(Task task)
   {
+    return post(std::move(task), state_->priority);
+  }
+
+  // True means accepted, not that it will run: it is dropped (and counted) on overflow, close or a
+  // refused concurrent drain start. False destroys the task unrun: closed, or this post's own drain
+  // start was refused. A drain job this post starts uses `priority`. Never blocks.
+  bool post(Task task, BlockingCallRunner::Priority priority)
+  {
     std::vector<Task> discarded;
+    std::size_t required_dropped_by_overflow = 0U;
     bool start_drain = false;
     {
       const std::lock_guard<std::mutex> lock(state_->mutex);
@@ -66,22 +79,29 @@ public:
         discarded.push_back(std::move(task));
         return false;
       }
-      state_->queue.push_back(std::move(task));
+      state_->queue.push_back(Entry{std::move(task), priority});
       while (state_->queue.size() > state_->capacity) {
-        discarded.push_back(std::move(state_->queue.front()));
-        state_->queue.pop_front();
-        ++state_->dropped;
+        if (dropOneLocked(*state_, discarded)) {
+          ++required_dropped_by_overflow;
+        }
       }
       start_drain = !state_->draining;
       state_->draining = true;
     }
+    state_->logRequiredOverflow(required_dropped_by_overflow);
     if (!start_drain) {
       return true;
     }
 
     const std::shared_ptr<State> state = state_;
-    const bool started =
-      runner_->run(state->label, [state](BlockingCallRunner::Lease & lease) { drain(*state, lease); }, state->priority);
+    bool started = false;
+    try {
+      started =
+        runner_->run(state->label, [state](BlockingCallRunner::Lease & lease) { drain(*state, lease); }, priority);
+    } catch (...) {
+      // The runner is not supposed to throw, but the worker must not be left without a drain job.
+      started = false;
+    }
     if (started) {
       return true;
     }
@@ -89,11 +109,9 @@ public:
     // The tasks that queued behind this one while the runner refused are lost with it.
     {
       const std::lock_guard<std::mutex> lock(state->mutex);
-      state->dropped += state->queue.size();
       state->draining = false;
       while (!state->queue.empty()) {
-        discarded.push_back(std::move(state->queue.front()));
-        state->queue.pop_front();
+        dropOneLocked(*state, discarded, true);
       }
     }
     return false;
@@ -113,24 +131,33 @@ public:
     });
   }
 
-  // Drops everything queued and makes later posts fail. Never waits: a running task keeps running
-  // and the drain job exits when it returns.
+  // Drops everything queued and makes later posts fail, for good: there is no reopening. Never
+  // waits: a running task keeps running and the drain job exits when it returns.
   void close()
   {
-    std::deque<Task> discarded;
+    std::vector<Task> discarded;
     {
       const std::lock_guard<std::mutex> lock(state_->mutex);
       state_->closed = true;
-      state_->dropped += state_->queue.size();
-      discarded.swap(state_->queue);
+      while (!state_->queue.empty()) {
+        dropOneLocked(*state_, discarded, true);
+      }
     }
   }
 
-  // Tasks dropped because the queue was full, the runner refused, or the worker was closed.
+  // Accepted tasks that were dropped unrun: queue overflow, a refused drain start, or close().
+  // A post that returned false is not counted, since the caller knows it did not run.
   std::size_t droppedCount() const
   {
     const std::lock_guard<std::mutex> lock(state_->mutex);
     return state_->dropped;
+  }
+
+  // How many of the droppedCount() tasks were Required ones.
+  std::size_t requiredDroppedCount() const
+  {
+    const std::lock_guard<std::mutex> lock(state_->mutex);
+    return state_->required_dropped;
   }
 
   std::size_t queuedCount() const
@@ -147,13 +174,38 @@ public:
   }
 
 private:
+  static constexpr std::chrono::seconds kOverflowLogInterval{5};
+
+  struct Entry
+  {
+    Task task;
+    BlockingCallRunner::Priority priority;
+  };
+
   struct State
   {
     State(std::string label_in, std::size_t capacity_in, BlockingCallRunner::Priority priority_in)
     : label(std::move(label_in))
     , capacity(capacity_in)
     , priority(priority_in)
+    , overflow_throttle(kOverflowLogInterval)
     {}
+
+    // Required tasks are dropped rarely and mean lost work, so they are logged, throttled.
+    void logRequiredOverflow(std::size_t dropped_now)
+    {
+      for (std::size_t index = 0U; index < dropped_now; ++index) {
+        const std::size_t folded = overflow_throttle.record();
+        if (folded == 0U) {
+          continue;
+        }
+        LogEvent(rclcpp::get_logger("livekit_ros2_bridge.serial_worker"), "blocking_call_dropped")
+          .fieldOr("label", label)
+          .field("reason", "queue_overflow")
+          .field("count", folded)
+          .warn();
+      }
+    }
 
     const std::string label;
     const std::size_t capacity;
@@ -161,11 +213,38 @@ private:
 
     // One mutex covers these, so queue and draining change together: one consumer at a time.
     mutable std::mutex mutex;
-    std::deque<Task> queue;
+    std::deque<Entry> queue;
     bool draining = false;
     bool closed = false;
     std::size_t dropped = 0U;
+    std::size_t required_dropped = 0U;
+
+    EventThrottle overflow_throttle;
   };
+
+  // The caller holds the state mutex. Moves one queued task into `discarded` and counts it: the
+  // oldest Droppable one, or the oldest of all when `oldest_first` or none is Droppable. Returns
+  // whether the dropped task was Required.
+  static bool dropOneLocked(State & state, std::vector<Task> & discarded, bool oldest_first = false)
+  {
+    auto victim = state.queue.begin();
+    if (!oldest_first) {
+      const auto droppable = std::find_if(state.queue.begin(), state.queue.end(), [](const Entry & entry) {
+        return entry.priority == BlockingCallRunner::Priority::Droppable;
+      });
+      if (droppable != state.queue.end()) {
+        victim = droppable;
+      }
+    }
+    const bool was_required = victim->priority == BlockingCallRunner::Priority::Required;
+    discarded.push_back(std::move(victim->task));
+    state.queue.erase(victim);
+    ++state.dropped;
+    if (was_required) {
+      ++state.required_dropped;
+    }
+    return was_required;
+  }
 
   static void drain(State & state, BlockingCallRunner::Lease & lease)
   {
@@ -177,13 +256,14 @@ private:
           state.draining = false;
           return;
         }
-        task = std::move(state.queue.front());
+        task = std::move(state.queue.front().task);
         state.queue.pop_front();
       }
       try {
         task();
       } catch (...) {
         // A throwing task must not end the drain with the draining flag still set.
+        lease.logFailure(std::current_exception());
       }
       task = nullptr;
       lease.touch();

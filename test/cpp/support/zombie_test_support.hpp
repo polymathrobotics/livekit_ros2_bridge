@@ -121,6 +121,8 @@ inline void retireUnlessIdle(
   std::shared_ptr<void> owner,
   std::chrono::milliseconds grace = std::chrono::milliseconds(500))
 {
+  // Closed first, as ~Runtime does, so a job cannot start another one while the count is read.
+  runner->close();
   runner->waitIdle(grace);
   if (runner->aliveCount() == 0U) {
     return;

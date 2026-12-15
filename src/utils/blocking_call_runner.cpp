@@ -80,6 +80,7 @@ struct BlockingCallRunner::State
   , now(std::move(now_in))
   , outstanding_throttle(options_in.warn_interval)
   , dropped_throttle(options_in.warn_interval)
+  , failed_throttle(options_in.warn_interval)
   {}
 
   // The caller holds mutex.
@@ -87,17 +88,28 @@ struct BlockingCallRunner::State
   {
     Summary summary;
     summary.alive = entries.size();
+    bool found_oldest = false;
     for (const auto & [id, entry] : entries) {
       const auto age = std::chrono::duration_cast<std::chrono::milliseconds>(current - entry.touched_at);
       if (age > options.stuck_after) {
         ++summary.stuck;
       }
-      if (summary.oldest_label.empty() || age > summary.oldest_age) {
+      if (!found_oldest || age > summary.oldest_age) {
+        found_oldest = true;
         summary.oldest_label = entry.label;
         summary.oldest_age = age;
       }
     }
     return summary;
+  }
+
+  void removeEntry(std::uint64_t id)
+  {
+    const std::lock_guard<std::mutex> lock(mutex);
+    entries.erase(id);
+    if (entries.empty()) {
+      idle.notify_all();
+    }
   }
 
   bool callsForWarning(const Summary & summary) const
@@ -136,44 +148,54 @@ struct BlockingCallRunner::State
       .warn();
   }
 
+  // Logs the refusal and returns false, so run() can end with it; logging problems are swallowed.
+  bool refuse(const std::string & label, RefusalReason reason, Clock::time_point current)
+  {
+    try {
+      Summary summary;
+      {
+        const std::lock_guard<std::mutex> lock(mutex);
+        summary = summarizeLocked(current);
+      }
+      warnDropped(label, reason, summary, current);
+    } catch (...) {
+      // The refusal stands whether or not it could be logged.
+    }
+    return false;
+  }
+
+  void warnFailed(const std::string & label, std::exception_ptr error)
+  {
+    const std::size_t folded = failed_throttle.record(now());
+    if (folded == 0U) {
+      return;
+    }
+    LogEvent(kLogger, "blocking_call_failed")
+      .fieldOr("label", label)
+      .fieldException("error", error)
+      .field("count", folded)
+      .warn();
+  }
+
   const Options options;
   const Spawn spawn;
   const Now now;
 
   std::mutex mutex;
   std::condition_variable idle;
-  // Ordered by id, so the oldest job comes first.
   std::map<std::uint64_t, Entry> entries;
   std::uint64_t next_id = 1U;
   bool closed = false;
 
   EventThrottle outstanding_throttle;
   EventThrottle dropped_throttle;
+  EventThrottle failed_throttle;
 };
 
 BlockingCallRunner::Lease::Lease(std::shared_ptr<State> state, std::uint64_t id)
 : state_(std::move(state))
 , id_(id)
 {}
-
-BlockingCallRunner::Lease::Lease(Lease && other) noexcept
-: state_(std::move(other.state_))
-, id_(other.id_)
-{
-  other.id_ = 0U;
-}
-
-BlockingCallRunner::Lease & BlockingCallRunner::Lease::operator=(Lease && other) noexcept
-{
-  if (this == &other) {
-    return *this;
-  }
-  release();
-  state_ = std::move(other.state_);
-  id_ = other.id_;
-  other.id_ = 0U;
-  return *this;
-}
 
 BlockingCallRunner::Lease::~Lease()
 {
@@ -185,13 +207,7 @@ void BlockingCallRunner::Lease::release()
   if (state_ == nullptr) {
     return;
   }
-  {
-    const std::lock_guard<std::mutex> lock(state_->mutex);
-    state_->entries.erase(id_);
-    if (state_->entries.empty()) {
-      state_->idle.notify_all();
-    }
-  }
+  state_->removeEntry(id_);
   state_.reset();
   id_ = 0U;
 }
@@ -209,6 +225,22 @@ void BlockingCallRunner::Lease::touch()
   entry->second.touched_at = state_->now();
 }
 
+void BlockingCallRunner::Lease::logFailure(std::exception_ptr error)
+{
+  if (state_ == nullptr) {
+    return;
+  }
+  std::string label;
+  {
+    const std::lock_guard<std::mutex> lock(state_->mutex);
+    const auto entry = state_->entries.find(id_);
+    if (entry != state_->entries.end()) {
+      label = entry->second.label;
+    }
+  }
+  state_->warnFailed(label, error);
+}
+
 BlockingCallRunner::BlockingCallRunner()
 : BlockingCallRunner(Options{})
 {}
@@ -221,9 +253,9 @@ BlockingCallRunner::BlockingCallRunner(Options options, Spawn spawn, Now now)
 bool BlockingCallRunner::run(std::string label, std::function<void(Lease &)> job, Priority priority)
 {
   const std::shared_ptr<State> state = state_;
-  State::Summary summary;
   Clock::time_point current;
   std::uint64_t id = 0U;
+  bool at_cap = false;
   {
     const std::lock_guard<std::mutex> lock(state->mutex);
     if (state->closed) {
@@ -233,53 +265,47 @@ bool BlockingCallRunner::run(std::string label, std::function<void(Lease &)> job
     const std::size_t limit = priority == Priority::Required
                                 ? state->options.max_alive + state->options.required_headroom
                                 : state->options.max_alive;
-    if (state->entries.size() >= limit) {
-      summary = state->summarizeLocked(current);
-    } else {
+    at_cap = state->entries.size() >= limit;
+    if (!at_cap) {
       id = state->next_id++;
       state->entries.emplace(id, State::Entry{label, current});
-      summary = state->summarizeLocked(current);
     }
   }
 
-  if (id == 0U) {
-    state->warnDropped(label, RefusalReason::kCap, summary, current);
-    return false;
-  }
-  if (state->callsForWarning(summary)) {
-    state->warnOutstanding(summary, current);
+  if (at_cap) {
+    return state->refuse(label, RefusalReason::kCap, current);
   }
 
-  std::shared_ptr<Lease> lease(new Lease(state, id));
-  bool spawned = true;
+  // The lease owns the ledger slot from here on, so anything thrown below frees it.
+  std::shared_ptr<Lease> lease;
   try {
-    state->spawn([lease, label, job = std::move(job)]() mutable {
+    lease.reset(new Lease(state, id));
+    State::Summary summary;
+    {
+      const std::lock_guard<std::mutex> lock(state->mutex);
+      summary = state->summarizeLocked(current);
+    }
+    if (state->callsForWarning(summary)) {
+      state->warnOutstanding(summary, current);
+    }
+    state->spawn([state, lease, label, job = std::move(job)]() mutable {
       try {
         job(*lease);
       } catch (...) {
-        LogEvent(kLogger, "blocking_call_failed")
-          .fieldOr("label", label)
-          .fieldException("error", std::current_exception())
-          .warn();
+        state->warnFailed(label, std::current_exception());
       }
       // The job's captures go first, so the slot is not freed while they are still alive.
       job = nullptr;
       lease.reset();
     });
-  } catch (const std::exception &) {
-    spawned = false;
-  }
-  if (spawned) {
     return true;
+  } catch (...) {
+    // Fall through to the refusal below.
   }
 
   lease.reset();
-  {
-    const std::lock_guard<std::mutex> lock(state->mutex);
-    summary = state->summarizeLocked(current);
-  }
-  state->warnDropped(label, RefusalReason::kSpawnFailed, summary, current);
-  return false;
+  state->removeEntry(id);
+  return state->refuse(label, RefusalReason::kSpawnFailed, current);
 }
 
 std::size_t BlockingCallRunner::aliveCount() const
@@ -298,6 +324,12 @@ void BlockingCallRunner::close()
 {
   const std::lock_guard<std::mutex> lock(state_->mutex);
   state_->closed = true;
+}
+
+bool BlockingCallRunner::isClosed() const
+{
+  const std::lock_guard<std::mutex> lock(state_->mutex);
+  return state_->closed;
 }
 
 void BlockingCallRunner::reportStuck()
@@ -327,9 +359,9 @@ void BlockingCallRunner::retire(std::shared_ptr<void> owner)
   graveyard->push_back(std::move(owner));
 }
 
-void BlockingCallRunner::logAbandoned(std::size_t count)
+void BlockingCallRunner::logAbandoned(std::size_t abandoned)
 {
-  LogEvent(kLogger, "blocking_calls_abandoned").field("count", count).warn();
+  LogEvent(kLogger, "blocking_calls_abandoned").field("abandoned", abandoned).warn();
 }
 
 BlockingCallRunner::Spawn BlockingCallRunner::detachedThread()

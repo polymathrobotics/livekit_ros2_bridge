@@ -14,6 +14,7 @@
 
 #include "core/room_connection.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -463,14 +464,18 @@ public:
         .warn();
       return false;
     }
-    if (publication->subscribed()) {
+    // A pending job owns this track: subscribed() is not read, because the SDK writes that plain bool
+    // from the runner thread, a known race. A reconnect snapshot must not stack duplicate jobs.
+    if (!pending_subscribes_->contains(track_sid) && publication->subscribed()) {
       return true;
     }
 
     // setSubscribed() is a blocking FFI request: it runs as a job that holds only the publication,
     // never mutex_ or this.
     return queueRemoteTrackSubscribe(
-      *blocking_calls_, participant_identity, track_sid, [publication]() { publication->setSubscribed(true); });
+      *blocking_calls_, pending_subscribes_, participant_identity, track_sid, [publication]() {
+        publication->setSubscribed(true);
+      });
   }
 
   std::vector<RoomConnection::RemoteTrackSnapshotEntry> remoteTrackSnapshot() override
@@ -519,7 +524,9 @@ public:
     // write()/close() are uncancellable blocking calls, so they run as a runner job that holds a strong
     // reference to the room (keeping the local participant alive) and never the connection.
     queueByteStreamSend(
-      *blocking_calls_, [room = ref.room, topic, name, content_type, payload, destination_identity]() {
+      *blocking_calls_,
+      byte_stream_sends_,
+      [room = ref.room, topic, name, content_type, payload, destination_identity]() {
         // One backstop for the whole body: the writer constructor, write and both close() calls are
         // uncancellable FFI that throw on transfer errors and teardown races. Every failure is
         // logged here exactly once.
@@ -1110,6 +1117,9 @@ private:
   }
 
   const std::shared_ptr<utils::BlockingCallRunner> blocking_calls_ = std::make_shared<utils::BlockingCallRunner>();
+  // Shared with the jobs, which may outlive this connection.
+  const std::shared_ptr<ByteStreamSendCounter> byte_stream_sends_ = std::make_shared<ByteStreamSendCounter>(0U);
+  const std::shared_ptr<PendingRemoteSubscribes> pending_subscribes_ = std::make_shared<PendingRemoteSubscribes>();
 
   mutable std::mutex mutex_;
   std::thread connect_task_;
@@ -1141,24 +1151,109 @@ private:
 
 }  // namespace
 
-void queueByteStreamSend(utils::BlockingCallRunner & runner, std::function<void()> write)
+namespace
 {
-  const bool queued =
-    runner.run("byte_stream_send", [write = std::move(write)](utils::BlockingCallRunner::Lease &) { write(); });
-  if (!queued) {
-    throw std::runtime_error("Too many blocking SDK calls outstanding.");
+
+// Runs `release` once: on release() or when the last copy is destroyed, whichever comes first. A job
+// holds a copy, so the slot is freed whether the job finishes, throws or is discarded unrun.
+class ReleaseOnce
+{
+public:
+  explicit ReleaseOnce(std::function<void()> release)
+  : state_(std::make_shared<State>(std::move(release)))
+  {}
+
+  void release() const
+  {
+    state_->run();
   }
+
+private:
+  struct State
+  {
+    explicit State(std::function<void()> action_in)
+    : action(std::move(action_in))
+    {}
+
+    ~State()
+    {
+      run();
+    }
+
+    void run()
+    {
+      if (released.exchange(true)) {
+        return;
+      }
+      action();
+    }
+
+    const std::function<void()> action;
+    std::atomic<bool> released{false};
+  };
+
+  std::shared_ptr<State> state_;
+};
+
+}  // namespace
+
+void queueByteStreamSend(
+  utils::BlockingCallRunner & runner,
+  const std::shared_ptr<ByteStreamSendCounter> & outstanding,
+  std::function<void()> write)
+{
+  if (outstanding->fetch_add(1U) >= kMaxOutstandingByteStreamSends) {
+    outstanding->fetch_sub(1U);
+    throw std::runtime_error("Too many byte-stream sends outstanding.");
+  }
+
+  const ReleaseOnce slot([outstanding]() { outstanding->fetch_sub(1U); });
+  const bool queued =
+    runner.run("byte_stream_send", [slot, write = std::move(write)](utils::BlockingCallRunner::Lease &) { write(); });
+  if (queued) {
+    return;
+  }
+  slot.release();
+  if (runner.isClosed()) {
+    throw std::runtime_error("Blocking SDK calls are closed.");
+  }
+  throw std::runtime_error("Blocking SDK call was refused: too many outstanding or the thread could not start.");
+}
+
+bool PendingRemoteSubscribes::contains(const std::string & track_sid) const
+{
+  const std::lock_guard<std::mutex> lock(mutex_);
+  return track_sids_.count(track_sid) > 0U;
+}
+
+bool PendingRemoteSubscribes::tryAdd(const std::string & track_sid)
+{
+  const std::lock_guard<std::mutex> lock(mutex_);
+  return track_sids_.insert(track_sid).second;
+}
+
+void PendingRemoteSubscribes::remove(const std::string & track_sid)
+{
+  const std::lock_guard<std::mutex> lock(mutex_);
+  track_sids_.erase(track_sid);
 }
 
 bool queueRemoteTrackSubscribe(
   utils::BlockingCallRunner & runner,
+  const std::shared_ptr<PendingRemoteSubscribes> & pending,
   const std::string & participant_identity,
   const std::string & track_sid,
   std::function<void()> subscribe)
 {
-  return runner.run(
+  if (!pending->tryAdd(track_sid)) {
+    return true;
+  }
+
+  // Not under the pending lock: an inline spawn runs the job, and its release, before run() returns.
+  const ReleaseOnce entry([pending, track_sid]() { pending->remove(track_sid); });
+  const bool queued = runner.run(
     "remote_track_subscribe",
-    [participant_identity, track_sid, subscribe = std::move(subscribe)](utils::BlockingCallRunner::Lease &) {
+    [entry, participant_identity, track_sid, subscribe = std::move(subscribe)](utils::BlockingCallRunner::Lease &) {
       try {
         subscribe();
       } catch (...) {
@@ -1169,6 +1264,10 @@ bool queueRemoteTrackSubscribe(
           .warn();
       }
     });
+  if (!queued) {
+    entry.release();
+  }
+  return queued;
 }
 
 std::unique_ptr<RoomConnection> createRoomConnection()

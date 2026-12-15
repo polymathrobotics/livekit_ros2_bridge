@@ -350,21 +350,22 @@ public:
         throw std::runtime_error("simulated sendByteStream failure");
       }
     }
-    // Queued the way the SDK connection does it, so a refusal at the cap throws here too.
-    queueByteStreamSend(*blocking_calls_, [this, topic, name, content_type, payload, destination_identity]() {
-      std::function<void(const std::string & name)> hook;
-      {
+    // Queued the way the SDK connection does it, so a refusal at a cap throws here too.
+    queueByteStreamSend(
+      *blocking_calls_, byte_stream_sends_, [this, topic, name, content_type, payload, destination_identity]() {
+        std::function<void(const std::string & name)> hook;
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          hook = state->send_byte_stream_hook;
+        }
+        if (hook) {
+          hook(name);
+        }
         std::lock_guard<std::mutex> lock(mutex_);
-        hook = state->send_byte_stream_hook;
-      }
-      if (hook) {
-        hook(name);
-      }
-      std::lock_guard<std::mutex> lock(mutex_);
-      state->event_log.push_back("send_byte_stream:" + topic);
-      state->sent_byte_streams.push_back(
-        {topic, name, content_type, payload ? *payload : std::vector<std::uint8_t>{}, destination_identity});
-    });
+        state->event_log.push_back("send_byte_stream:" + topic);
+        state->sent_byte_streams.push_back(
+          {topic, name, content_type, payload ? *payload : std::vector<std::uint8_t>{}, destination_identity});
+      });
   }
 
   void unpublishVideoTrack(const std::shared_ptr<livekit::LocalVideoTrack> & track) override
@@ -875,6 +876,7 @@ private:
   mutable std::mutex mutex_;
   std::shared_ptr<ManualSpawnQueue> manual_jobs_;
   std::shared_ptr<utils::BlockingCallRunner> blocking_calls_;
+  const std::shared_ptr<ByteStreamSendCounter> byte_stream_sends_ = std::make_shared<ByteStreamSendCounter>(0U);
   std::atomic<int> next_track_id_{1};
   std::map<const livekit::LocalDataTrack *, std::string> data_track_names_;
   std::map<const livekit::LocalVideoTrack *, std::string> video_track_names_;

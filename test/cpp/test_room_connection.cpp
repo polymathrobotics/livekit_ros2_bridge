@@ -14,6 +14,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
@@ -78,6 +79,8 @@ class QueuedBlockingCallTest : public test_support::ZombieSafeFixture
 {
 protected:
   static constexpr std::chrono::milliseconds kReturnsWithin{2000};
+  static constexpr const char * kRunnerRefusedMessage =
+    "Blocking SDK call was refused: too many outstanding or the thread could not start.";
 
   static utils::BlockingCallRunner::Options singleSlotOptions()
   {
@@ -96,26 +99,58 @@ protected:
     EXPECT_TRUE(gate.waitEntered());
     return gate;
   }
+
+  static std::string refusalMessage(
+    const std::shared_ptr<FakeRoomConnection> & connection, const std::shared_ptr<ByteStreamSendCounter> & counter)
+  {
+    try {
+      queueByteStreamSend(*connection->blockingCalls(), counter, []() {});
+    } catch (const std::runtime_error & error) {
+      return error.what();
+    }
+    return "";
+  }
+
+  // Fills the byte-stream sub-limit with sends held on `gate`.
+  void fillByteStreamSubLimit(
+    const std::shared_ptr<FakeRoomConnection> & connection,
+    const std::shared_ptr<ByteStreamSendCounter> & counter,
+    const test_support::Gate & gate)
+  {
+    for (std::size_t sent = 0; sent < kMaxOutstandingByteStreamSends; ++sent) {
+      queueByteStreamSend(*connection->blockingCalls(), counter, [gate]() { gate.pass(); });
+    }
+    ASSERT_TRUE(gate.waitEntered(kMaxOutstandingByteStreamSends));
+  }
 };
 
 TEST_F(QueuedBlockingCallTest, SubscribeReturnsQueuedAndRunsOffTheCallingThread)
 {
   const auto connection = makeConnection();
   const auto gate = makeGate();
-  const auto job_thread = std::make_shared<std::thread::id>();
+  const auto pending = std::make_shared<PendingRemoteSubscribes>();
+
+  struct ThreadIds
+  {
+    std::thread::id caller;
+    std::thread::id job;
+  };
+
+  const auto thread_ids = std::make_shared<ThreadIds>();
 
   const auto runner = connection->blockingCalls();
   auto queued = std::make_shared<std::atomic<bool>>(false);
-  ASSERT_TRUE(test_support::finishesWithin(kReturnsWithin, [runner, gate, job_thread, queued]() {
-    queued->store(queueRemoteTrackSubscribe(*runner, "participant-1", "TR_a", [gate, job_thread]() {
-      *job_thread = std::this_thread::get_id();
+  ASSERT_TRUE(test_support::finishesWithin(kReturnsWithin, [runner, pending, gate, thread_ids, queued]() {
+    thread_ids->caller = std::this_thread::get_id();
+    queued->store(queueRemoteTrackSubscribe(*runner, pending, "participant-1", "TR_a", [gate, thread_ids]() {
+      thread_ids->job = std::this_thread::get_id();
       gate.pass();
     }));
   }));
 
   EXPECT_TRUE(queued->load());
   ASSERT_TRUE(gate.waitEntered());
-  EXPECT_NE(*job_thread, std::this_thread::get_id());
+  EXPECT_NE(thread_ids->job, thread_ids->caller);
 }
 
 TEST_F(QueuedBlockingCallTest, SubscribeFailureIsLoggedAsRemoteTrackSubscribeFailed)
@@ -125,7 +160,9 @@ TEST_F(QueuedBlockingCallTest, SubscribeFailureIsLoggedAsRemoteTrackSubscribeFai
   test_support::ScopedLogCapture log_capture;
 
   const bool queued = queueRemoteTrackSubscribe(
-    *connection->blockingCalls(), "participant-1", "TR_a", []() { throw std::runtime_error("subscribe exploded"); });
+    *connection->blockingCalls(), std::make_shared<PendingRemoteSubscribes>(), "participant-1", "TR_a", []() {
+      throw std::runtime_error("subscribe exploded");
+    });
 
   EXPECT_TRUE(queued);
   EXPECT_EQ(
@@ -143,12 +180,165 @@ TEST_F(QueuedBlockingCallTest, SubscribeReturnsFalseWhenTheRunnerRefusesTheJob)
   const auto connection = makeConnection(FakeSpawnMode::Thread, singleSlotOptions());
   occupyRunner(connection);
   auto ran = std::make_shared<std::atomic<bool>>(false);
+  const auto pending = std::make_shared<PendingRemoteSubscribes>();
 
-  const bool queued =
-    queueRemoteTrackSubscribe(*connection->blockingCalls(), "participant-1", "TR_a", [ran]() { ran->store(true); });
+  const bool queued = queueRemoteTrackSubscribe(
+    *connection->blockingCalls(), pending, "participant-1", "TR_a", [ran]() { ran->store(true); });
 
   EXPECT_FALSE(queued);
   EXPECT_FALSE(ran->load());
+  EXPECT_FALSE(pending->contains("TR_a"));
+}
+
+TEST_F(QueuedBlockingCallTest, DuplicateSubscribeForAPendingSidQueuesNothingUntilItFinishes)
+{
+  const auto connection = makeConnection();
+  const auto runner = connection->blockingCalls();
+  const auto pending = std::make_shared<PendingRemoteSubscribes>();
+  const auto gate = makeGate();
+  const auto later_runs = std::make_shared<std::atomic<int>>(0);
+  ASSERT_TRUE(queueRemoteTrackSubscribe(*runner, pending, "participant-1", "TR_a", [gate]() { gate.pass(); }));
+  ASSERT_TRUE(gate.waitEntered());
+
+  const bool duplicate_accepted =
+    queueRemoteTrackSubscribe(*runner, pending, "participant-1", "TR_a", [later_runs]() { later_runs->fetch_add(1); });
+
+  EXPECT_TRUE(duplicate_accepted);
+  EXPECT_TRUE(pending->contains("TR_a"));
+  EXPECT_EQ(runner->aliveCount(), 1U);
+
+  const bool other_sid_accepted =
+    queueRemoteTrackSubscribe(*runner, pending, "participant-1", "TR_b", [later_runs]() { later_runs->fetch_add(10); });
+  EXPECT_TRUE(other_sid_accepted);
+
+  gate.open();
+  ASSERT_TRUE(runner->waitIdle(kReturnsWithin));
+  EXPECT_EQ(later_runs->load(), 10);
+  EXPECT_FALSE(pending->contains("TR_a"));
+
+  const bool after_release = queueRemoteTrackSubscribe(
+    *runner, pending, "participant-1", "TR_a", [later_runs]() { later_runs->fetch_add(100); });
+  EXPECT_TRUE(after_release);
+  ASSERT_TRUE(runner->waitIdle(kReturnsWithin));
+  EXPECT_EQ(later_runs->load(), 110);
+}
+
+TEST_F(QueuedBlockingCallTest, SubscribeThatThrowsReleasesItsSid)
+{
+  const auto connection = makeConnection(FakeSpawnMode::Inline);
+  const auto pending = std::make_shared<PendingRemoteSubscribes>();
+  const auto runner = connection->blockingCalls();
+  ASSERT_TRUE(
+    queueRemoteTrackSubscribe(*runner, pending, "participant-1", "TR_a", []() { throw std::runtime_error("boom"); }));
+  EXPECT_FALSE(pending->contains("TR_a"));
+
+  auto ran = std::make_shared<std::atomic<bool>>(false);
+  EXPECT_TRUE(queueRemoteTrackSubscribe(*runner, pending, "participant-1", "TR_a", [ran]() { ran->store(true); }));
+  EXPECT_TRUE(ran->load());
+}
+
+TEST_F(QueuedBlockingCallTest, SubscribeDiscardedUnrunReleasesItsSid)
+{
+  const auto connection = makeConnection(FakeSpawnMode::Manual);
+  const auto pending = std::make_shared<PendingRemoteSubscribes>();
+  ASSERT_TRUE(queueRemoteTrackSubscribe(*connection->blockingCalls(), pending, "participant-1", "TR_a", []() {}));
+  ASSERT_TRUE(pending->contains("TR_a"));
+
+  connection->discardPendingJobs();
+
+  EXPECT_FALSE(pending->contains("TR_a"));
+}
+
+TEST_F(QueuedBlockingCallTest, ByteStreamSendRunsOffTheCallingThread)
+{
+  const auto connection = makeConnection();
+  const auto gate = makeGate();
+  const auto counter = std::make_shared<ByteStreamSendCounter>(0U);
+
+  struct ThreadIds
+  {
+    std::thread::id caller;
+    std::thread::id job;
+  };
+
+  const auto thread_ids = std::make_shared<ThreadIds>();
+  const auto runner = connection->blockingCalls();
+
+  ASSERT_TRUE(test_support::finishesWithin(kReturnsWithin, [runner, counter, gate, thread_ids]() {
+    thread_ids->caller = std::this_thread::get_id();
+    queueByteStreamSend(*runner, counter, [gate, thread_ids]() {
+      thread_ids->job = std::this_thread::get_id();
+      gate.pass();
+    });
+  }));
+
+  ASSERT_TRUE(gate.waitEntered());
+  EXPECT_NE(thread_ids->job, thread_ids->caller);
+}
+
+TEST_F(QueuedBlockingCallTest, ByteStreamSendsAreLimitedWithoutFillingTheRunner)
+{
+  const auto connection = makeConnection();
+  const auto runner = connection->blockingCalls();
+  const auto counter = std::make_shared<ByteStreamSendCounter>(0U);
+  const auto gate = makeGate();
+  fillByteStreamSubLimit(connection, counter, gate);
+
+  EXPECT_EQ(refusalMessage(connection, counter), "Too many byte-stream sends outstanding.");
+
+  // The shared runner still has room for other work, such as media jobs.
+  EXPECT_EQ(runner->aliveCount(), kMaxOutstandingByteStreamSends);
+  EXPECT_TRUE(runner->run("media", [](utils::BlockingCallRunner::Lease &) {}));
+
+  gate.open();
+  ASSERT_TRUE(runner->waitIdle(kReturnsWithin));
+  EXPECT_EQ(counter->load(), 0U);
+  EXPECT_EQ(refusalMessage(connection, counter), "");
+}
+
+TEST_F(QueuedBlockingCallTest, ByteStreamSendThatThrowsReleasesItsSlot)
+{
+  const auto connection = makeConnection(FakeSpawnMode::Inline);
+  const auto counter = std::make_shared<ByteStreamSendCounter>(0U);
+
+  for (std::size_t attempt = 0; attempt <= kMaxOutstandingByteStreamSends; ++attempt) {
+    ASSERT_NO_THROW(
+      queueByteStreamSend(*connection->blockingCalls(), counter, []() { throw std::runtime_error("write exploded"); }));
+  }
+
+  EXPECT_EQ(counter->load(), 0U);
+}
+
+TEST_F(QueuedBlockingCallTest, ByteStreamSendRefusedByTheRunnerReleasesItsSlot)
+{
+  const auto connection = makeConnection(FakeSpawnMode::Thread, singleSlotOptions());
+  occupyRunner(connection);
+  const auto counter = std::make_shared<ByteStreamSendCounter>(0U);
+
+  EXPECT_EQ(refusalMessage(connection, counter), kRunnerRefusedMessage);
+  EXPECT_EQ(counter->load(), 0U);
+}
+
+TEST_F(QueuedBlockingCallTest, ByteStreamSendDiscardedUnrunReleasesItsSlot)
+{
+  const auto connection = makeConnection(FakeSpawnMode::Manual);
+  const auto counter = std::make_shared<ByteStreamSendCounter>(0U);
+  queueByteStreamSend(*connection->blockingCalls(), counter, []() {});
+  ASSERT_EQ(counter->load(), 1U);
+
+  connection->discardPendingJobs();
+
+  EXPECT_EQ(counter->load(), 0U);
+}
+
+TEST_F(QueuedBlockingCallTest, ByteStreamSendThrowsNamingTheClosedRunner)
+{
+  const auto connection = makeConnection();
+  connection->blockingCalls()->close();
+  const auto counter = std::make_shared<ByteStreamSendCounter>(0U);
+
+  EXPECT_EQ(refusalMessage(connection, counter), "Blocking SDK calls are closed.");
+  EXPECT_EQ(counter->load(), 0U);
 }
 
 TEST_F(QueuedBlockingCallTest, SendByteStreamReturnsPromptlyWhileTheWriteIsHeld)
@@ -168,28 +358,22 @@ TEST_F(QueuedBlockingCallTest, SendByteStreamReturnsPromptlyWhileTheWriteIsHeld)
   EXPECT_EQ(connection->state->sent_byte_streams.front().name, "/map");
 }
 
-TEST_F(QueuedBlockingCallTest, SendByteStreamThrowsAtTheRunnerCap)
+TEST_F(QueuedBlockingCallTest, FakeSendByteStreamAppliesTheSameSubLimit)
 {
-  const auto connection = makeConnection(FakeSpawnMode::Thread, singleSlotOptions());
-  occupyRunner(connection);
+  const auto connection = makeConnection();
+  const auto gate = makeGate();
+  connection->state->send_byte_stream_hook = [gate](const std::string &) { gate.pass(); };
+  for (std::size_t sent = 0; sent < kMaxOutstandingByteStreamSends; ++sent) {
+    connection->sendByteStream(protocol::kEchoOnceTopic, "/map", protocol::kCdrContentType, makeCdr(), "participant-1");
+  }
+  ASSERT_TRUE(gate.waitEntered(kMaxOutstandingByteStreamSends));
 
   try {
     connection->sendByteStream(protocol::kEchoOnceTopic, "/map", protocol::kCdrContentType, makeCdr(), "participant-1");
     FAIL() << "Expected std::runtime_error";
   } catch (const std::runtime_error & error) {
-    EXPECT_STREQ(error.what(), "Too many blocking SDK calls outstanding.");
+    EXPECT_STREQ(error.what(), "Too many byte-stream sends outstanding.");
   }
-  EXPECT_TRUE(connection->state->sent_byte_streams.empty());
-}
-
-TEST_F(QueuedBlockingCallTest, SendByteStreamThrowsOnceTheRunnerIsClosed)
-{
-  const auto connection = makeConnection();
-  connection->blockingCalls()->close();
-
-  EXPECT_THROW(
-    connection->sendByteStream(protocol::kEchoOnceTopic, "/map", protocol::kCdrContentType, makeCdr(), "participant-1"),
-    std::runtime_error);
 }
 
 }  // namespace
