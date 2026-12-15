@@ -245,7 +245,7 @@ public:
       throw std::runtime_error(kLocalParticipantUnavailable);
     }
 
-    auto result = ref.participant->publishDataTrack(name);
+    auto result = callDataTrackPublish(name, [&ref, &name]() { return ref.participant->publishDataTrack(name); });
     if (!result) {
       const auto & error = result.error();
       LogEvent(kLogger, "data_track_publish_failed")
@@ -1150,18 +1150,93 @@ private:
 
 }  // namespace
 
+namespace
+{
+
+// Counts a byte-stream send slot while armed; allocate it before acquiring so allocation cannot leak it.
+class ByteStreamSlotGuard
+{
+public:
+  explicit ByteStreamSlotGuard(std::shared_ptr<ByteStreamSendCounter> outstanding)
+  : outstanding_(std::move(outstanding))
+  {}
+
+  ~ByteStreamSlotGuard()
+  {
+    if (acquired_) {
+      outstanding_->fetch_sub(1U);
+    }
+  }
+
+  bool acquire()
+  {
+    if (outstanding_->fetch_add(1U) >= kMaxOutstandingByteStreamSends) {
+      outstanding_->fetch_sub(1U);
+      return false;
+    }
+    acquired_ = true;
+    return true;
+  }
+
+private:
+  std::shared_ptr<ByteStreamSendCounter> outstanding_;
+  bool acquired_ = false;
+};
+
+// Removes a pending subscribe sid while armed; allocate it before tryAdd so allocation cannot leak it.
+class PendingSubscribeEntry
+{
+public:
+  PendingSubscribeEntry(std::shared_ptr<PendingRemoteSubscribes> pending, std::string track_sid)
+  : pending_(std::move(pending))
+  , track_sid_(std::move(track_sid))
+  {}
+
+  ~PendingSubscribeEntry()
+  {
+    if (armed_) {
+      pending_->remove(track_sid_);
+    }
+  }
+
+  void arm()
+  {
+    armed_ = true;
+  }
+
+private:
+  std::shared_ptr<PendingRemoteSubscribes> pending_;
+  std::string track_sid_;
+  bool armed_ = false;
+};
+
+}  // namespace
+
+DataTrackPublishResult callDataTrackPublish(
+  const std::string & track_name, const std::function<DataTrackPublishResult()> & publish_call)
+{
+  try {
+    return publish_call();
+  } catch (const std::runtime_error &) {
+    LogEvent(kLogger, "data_track_publish_failed")
+      .fieldOr("track_name", track_name)
+      .fieldException("error", std::current_exception())
+      .warn();
+    throw;
+  }
+}
+
 void queueByteStreamSend(
   utils::BlockingCallRunner & runner,
   const std::shared_ptr<ByteStreamSendCounter> & outstanding,
   std::function<void()> write)
 {
-  if (outstanding->fetch_add(1U) >= kMaxOutstandingByteStreamSends) {
-    outstanding->fetch_sub(1U);
+  const std::shared_ptr<ByteStreamSlotGuard> slot = std::make_shared<ByteStreamSlotGuard>(outstanding);
+  if (!slot->acquire()) {
     throw std::runtime_error("Too many byte-stream sends outstanding.");
   }
 
   // The last copy frees the slot, whether the job finishes, throws, is refused or is discarded unrun.
-  const std::shared_ptr<void> slot(nullptr, [outstanding](void *) { outstanding->fetch_sub(1U); });
   const bool queued =
     runner.run("byte_stream_send", [slot, write = std::move(write)](utils::BlockingCallRunner::Lease &) { write(); });
   if (queued) {
@@ -1196,12 +1271,13 @@ bool queueRemoteTrackSubscribe(
   const std::string & track_sid,
   std::function<void()> subscribe)
 {
+  const std::shared_ptr<PendingSubscribeEntry> entry = std::make_shared<PendingSubscribeEntry>(pending, track_sid);
   if (!pending->tryAdd(track_sid)) {
     return true;
   }
+  entry->arm();
 
   // Not under the pending lock: an inline spawn runs the job, and its release, before run() returns.
-  const std::shared_ptr<void> entry(nullptr, [pending, track_sid](void *) { pending->remove(track_sid); });
   return runner.run(
     "remote_track_subscribe",
     [entry, participant_identity, track_sid, subscribe = std::move(subscribe)](utils::BlockingCallRunner::Lease &) {

@@ -19,6 +19,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "core/room_connection.hpp"
@@ -26,6 +27,7 @@
 #include "protocol/constants.hpp"
 #include "support/detached_task.hpp"
 #include "support/fake_room_connection.hpp"
+#include "support/ros_test_support.hpp"
 #include "support/scoped_log_capture.hpp"
 #include "support/zombie_test_support.hpp"
 
@@ -69,6 +71,42 @@ TEST(RoomConnectionRemoteTrackTest, SubscribeAndSnapshotRefuseOutsideARoomEvent)
   const auto connection = createRoomConnection();
   EXPECT_FALSE(connection->subscribeRemoteTrack("participant-1", "TR_a"));
   EXPECT_TRUE(connection->remoteTrackSnapshot().empty());
+}
+
+TEST(RoomConnectionDataTrackTest, DirectSdkPublishThrowIsLoggedOnceAndRethrown)
+{
+  test_support::ScopedRclcppInit rclcpp_init;
+  test_support::ScopedLogCapture logs;
+
+  bool threw = false;
+  try {
+    (void)callDataTrackPublish(
+      "lkros.data.test", []() -> DataTrackPublishResult { throw std::runtime_error("sdk publish failed"); });
+  } catch (const std::runtime_error & error) {
+    threw = true;
+    EXPECT_STREQ(error.what(), "sdk publish failed");
+  }
+
+  EXPECT_TRUE(threw);
+  EXPECT_EQ(
+    logs.countLines({"event=data_track_publish_failed", "track_name=lkros.data.test", "error=\"sdk publish failed\""}),
+    1U);
+}
+
+TEST(RoomConnectionDataTrackTest, ReturnedSdkPublishErrorIsLeftForTheCallerToLog)
+{
+  test_support::ScopedRclcppInit rclcpp_init;
+  test_support::ScopedLogCapture logs;
+
+  const auto result = callDataTrackPublish("lkros.data.test", []() {
+    livekit::PublishDataTrackError error;
+    error.code = livekit::PublishDataTrackErrorCode::DISCONNECTED;
+    error.message = "not connected";
+    return DataTrackPublishResult::failure(std::move(error));
+  });
+
+  EXPECT_FALSE(result);
+  EXPECT_EQ(logs.countLines({"event=data_track_publish_failed"}), 0U);
 }
 
 // Runs the helpers the SDK connection queues its blocking calls through (and the fake sends through)
