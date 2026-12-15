@@ -17,9 +17,11 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -47,8 +49,17 @@ const auto kLogger = rclcpp::get_logger("livekit_ros2_bridge.audio_track_publish
 constexpr int kAudioSourceQueueSizeMs = 100;
 constexpr auto kFailureLogInterval = std::chrono::seconds(1);
 constexpr auto kLogThrottle = std::chrono::seconds(5);
-// Frames that wait behind a running capture; the oldest is dropped beyond this.
-constexpr std::size_t kWorkerQueueCapacity = 10U;
+// Safety bound on queued frames and worker tasks, far above what kMaxQueuedAudioDuration allows.
+constexpr std::size_t kMaxQueuedFrames = 1024U;
+
+std::chrono::microseconds frameDuration(const livekit::AudioFrame & frame)
+{
+  if (frame.sampleRate() <= 0) {
+    return std::chrono::microseconds{0};
+  }
+  return std::chrono::microseconds{
+    static_cast<std::int64_t>(frame.samplesPerChannel()) * 1'000'000 / frame.sampleRate()};
+}
 
 void tryUnpublish(RoomConnection & connection, const std::shared_ptr<livekit::LocalAudioTrack> & track) noexcept
 {
@@ -86,7 +97,8 @@ public:
 
   std::size_t droppedFrameCount() const
   {
-    return worker_->droppedCount();
+    const std::lock_guard<std::mutex> lock(backlog_mutex_);
+    return backlog_dropped_;
   }
 
   void close();
@@ -101,8 +113,11 @@ private:
     return seams_.now ? seams_.now() : std::chrono::steady_clock::now();
   }
 
-  void captureOnWorker(const livekit::AudioFrame & frame);
+  void captureNextBackloggedFrame(std::uint64_t failure_generation);
   void rethrowCaptureFailure();
+  void storeCaptureFailure(std::exception_ptr failure, std::uint64_t failure_generation);
+  // A restart makes a failure that an earlier pipeline's frame left behind stale.
+  void discardStoredCaptureFailure();
   void logDroppedFrames();
 
   // Publishes a source for the first frame; returns null while backing off, after a failed publish,
@@ -123,8 +138,8 @@ private:
   const std::chrono::milliseconds publish_retry_interval_;
   const Seams seams_;
 
-  // Guards closed_ and the stream, source and track handles, and late callbacks racing with close().
-  // Never held across an SDK call.
+  // Guards closed_, restart_failed_log_throttle_ and the stream, source and track handles. Never held
+  // across an SDK call; the on*Failed handlers log while holding it.
   mutable std::mutex mutex_;
   bool closed_ = false;
   // A source that stays broken fails every restart; log it once per interval.
@@ -141,12 +156,25 @@ private:
   // Throttle for transient-failure logging so a persistent hiccup cannot flood the log.
   std::chrono::steady_clock::time_point next_failure_log_{};
 
-  // A capture failure waits here for the next submitFrame().
+  // A capture failure waits here for the next submitFrame(). The generation advances at every
+  // restart, and a failure from a frame posted before it is discarded instead of stored.
   std::mutex failure_mutex_;
   std::exception_ptr capture_failure_;
   std::atomic<bool> capture_failed_{false};
+  std::atomic<std::uint64_t> failure_generation_{0U};
 
+  // Frames wait here, not in the worker, so the oldest can be dropped by their total duration.
+  // Each submitted frame also posts one task, which takes the oldest frame left, if any.
+  mutable std::mutex backlog_mutex_;
+  std::deque<livekit::AudioFrame> backlog_;
+  std::chrono::microseconds backlog_duration_{0};
+  std::size_t backlog_dropped_ = 0U;
+
+  // Drops are expected while the first publish stalls the worker, so they are not a warning until
+  // that publish has succeeded.
+  std::atomic<bool> first_publish_succeeded_{false};
   EventThrottle dropped_log_throttle_{kLogThrottle};
+  EventThrottle startup_dropped_log_throttle_{kLogThrottle};
   std::atomic<std::size_t> reported_dropped_{0U};
 
   // Last, so it is destroyed first and its queued frames go before the state they would use.
@@ -161,7 +189,7 @@ TrackPublisher::Core::Core(
 , publish_retry_interval_(publish_retry_interval)
 , seams_(std::move(seams))
 , worker_(std::make_unique<utils::SerialWorker>(
-    runner_, "audio_capture:" + spec_.stream_key, kWorkerQueueCapacity, utils::BlockingCallRunner::Priority::Droppable))
+    runner_, "audio_capture:" + spec_.stream_key, kMaxQueuedFrames, utils::BlockingCallRunner::Priority::Droppable))
 {}
 
 void TrackPublisher::Core::attachStream(std::unique_ptr<GStreamerStream> stream)
@@ -177,33 +205,88 @@ PipelineCallbacks TrackPublisher::Core::makePipelineCallbacks(
   std::function<bool()> is_shutdown, std::function<void(const std::string & reason)> on_failed)
 {
   // The stream lives in this core and is closed before it goes, so `this` outlives every callback.
+  // A pipeline failure leads to a restart, so it also retires the failures stored before it.
   return PipelineCallbacks{
     std::move(is_shutdown),
     [this](livekit::AudioFrame frame) { submitFrame(std::move(frame)); },
     [this](const std::string & error) { onSampleUnpackFailed(error); },
     [this](const std::string & error) { onCaptureFailed(error); },
-    std::move(on_failed),
+    [this, on_failed = std::move(on_failed)](const std::string & reason) {
+      discardStoredCaptureFailure();
+      if (on_failed) {
+        on_failed(reason);
+      }
+    },
   };
 }
 
 void TrackPublisher::Core::submitFrame(livekit::AudioFrame frame)
 {
   rethrowCaptureFailure();
+  const std::uint64_t failure_generation = failure_generation_.load(std::memory_order_acquire);
+
+  {
+    const std::lock_guard<std::mutex> lock(backlog_mutex_);
+    backlog_duration_ += frameDuration(frame);
+    backlog_.push_back(std::move(frame));
+    // The newest frame always stays, even when it alone is longer than the cap.
+    while (backlog_.size() > 1U && (backlog_duration_ > kMaxQueuedAudioDuration || backlog_.size() > kMaxQueuedFrames))
+    {
+      backlog_duration_ -= frameDuration(backlog_.front());
+      backlog_.pop_front();
+      ++backlog_dropped_;
+    }
+  }
 
   // The task holds the core weakly while queued and strongly while it runs.
-  worker_->postTo(weak_from_this(), [frame = std::move(frame)](Core & core) { core.captureOnWorker(frame); });
+  const bool posted = worker_->postTo(
+    weak_from_this(), [failure_generation](Core & core) { core.captureNextBackloggedFrame(failure_generation); });
+  if (!posted) {
+    // The runner refused the drain, so the worker lost its tasks and nothing will take the frames.
+    const std::lock_guard<std::mutex> lock(backlog_mutex_);
+    backlog_dropped_ += backlog_.size();
+    backlog_.clear();
+    backlog_duration_ = std::chrono::microseconds{0};
+  }
   logDroppedFrames();
 }
 
-void TrackPublisher::Core::captureOnWorker(const livekit::AudioFrame & frame)
+void TrackPublisher::Core::captureNextBackloggedFrame(std::uint64_t failure_generation)
 {
-  try {
-    capture(frame);
-  } catch (...) {
-    const std::lock_guard<std::mutex> lock(failure_mutex_);
-    capture_failure_ = std::current_exception();
-    capture_failed_.store(true, std::memory_order_release);
+  std::optional<livekit::AudioFrame> frame;
+  {
+    const std::lock_guard<std::mutex> lock(backlog_mutex_);
+    if (backlog_.empty()) {
+      return;
+    }
+    frame = std::move(backlog_.front());
+    backlog_.pop_front();
+    backlog_duration_ -= frameDuration(*frame);
   }
+
+  try {
+    capture(*frame);
+  } catch (...) {
+    storeCaptureFailure(std::current_exception(), failure_generation);
+  }
+}
+
+void TrackPublisher::Core::storeCaptureFailure(std::exception_ptr failure, std::uint64_t failure_generation)
+{
+  const std::lock_guard<std::mutex> lock(failure_mutex_);
+  if (failure_generation != failure_generation_.load(std::memory_order_acquire)) {
+    return;
+  }
+  capture_failure_ = std::move(failure);
+  capture_failed_.store(true, std::memory_order_release);
+}
+
+void TrackPublisher::Core::discardStoredCaptureFailure()
+{
+  const std::lock_guard<std::mutex> lock(failure_mutex_);
+  failure_generation_.fetch_add(1U, std::memory_order_acq_rel);
+  capture_failure_ = nullptr;
+  capture_failed_.store(false, std::memory_order_release);
 }
 
 void TrackPublisher::Core::rethrowCaptureFailure()
@@ -227,11 +310,13 @@ void TrackPublisher::Core::rethrowCaptureFailure()
 
 void TrackPublisher::Core::logDroppedFrames()
 {
-  const std::size_t dropped = worker_->droppedCount();
+  const std::size_t dropped = droppedFrameCount();
   const std::size_t previously_dropped = reported_dropped_.exchange(dropped, std::memory_order_acq_rel);
+  const bool published = first_publish_succeeded_.load(std::memory_order_acquire);
+  EventThrottle & throttle = published ? dropped_log_throttle_ : startup_dropped_log_throttle_;
   std::size_t pending = 0U;
   for (std::size_t counted = previously_dropped; counted < dropped; ++counted) {
-    const std::size_t recorded = dropped_log_throttle_.record();
+    const std::size_t recorded = throttle.record();
     if (recorded != 0U) {
       pending = recorded;
     }
@@ -240,11 +325,13 @@ void TrackPublisher::Core::logDroppedFrames()
     return;
   }
 
-  LogEvent(kLogger, "audio_stream_frames_dropped")
-    .fieldOr("stream_key", spec_.stream_key)
-    .fieldOr("track_name", spec_.track_name)
-    .field("count", pending)
-    .warn();
+  LogEvent event(kLogger, "audio_stream_frames_dropped");
+  event.fieldOr("stream_key", spec_.stream_key).fieldOr("track_name", spec_.track_name).field("count", pending);
+  if (published) {
+    event.warn();
+    return;
+  }
+  event.info();
 }
 
 void TrackPublisher::Core::capture(const livekit::AudioFrame & frame)
@@ -325,6 +412,7 @@ std::shared_ptr<livekit::AudioSource> TrackPublisher::Core::publishSource(const 
       source_ = source;
       track_ = track;
       captured_frame_logged_ = false;
+      first_publish_succeeded_.store(true, std::memory_order_release);
       return source;
     }
   }
@@ -370,6 +458,11 @@ void TrackPublisher::Core::close()
   // Drops the queued frames. A running task finishes on its own thread; one that is mid-publish
   // sees closed_ and unpublishes its late track itself.
   worker_->close();
+  {
+    const std::lock_guard<std::mutex> lock(backlog_mutex_);
+    backlog_.clear();
+    backlog_duration_ = std::chrono::microseconds{0};
+  }
   if (gstreamer_stream != nullptr) {
     gstreamer_stream->close();
   }
@@ -385,7 +478,7 @@ void TrackPublisher::Core::unpublishOnRunner(
 
   RoomConnection * const connection = &connection_;
   runner_->run(
-    "audio_unpublish",
+    "audio_unpublish:" + spec_.track_name,
     [connection, track = std::move(track), source = std::move(source)](utils::BlockingCallRunner::Lease &) mutable {
       tryUnpublish(*connection, track);
       track.reset();
@@ -422,6 +515,7 @@ void TrackPublisher::Core::onCaptureFailed(const std::string & error)
 
 void TrackPublisher::Core::onRestartFailed(const std::string & error)
 {
+  discardStoredCaptureFailure();
   std::lock_guard<std::mutex> lock(mutex_);
   if (closed_) {
     return;
@@ -445,8 +539,10 @@ std::shared_ptr<TrackPublisher> TrackPublisher::create(
   auto publisher =
     std::make_shared<TrackPublisher>(connection, std::move(spec), publish_retry_interval, std::move(seams));
   auto stream = std::make_unique<GStreamerStream>(publisher->spec(), *publisher);
-  stream->start();
+  GStreamerStream * const started_stream = stream.get();
+  // Attached first, so a start() that throws still leaves the stream owned and closed with the publisher.
   publisher->core_->attachStream(std::move(stream));
+  started_stream->start();
   return publisher;
 }
 

@@ -43,6 +43,30 @@
 namespace livekit_ros2_bridge::audio
 {
 
+// Reaches the pipeline's callback counter, which a real start can't be made to race on demand.
+struct GStreamerPipelineTestAccess
+{
+  static bool beginCallback(GStreamerPipeline & pipeline)
+  {
+    return pipeline.beginCallback();
+  }
+
+  static void endCallback(GStreamerPipeline & pipeline)
+  {
+    pipeline.endCallback();
+  }
+
+  static void resumeCallbacks(GStreamerPipeline & pipeline)
+  {
+    pipeline.resumeCallbacks();
+  }
+
+  static std::size_t callbackState(const GStreamerPipeline & pipeline)
+  {
+    return pipeline.callback_state_.load();
+  }
+};
+
 namespace
 {
 
@@ -115,6 +139,45 @@ TEST_F(AudioStreamTest, PipelineStartRejectsNamedNonAppSink)
 
   expectStartErrorContains(
     pipeline, "audiotestsrc is-live=true ! fakesink name=bridge_audio_sink", "must be a GstAppSink");
+}
+
+// A callback such as requestKeyFrame() can be running when a restart resumes the callbacks. Resuming
+// must leave its count alone, or its end underflows the counter and every later sample is refused.
+TEST_F(AudioStreamTest, ResumingCallbacksKeepsTheCountOfACallbackThatIsStillRunning)
+{
+  GStreamerPipeline pipeline(makeNoOpPipelineCallbacks());
+
+  ASSERT_TRUE(GStreamerPipelineTestAccess::beginCallback(pipeline));
+  GStreamerPipelineTestAccess::resumeCallbacks(pipeline);
+  GStreamerPipelineTestAccess::endCallback(pipeline);
+
+  EXPECT_EQ(GStreamerPipelineTestAccess::callbackState(pipeline), 0U);
+  EXPECT_TRUE(GStreamerPipelineTestAccess::beginCallback(pipeline));
+  GStreamerPipelineTestAccess::endCallback(pipeline);
+}
+
+// Without a pipeline there is nothing to stop, but a callback can still be running, so stop() must
+// refuse new ones all the same.
+TEST_F(AudioStreamTest, StoppingAPipelineWithoutAnActivePipelineStopsAdmittingCallbacks)
+{
+  GStreamerPipeline pipeline(makeNoOpPipelineCallbacks());
+
+  pipeline.stop();
+
+  EXPECT_FALSE(GStreamerPipelineTestAccess::beginCallback(pipeline));
+}
+
+TEST_F(AudioStreamTest, APipelineStillStartsAfterAStopWithoutAnActivePipeline)
+{
+  GStreamerPipeline pipeline(makeNoOpPipelineCallbacks());
+  pipeline.stop();
+
+  pipeline.start("audiotestsrc is-live=true ! appsink name=bridge_audio_sink");
+
+  EXPECT_TRUE(pipeline.isActive());
+  EXPECT_TRUE(GStreamerPipelineTestAccess::beginCallback(pipeline));
+  GStreamerPipelineTestAccess::endCallback(pipeline);
+  pipeline.stop();
 }
 
 TEST_F(AudioStreamTest, PipelineContainsNonStandardCallbackExceptions)

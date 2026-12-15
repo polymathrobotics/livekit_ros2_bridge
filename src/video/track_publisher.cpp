@@ -239,14 +239,17 @@ private:
 
   void runEncodedTask(
     std::uint64_t sequence,
+    std::uint64_t failure_generation,
     EncodedVideoFrame encoded,
     const std::shared_ptr<const std::function<void()>> & request_key_frame,
     bool discontinuous);
-  void requestKeyFrameFromWorker(const std::function<void()> & request_key_frame);
+  void requestKeyFrameFromWorker(const std::function<void()> & request_key_frame, std::uint64_t failure_generation);
 
   bool isClosed();
   void rethrowStoredFailure();
-  void storeFailure(std::exception_ptr failure);
+  void storeFailure(std::exception_ptr failure, std::uint64_t failure_generation);
+  // A restart makes a failure that an earlier pipeline's frame left behind stale.
+  void discardStoredFailure();
 
   RoomConnection & connection_;
   const StreamSpec spec_;
@@ -257,7 +260,8 @@ private:
   const std::shared_ptr<utils::BlockingCallRunner> runner_;
   const std::unique_ptr<utils::SerialWorker> worker_;
 
-  // Guards the handles and closed_, and nothing else. Never held across an SDK call or a log line.
+  // Guards closed_, restart_failed_log_throttle_ and the stream, source and track handles. Never held
+  // across an SDK call; the on*Failed handlers log while holding it.
   std::mutex mutex_;
   bool closed_ = false;
   std::shared_ptr<RosStream> ros_stream_;
@@ -268,10 +272,12 @@ private:
   // A source that stays broken fails every restart; log it once per interval.
   EventThrottle restart_failed_log_throttle_{kLogThrottle};
 
-  // Set by the worker, thrown by the next submit on a pipeline thread so the pipeline restarts.
+  // Set by the worker, thrown by the next submit on a pipeline thread so the pipeline restarts. The
+  // generation advances at every restart, and a failure from a task posted before it is discarded.
   std::mutex failure_mutex_;
   std::exception_ptr stored_failure_;
   std::atomic<bool> has_stored_failure_{false};
+  std::atomic<std::uint64_t> failure_generation_{0U};
 
   // Numbers every posted encoded task, so the worker can tell that the queue dropped some.
   std::atomic<std::uint64_t> next_sequence_{0U};
@@ -321,14 +327,15 @@ std::shared_ptr<TrackPublisher> TrackPublisher::create(
     connection, std::move(spec), nullptr, nullptr, std::move(send_raw_frame), std::move(send_encoded_frame));
   if (std::holds_alternative<OtherInput>(publisher->spec().input)) {
     auto stream = std::make_shared<GStreamerStream>(publisher->spec(), *publisher);
+    // Attached before start(), so a start() that throws leaves the stream owned and closed with the publisher.
+    publisher->core_->attachStream(stream);
     stream->start();
-    publisher->core_->attachStream(std::move(stream));
     return publisher;
   }
 
   auto stream = std::make_shared<RosStream>(std::move(node_interfaces), publisher->spec(), qos_config, *publisher);
+  publisher->core_->attachStream(stream);
   stream->start();
-  publisher->core_->attachStream(std::move(stream));
   return publisher;
 }
 
@@ -424,7 +431,7 @@ TrackPublisher::Core::Core(
 , send_raw_frame_(std::move(send_raw_frame))
 , send_encoded_frame_(std::move(send_encoded_frame))
 , runner_(connection.blockingCalls())
-, worker_(std::make_unique<utils::SerialWorker>(runner_, "video_capture", queueCapacity(spec_)))
+, worker_(std::make_unique<utils::SerialWorker>(runner_, "video_capture:" + spec_.stream_key, queueCapacity(spec_)))
 {
   if (read_encoded_feedback_ == nullptr) {
     read_encoded_feedback_ = [](const livekit::EncodedVideoSource & source) { return source.takeFeedback(); };
@@ -474,7 +481,12 @@ PipelineCallbacks TrackPublisher::Core::makePipelineCallbacks(
   };
   callbacks.on_unpack_failed = [this](const std::string & error) { onSampleUnpackFailed(error); };
   callbacks.on_capture_failed = [this](const std::string & error) { onCaptureFailed(error); };
-  callbacks.on_failed = std::move(on_failed);
+  callbacks.on_failed = [this, on_failed = std::move(on_failed)](const std::string & reason) {
+    discardStoredFailure();
+    if (on_failed) {
+      on_failed(reason);
+    }
+  };
   return callbacks;
 }
 
@@ -488,12 +500,23 @@ PipelineCallbacks TrackPublisher::Core::makeEncodedPipelineCallbacks(
   callbacks.is_shutdown = std::move(is_shutdown);
   callbacks.on_unpack_failed = [this](const std::string & error) { onSampleUnpackFailed(error); };
   callbacks.on_capture_failed = [this](const std::string & error) { onCaptureFailed(error); };
-  callbacks.on_failed = std::move(on_failed);
+  callbacks.on_failed = [this, on_failed = std::move(on_failed)](const std::string & reason) {
+    discardStoredFailure();
+    if (on_failed) {
+      on_failed(reason);
+    }
+  };
   const auto shared_request = std::make_shared<const std::function<void()>>(std::move(request_key_frame));
   callbacks.on_encoded_frame = [this, shared_request](EncodedVideoFrame encoded, bool discontinuous) {
     submitEncoded(std::move(encoded), shared_request, discontinuous);
   };
-  callbacks.on_caps_mismatch = std::move(on_caps_mismatch);
+  callbacks.on_caps_mismatch = [this, on_caps_mismatch = std::move(on_caps_mismatch)](
+                                 const std::string & reason, const std::string & offered_caps) {
+    discardStoredFailure();
+    if (on_caps_mismatch) {
+      on_caps_mismatch(reason, offered_caps);
+    }
+  };
   return callbacks;
 }
 
@@ -520,23 +543,35 @@ void TrackPublisher::Core::rethrowStoredFailure()
   }
 }
 
-void TrackPublisher::Core::storeFailure(std::exception_ptr failure)
+void TrackPublisher::Core::storeFailure(std::exception_ptr failure, std::uint64_t failure_generation)
 {
   const std::lock_guard<std::mutex> lock(failure_mutex_);
+  if (failure_generation != failure_generation_.load(std::memory_order_acquire)) {
+    return;
+  }
   stored_failure_ = std::move(failure);
   has_stored_failure_.store(true, std::memory_order_release);
+}
+
+void TrackPublisher::Core::discardStoredFailure()
+{
+  const std::lock_guard<std::mutex> lock(failure_mutex_);
+  failure_generation_.fetch_add(1U, std::memory_order_acq_rel);
+  stored_failure_ = nullptr;
+  has_stored_failure_.store(false, std::memory_order_release);
 }
 
 void TrackPublisher::Core::submitFrame(livekit::VideoFrame frame, std::int64_t timestamp_us)
 {
   rethrowStoredFailure();
+  const std::uint64_t failure_generation = failure_generation_.load(std::memory_order_acquire);
   // The task queue needs a copyable task, and a frame can only move.
   const auto shared_frame = std::make_shared<livekit::VideoFrame>(std::move(frame));
-  (void)worker_->postTo(weak_from_this(), [shared_frame, timestamp_us](Core & core) {
+  (void)worker_->postTo(weak_from_this(), [shared_frame, timestamp_us, failure_generation](Core & core) {
     try {
       core.captureOnWorker(*shared_frame, timestamp_us);
     } catch (...) {
-      core.storeFailure(std::current_exception());
+      core.storeFailure(std::current_exception(), failure_generation);
     }
   });
 }
@@ -545,15 +580,22 @@ void TrackPublisher::Core::submitEncoded(
   EncodedVideoFrame encoded, std::shared_ptr<const std::function<void()>> request_key_frame, bool discontinuous)
 {
   rethrowStoredFailure();
+  const std::uint64_t failure_generation = failure_generation_.load(std::memory_order_acquire);
   const std::uint64_t sequence = next_sequence_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
   (void)worker_->postTo(
     weak_from_this(),
-    [sequence, encoded = std::move(encoded), request_key_frame = std::move(request_key_frame), discontinuous](
-      Core & core) mutable { core.runEncodedTask(sequence, std::move(encoded), request_key_frame, discontinuous); });
+    [sequence,
+     failure_generation,
+     encoded = std::move(encoded),
+     request_key_frame = std::move(request_key_frame),
+     discontinuous](Core & core) mutable {
+      core.runEncodedTask(sequence, failure_generation, std::move(encoded), request_key_frame, discontinuous);
+    });
 }
 
 void TrackPublisher::Core::runEncodedTask(
   std::uint64_t sequence,
+  std::uint64_t failure_generation,
   EncodedVideoFrame encoded,
   const std::shared_ptr<const std::function<void()>> & request_key_frame,
   bool discontinuous)
@@ -568,16 +610,17 @@ void TrackPublisher::Core::runEncodedTask(
     }
     outcome = captureEncodedOnWorker(std::move(encoded), discontinuous || follows_dropped_task);
   } catch (...) {
-    storeFailure(std::current_exception());
+    storeFailure(std::current_exception(), failure_generation);
     return;
   }
   if (outcome.key_frame_needed && request_key_frame != nullptr) {
-    requestKeyFrameFromWorker(*request_key_frame);
+    requestKeyFrameFromWorker(*request_key_frame, failure_generation);
   }
 }
 
 // Holds the GStreamer stream, if the publisher owns it, so a close() cannot free it mid-request.
-void TrackPublisher::Core::requestKeyFrameFromWorker(const std::function<void()> & request_key_frame)
+void TrackPublisher::Core::requestKeyFrameFromWorker(
+  const std::function<void()> & request_key_frame, std::uint64_t failure_generation)
 {
   std::shared_ptr<GStreamerStream> stream_keepalive;
   {
@@ -591,7 +634,7 @@ void TrackPublisher::Core::requestKeyFrameFromWorker(const std::function<void()>
   try {
     request_key_frame();
   } catch (...) {
-    storeFailure(std::current_exception());
+    storeFailure(std::current_exception(), failure_generation);
   }
 }
 
@@ -939,6 +982,8 @@ bool TrackPublisher::Core::sendEncodedFrameOnWorker(
 
 void TrackPublisher::Core::awaitKeyFrame()
 {
+  // A restart: a failure stored by a frame of the old pipeline must not be thrown into the new one.
+  discardStoredFailure();
   // A control task, so it runs after the frames already queued. If it cannot be posted, the next
   // encoded task acts on the flag instead.
   const std::uint64_t sequence = next_sequence_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
@@ -1071,7 +1116,7 @@ void TrackPublisher::Core::close()
   // The SDK call and the handles' release move to a runner thread, so this never waits on them.
   RoomConnection * connection = &connection_;
   (void)runner_->run(
-    "video_unpublish",
+    "video_unpublish:" + spec_.track_name,
     [connection, track, source, encoded_source](utils::BlockingCallRunner::Lease &) {
       tryUnpublish(*connection, track);
     },
@@ -1106,6 +1151,7 @@ void TrackPublisher::Core::onCaptureFailed(const std::string & error)
 
 void TrackPublisher::Core::onRestartFailed(const std::string & error)
 {
+  discardStoredFailure();
   const std::lock_guard<std::mutex> lock(mutex_);
   if (closed_) {
     return;

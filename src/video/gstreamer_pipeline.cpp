@@ -366,7 +366,8 @@ void GStreamerPipeline::endCallback()
 
 void GStreamerPipeline::resumeCallbacks()
 {
-  callback_state_.store(0U, std::memory_order_release);
+  // Keeps the count: a callback that began before this ends after it, and must not underflow it.
+  (void)callback_state_.fetch_and(kCallbackCountMask, std::memory_order_acq_rel);
 }
 
 void GStreamerPipeline::stopCallbacksAndWait()
@@ -465,6 +466,8 @@ void GStreamerPipeline::start(const std::string & description, bool require_apps
 void GStreamerPipeline::stop()
 {
   if (pipeline_ == nullptr) {
+    // No pipeline to quiesce, but a callback may still be running; stop admitting and wait for it.
+    stopCallbacksAndWait();
     return;
   }
 

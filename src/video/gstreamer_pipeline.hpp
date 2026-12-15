@@ -88,6 +88,8 @@ public:
   void requestKeyFrame();
 
 private:
+  friend struct GStreamerPipelineTestAccess;
+
   bool beginCallback();
   void endCallback();
   void resumeCallbacks();

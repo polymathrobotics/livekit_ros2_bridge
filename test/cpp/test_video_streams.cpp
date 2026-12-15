@@ -58,6 +58,30 @@
 namespace livekit_ros2_bridge::video
 {
 
+// Reaches the pipeline's callback counter, which a real start can't be made to race on demand.
+struct GStreamerPipelineTestAccess
+{
+  static bool beginCallback(GStreamerPipeline & pipeline)
+  {
+    return pipeline.beginCallback();
+  }
+
+  static void endCallback(GStreamerPipeline & pipeline)
+  {
+    pipeline.endCallback();
+  }
+
+  static void resumeCallbacks(GStreamerPipeline & pipeline)
+  {
+    pipeline.resumeCallbacks();
+  }
+
+  static std::size_t callbackState(const GStreamerPipeline & pipeline)
+  {
+    return pipeline.callback_state_.load();
+  }
+};
+
 namespace
 {
 
@@ -295,6 +319,45 @@ TEST_F(StreamTest, PipelineCanRestartWithoutFrames)
     EXPECT_EQ(pipeline.appsrc(), nullptr);
     EXPECT_FALSE(pipeline.isActive());
   }
+}
+
+// A callback such as requestKeyFrame() can be running when a restart resumes the callbacks. Resuming
+// must leave its count alone, or its end underflows the counter and every later sample is refused.
+TEST_F(StreamTest, ResumingCallbacksKeepsTheCountOfACallbackThatIsStillRunning)
+{
+  GStreamerPipeline pipeline(test_support::makeNoOpVideoPipelineCallbacks());
+
+  ASSERT_TRUE(GStreamerPipelineTestAccess::beginCallback(pipeline));
+  GStreamerPipelineTestAccess::resumeCallbacks(pipeline);
+  GStreamerPipelineTestAccess::endCallback(pipeline);
+
+  EXPECT_EQ(GStreamerPipelineTestAccess::callbackState(pipeline), 0U);
+  EXPECT_TRUE(GStreamerPipelineTestAccess::beginCallback(pipeline));
+  GStreamerPipelineTestAccess::endCallback(pipeline);
+}
+
+// Without a pipeline there is nothing to stop, but a callback can still be running, so stop() must
+// refuse new ones all the same.
+TEST_F(StreamTest, StoppingAPipelineWithoutAnActivePipelineStopsAdmittingCallbacks)
+{
+  GStreamerPipeline pipeline(test_support::makeNoOpVideoPipelineCallbacks());
+
+  pipeline.stop();
+
+  EXPECT_FALSE(GStreamerPipelineTestAccess::beginCallback(pipeline));
+}
+
+TEST_F(StreamTest, APipelineStillStartsAfterAStopWithoutAnActivePipeline)
+{
+  GStreamerPipeline pipeline(test_support::makeNoOpVideoPipelineCallbacks());
+  pipeline.stop();
+
+  pipeline.start("appsrc name=bridge_video_src is-live=true ! appsink name=bridge_video_sink", true);
+
+  EXPECT_TRUE(pipeline.isActive());
+  EXPECT_TRUE(GStreamerPipelineTestAccess::beginCallback(pipeline));
+  GStreamerPipelineTestAccess::endCallback(pipeline);
+  pipeline.stop();
 }
 
 TEST_F(StreamTest, PipelineContainsNonStandardCallbackExceptions)

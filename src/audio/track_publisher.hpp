@@ -40,6 +40,8 @@ class TrackPublisher final
 public:
   // Backoff before a capture retries the publish after a LiveKit publish failure.
   static constexpr std::chrono::milliseconds kDefaultPublishRetryInterval{250};
+  // Longest audio that may wait behind a running capture; the oldest frames are dropped beyond it.
+  static constexpr std::chrono::milliseconds kMaxQueuedAudioDuration{100};
 
   // Test seams; an empty member selects the production behaviour.
   struct Seams
@@ -79,15 +81,16 @@ public:
   void capture(const livekit::AudioFrame & frame);
 
   // The pipeline's entry: queues the frame for the publisher's worker and returns without waiting
-  // for any SDK call. A full queue drops the oldest frame. Throws the failure that the capture of
-  // an earlier frame left behind, so the pipeline's failure path runs.
+  // for any SDK call. Beyond kMaxQueuedAudioDuration the oldest frames are dropped. Throws the
+  // failure that the capture of an earlier frame left behind, so the pipeline's failure path runs.
   void submitFrame(livekit::AudioFrame frame);
 
-  // Frames dropped because the queue was full or the runner refused to run them.
+  // Frames dropped because the queue held too much audio or the runner refused to run them.
   std::size_t droppedFrameCount() const;
 
 private:
   friend class GStreamerStream;
+  friend struct TrackPublisherTestAccess;
   class Core;
 
   // May be invoked from GStreamer or LiveKit worker threads after close() starts.

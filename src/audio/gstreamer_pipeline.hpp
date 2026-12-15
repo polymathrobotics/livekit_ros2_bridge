@@ -56,6 +56,8 @@ public:
   void stop();
 
 private:
+  friend struct GStreamerPipelineTestAccess;
+
   bool beginCallback();
   void endCallback();
   void resumeCallbacks();

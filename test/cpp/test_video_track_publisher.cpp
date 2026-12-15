@@ -35,6 +35,7 @@
 #include "support/ros_test_support.hpp"
 #include "support/scoped_log_capture.hpp"
 #include "support/zombie_test_support.hpp"
+#include "utils/blocking_call_runner.hpp"
 #include "video/gstreamer_pipeline.hpp"
 #include "video/track_publisher.hpp"
 
@@ -44,9 +45,10 @@ namespace livekit_ros2_bridge::video
 // Hands tests the callbacks a pipeline calls, so they can play the pipeline's thread.
 struct TrackPublisherTestAccess
 {
-  static PipelineCallbacks rawCallbacks(TrackPublisher & publisher)
+  static PipelineCallbacks rawCallbacks(
+    TrackPublisher & publisher, std::function<void(const std::string &)> on_failed = [](const std::string &) {})
   {
-    return publisher.makePipelineCallbacks([]() { return false; }, [](const std::string &) {});
+    return publisher.makePipelineCallbacks([]() { return false; }, std::move(on_failed));
   }
 
   static PipelineCallbacks encodedCallbacks(TrackPublisher & publisher, std::function<void()> request_key_frame)
@@ -56,6 +58,11 @@ struct TrackPublisherTestAccess
       [](const std::string &) {},
       [](const std::string &, const std::string &) {},
       std::move(request_key_frame));
+  }
+
+  static void restartFailed(TrackPublisher & publisher, const std::string & error)
+  {
+    publisher.onRestartFailed(error);
   }
 };
 
@@ -1316,6 +1323,224 @@ TEST_F(StuckSdkTrackPublisherTest, BlockingPublishStillUnpublishesOnceOnDestruct
   EXPECT_EQ(
     connection->state->unpublished_video_track_names,
     (std::vector<std::string>{"lkros.video.camera.concurrent_shutdown"}));
+}
+
+// A restart ends the pipeline whose frame failed, so the failure it left behind must not be thrown
+// into the pipeline that replaces it.
+TEST_F(StuckSdkTrackPublisherTest, AFailureStoredBeforeARestartIsNotThrownIntoTheNewPipeline)
+{
+  const auto connection = makeConnection();
+  const auto captures = std::make_shared<std::atomic<int>>(0);
+  const auto publisher = makePublisher(
+    connection,
+    makeSpec("stream:stale_failure", "lkros.video.stale_failure"),
+    [captures](livekit::VideoSource &, const livekit::VideoFrame &, const livekit::VideoCaptureOptions &) {
+      if (captures->fetch_add(1) == 0) {
+        throw std::runtime_error("capture failed in the SDK");
+      }
+    });
+  const PipelineCallbacks callbacks = TrackPublisherTestAccess::rawCallbacks(*publisher);
+
+  EXPECT_NO_THROW(callbacks.on_frame(makeFrame(2, 2), 1));
+  ASSERT_TRUE(connection->blockingCalls()->waitIdle(kIdleTimeout));
+  callbacks.on_failed("the pipeline failed");
+
+  EXPECT_NO_THROW(callbacks.on_frame(makeFrame(2, 2), 2));
+  ASSERT_TRUE(connection->blockingCalls()->waitIdle(kIdleTimeout));
+  EXPECT_EQ(captures->load(), 2);
+}
+
+TEST_F(StuckSdkTrackPublisherTest, AFailureStoredBeforeARestartThatFailedToStartIsNotThrownEither)
+{
+  const auto connection = makeConnection();
+  const auto captures = std::make_shared<std::atomic<int>>(0);
+  const auto publisher = makePublisher(
+    connection,
+    makeSpec("stream:stale_restart_failure", "lkros.video.stale_restart_failure"),
+    [captures](livekit::VideoSource &, const livekit::VideoFrame &, const livekit::VideoCaptureOptions &) {
+      if (captures->fetch_add(1) == 0) {
+        throw std::runtime_error("capture failed in the SDK");
+      }
+    });
+  const PipelineCallbacks callbacks = TrackPublisherTestAccess::rawCallbacks(*publisher);
+
+  EXPECT_NO_THROW(callbacks.on_frame(makeFrame(2, 2), 1));
+  ASSERT_TRUE(connection->blockingCalls()->waitIdle(kIdleTimeout));
+  TrackPublisherTestAccess::restartFailed(*publisher, "the source is gone");
+
+  EXPECT_NO_THROW(callbacks.on_frame(makeFrame(2, 2), 2));
+  ASSERT_TRUE(connection->blockingCalls()->waitIdle(kIdleTimeout));
+  EXPECT_EQ(captures->load(), 2);
+}
+
+// The worker can still be inside the old pipeline's capture when the restart happens, and that capture
+// fails afterwards. Its failure belongs to the old pipeline too.
+TEST_F(StuckSdkTrackPublisherTest, AFailureThatArrivesAfterARestartIsDiscarded)
+{
+  const auto connection = makeConnection();
+  const test_support::Gate capture_gate = makeGate();
+  const auto captures = std::make_shared<std::atomic<int>>(0);
+  const auto publisher = makePublisher(
+    connection,
+    makeSpec("stream:late_failure", "lkros.video.late_failure"),
+    [capture_gate, captures](
+      livekit::VideoSource &, const livekit::VideoFrame &, const livekit::VideoCaptureOptions &) {
+      if (captures->fetch_add(1) != 0) {
+        return;
+      }
+      capture_gate.pass();
+      throw std::runtime_error("capture failed in the SDK");
+    });
+  const PipelineCallbacks callbacks = TrackPublisherTestAccess::rawCallbacks(*publisher);
+
+  ASSERT_TRUE(postsWithoutWaiting(
+    publisher, [](const PipelineCallbacks & posted_callbacks) { posted_callbacks.on_frame(makeFrame(2, 2), 1); }));
+  ASSERT_TRUE(capture_gate.waitEntered());
+  callbacks.on_failed("the pipeline failed");
+  capture_gate.open();
+  ASSERT_TRUE(connection->blockingCalls()->waitIdle(kIdleTimeout));
+
+  EXPECT_NO_THROW(callbacks.on_frame(makeFrame(2, 2), 2));
+  ASSERT_TRUE(connection->blockingCalls()->waitIdle(kIdleTimeout));
+  EXPECT_EQ(captures->load(), 2);
+}
+
+// A passthrough restart calls awaitKeyFrame() before the new pipeline starts, so that is the signal.
+TEST_F(StuckSdkTrackPublisherTest, AwaitKeyFrameDiscardsAFailureThatTheOldPipelineLeftBehind)
+{
+  const auto connection = makeConnection();
+  const test_support::Gate send_gate = makeGate();
+  const auto key_frame_requests = std::make_shared<std::atomic<int>>(0);
+  const auto sends = std::make_shared<std::atomic<int>>(0);
+  const auto publisher = makePublisher(
+    connection,
+    makePassthroughSpec("stream:stale_encoded", "lkros.video.stale_encoded"),
+    nullptr,
+    [send_gate, sends](const livekit::EncodedVideoSource &, const livekit::EncodedVideoSource::Frame &) {
+      if (sends->fetch_add(1) != 0) {
+        return true;
+      }
+      send_gate.pass();
+      throw std::runtime_error("send failed in the SDK");
+    });
+
+  ASSERT_TRUE(postsEncodedWithoutWaiting(publisher, key_frame_requests, [](const PipelineCallbacks & callbacks) {
+    callbacks.on_encoded_frame(makeEncodedFrameAt(true, 1), false);
+  }));
+  ASSERT_TRUE(send_gate.waitEntered());
+  publisher->awaitKeyFrame();
+  send_gate.open();
+  ASSERT_TRUE(connection->blockingCalls()->waitIdle(kIdleTimeout));
+
+  EXPECT_TRUE(postsEncodedWithoutWaiting(publisher, key_frame_requests, [](const PipelineCallbacks & callbacks) {
+    callbacks.on_encoded_frame(makeEncodedFrameAt(true, 2), false);
+  }));
+  ASSERT_TRUE(connection->blockingCalls()->waitIdle(kIdleTimeout));
+  EXPECT_EQ(sends->load(), 2);
+}
+
+// The runner refuses at its cap. The publishers have no stream attached here, so these say what the
+// publisher does when a call is refused, not how a stream wires it.
+class RefusedSdkCallTrackPublisherTest : public StuckSdkTrackPublisherTest
+{
+protected:
+  static utils::BlockingCallRunner::Options onlyOneSlot()
+  {
+    utils::BlockingCallRunner::Options options;
+    options.max_alive = 1U;
+    options.required_headroom = 0U;
+    return options;
+  }
+
+  // A queued job in the fake's manual spawn: it holds the only slot until the test runs it.
+  static void takeTheOnlySlot(const std::shared_ptr<FakeRoomConnection> & connection)
+  {
+    ASSERT_TRUE(connection->blockingCalls()->run("holder", [](utils::BlockingCallRunner::Lease &) {}));
+  }
+};
+
+TEST_F(RefusedSdkCallTrackPublisherTest, ARefusedDrainDropsTheFrameLogsItAndTheNextFrameIsCaptured)
+{
+  test_support::ScopedLogCapture logs;
+  const auto connection = makeConnection(FakeSpawnMode::Manual, onlyOneSlot());
+  const auto captured = std::make_shared<std::atomic<int>>(0);
+  TrackPublisher publisher(
+    *connection,
+    makeSpec("stream:refused_drain", "lkros.video.refused_drain"),
+    nullptr,
+    nullptr,
+    [captured](livekit::VideoSource &, const livekit::VideoFrame &, const livekit::VideoCaptureOptions &) {
+      captured->fetch_add(1);
+    });
+  const PipelineCallbacks callbacks = TrackPublisherTestAccess::rawCallbacks(publisher);
+  takeTheOnlySlot(connection);
+
+  EXPECT_NO_THROW(callbacks.on_frame(makeFrame(2, 2), 1));
+  EXPECT_EQ(connection->runAll(), 1U);
+
+  EXPECT_EQ(captured->load(), 0);
+  EXPECT_EQ(logs.countLines({"event=blocking_call_dropped", "label=video_capture:stream:refused_drain"}), 1U);
+
+  callbacks.on_frame(makeFrame(2, 2), 2);
+  connection->runAll();
+  EXPECT_EQ(captured->load(), 1);
+}
+
+// The refused control task cannot reorder anything, but the restart it stands for must still happen:
+// the frame after it is a gap, and the publisher waits for a keyframe.
+TEST_F(RefusedSdkCallTrackPublisherTest, ARefusedAwaitKeyFrameStillLeadsToAGapAndAWaitForAKeyFrame)
+{
+  test_support::ScopedLogCapture logs;
+  const auto connection = makeConnection(FakeSpawnMode::Manual, onlyOneSlot());
+  const auto sent = std::make_shared<TimestampLog>();
+  const auto key_frame_requests = std::make_shared<std::atomic<int>>(0);
+  TrackPublisher publisher(
+    *connection,
+    makePassthroughSpec("stream:refused_await", "lkros.video.refused_await"),
+    nullptr,
+    nullptr,
+    nullptr,
+    [sent](const livekit::EncodedVideoSource &, const livekit::EncodedVideoSource::Frame & frame) {
+      sent->add(frame.timestamp_us);
+      return true;
+    });
+  const PipelineCallbacks callbacks =
+    TrackPublisherTestAccess::encodedCallbacks(publisher, [key_frame_requests]() { key_frame_requests->fetch_add(1); });
+  callbacks.on_encoded_frame(makeEncodedFrameAt(true, 1), false);
+  connection->runAll();
+  ASSERT_EQ(sent->snapshot(), (std::vector<std::int64_t>{1}));
+
+  takeTheOnlySlot(connection);
+  publisher.awaitKeyFrame();
+  EXPECT_EQ(logs.countLines({"event=blocking_call_dropped", "label=video_capture:stream:refused_await"}), 1U);
+  connection->runAll();
+
+  callbacks.on_encoded_frame(makeEncodedFrameAt(false, 2), false);
+  connection->runAll();
+  EXPECT_EQ(sent->snapshot(), (std::vector<std::int64_t>{1}));
+  EXPECT_EQ(key_frame_requests->load(), 1);
+
+  callbacks.on_encoded_frame(makeEncodedFrameAt(true, 3), false);
+  connection->runAll();
+  EXPECT_EQ(sent->snapshot(), (std::vector<std::int64_t>{1, 3}));
+}
+
+TEST_F(RefusedSdkCallTrackPublisherTest, ARefusedUnpublishLeavesTheTrackPublishedAndLogsIt)
+{
+  test_support::ScopedLogCapture logs;
+  const auto connection = makeConnection(FakeSpawnMode::Manual, onlyOneSlot());
+  auto publisher = std::make_unique<TrackPublisher>(
+    *connection, makeSpec("stream:refused_unpublish", "lkros.video.refused_unpublish"));
+  publisher->capture(makeFrame(2, 2), 1);
+  ASSERT_EQ(connection->state->publishedVideoTrackCount(), 1U);
+  takeTheOnlySlot(connection);
+
+  publisher.reset();
+  connection->runAll();
+
+  EXPECT_TRUE(connection->state->unpublished_video_track_names.empty());
+  EXPECT_EQ(
+    logs.countLines({"event=blocking_call_dropped", "label=video_unpublish:lkros.video.refused_unpublish"}), 1U);
 }
 
 }  // namespace
