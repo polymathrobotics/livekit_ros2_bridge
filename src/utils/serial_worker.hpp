@@ -145,8 +145,9 @@ public:
     }
   }
 
-  // Accepted tasks that were dropped unrun: queue overflow, a refused drain start, or close().
-  // A post that returned false is not counted, since the caller knows it did not run.
+  // Tasks dropped unrun: queue overflow, a refused drain start (this includes the post that
+  // returned false for it, plus anything queued behind it) or close(). A post to a closed worker
+  // returns false without being counted.
   std::size_t droppedCount() const
   {
     const std::lock_guard<std::mutex> lock(state_->mutex);
