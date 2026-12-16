@@ -819,11 +819,11 @@ TEST_F(RuntimeTest, ShutdownWaitsForRunningPublishTrackBeforeClearingSubscriptio
 
   release_publish_callback();
 
-  EXPECT_TRUE(destroy_task.waitFor(std::chrono::seconds(1)))
+  ASSERT_TRUE(destroy_task.waitFor(std::chrono::seconds(1)))
     << "Runtime destruction did not finish after releasing publish track.";
-  EXPECT_TRUE(heartbeat_task.waitFor(std::chrono::seconds(1))) << "Heartbeat callback did not finish.";
+  ASSERT_TRUE(heartbeat_task.waitFor(std::chrono::seconds(1))) << "Heartbeat callback did not finish.";
   executor->cancel();
-  EXPECT_TRUE(executor_task.waitFor(std::chrono::seconds(2))) << "Executor task did not finish within timeout.";
+  ASSERT_TRUE(executor_task.waitFor(std::chrono::seconds(2))) << "Executor task did not finish within timeout.";
   destroy_task.get();
   heartbeat_task.get();
   executor_task.get();
@@ -940,10 +940,10 @@ TEST_F(RuntimeTest, DestructionUnblocksInflightRpcServiceCall)
     ADD_FAILURE() << "Unexpected exception: " << exc.what();
   }
 
-  EXPECT_TRUE(handler_task.waitFor(std::chrono::seconds(1))) << "RPC handler task did not finish.";
+  ASSERT_TRUE(handler_task.waitFor(std::chrono::seconds(1))) << "RPC handler task did not finish.";
   release_server_callback();
   executor->cancel();
-  EXPECT_TRUE(executor_task.waitFor(std::chrono::seconds(2))) << "Executor task did not finish within timeout.";
+  ASSERT_TRUE(executor_task.waitFor(std::chrono::seconds(2))) << "Executor task did not finish within timeout.";
   handler_task.get();
   executor_task.get();
 }
