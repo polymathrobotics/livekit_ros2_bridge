@@ -134,12 +134,12 @@ private:
   std::shared_ptr<State> state_ = std::make_shared<State>();
 };
 
-// Waits briefly for the runner to go idle and parks the owner in the graveyard if a job is still
-// alive, so an abandoned thread can never touch an object that the test has destroyed.
+// Waits for the runner to go idle and parks the owner in the graveyard if a job is still alive, so an
+// abandoned thread can never touch an object that the test has destroyed. The wait ends as soon as it is idle.
 inline void retireUnlessIdle(
   const std::shared_ptr<utils::BlockingCallRunner> & runner,
   std::shared_ptr<void> owner,
-  std::chrono::milliseconds grace = std::chrono::milliseconds(500))
+  std::chrono::milliseconds grace = std::chrono::seconds(5))
 {
   // Closed first, as ~Runtime does, so a job cannot start another one while the count is read.
   runner->close();

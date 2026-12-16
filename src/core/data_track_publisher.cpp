@@ -320,7 +320,7 @@ public:
         return;
       }
 
-      // The task keeps the lanes alive, so closing a lane set never drops a queued unpublish.
+      // The task keeps the lanes alive, so ~TrackLanes at manager teardown cannot drop a queued unpublish.
       const bool queued = track_lanes_->post(
         track_name_,
         [&room_connection = room_connection_, track, keep_lanes = track_lanes_]() {
@@ -418,19 +418,22 @@ public:
       std::shared_ptr<livekit::LocalDataTrack> late_track;
       std::shared_ptr<PublishProbe> probe;
       std::optional<SubscriptionQos> qos;
-      {
+      const auto record_result = [&]() {
         std::lock_guard<std::mutex> lock(state_mutex_);
         probe = probe_;
         if (phase_ == Phase::Retired) {
           late_track = std::move(track);
-        } else if (failure != nullptr) {
-          phase_ = Phase::NotStarted;
-        } else {
-          track_ = std::move(track);
-          phase_ = Phase::Published;
-          qos = SubscriptionQos{is_transient_local_ ? "transient_local" : "volatile"};
+          return;
         }
-      }
+        if (failure != nullptr) {
+          phase_ = Phase::NotStarted;
+          return;
+        }
+        track_ = std::move(track);
+        phase_ = Phase::Published;
+        qos = SubscriptionQos{is_transient_local_ ? "transient_local" : "volatile"};
+      };
+      record_result();
 
       if (probe != nullptr) {
         probe->settle(qos);

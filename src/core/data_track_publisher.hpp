@@ -90,9 +90,9 @@ public:
   TrackLanes(const TrackLanes &) = delete;
   TrackLanes & operator=(const TrackLanes &) = delete;
 
-  // Never blocks. False means refused: the lane is closed or the runner refused to start it, and the
-  // task is destroyed unrun. True does not guarantee the task runs: a full lane drops its oldest
-  // Droppable task before any Required one, and a refused concurrent start drops queued tasks.
+  // Never blocks. False means the runner refused to start the lane, and the task is destroyed unrun.
+  // True does not guarantee the task runs: a full lane drops its oldest Droppable task before any
+  // Required one, and a refused concurrent start drops queued tasks.
   bool post(
     const std::string & track_name,
     std::function<void()> task,

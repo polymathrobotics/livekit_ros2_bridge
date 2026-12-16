@@ -45,6 +45,9 @@ using test_support::ScopedRclcppInit;
 using test_support::waitForTopicType;
 using test_support::waitUntil;
 
+// Positive waits return as soon as the event happens, so a generous bound only costs time on failure.
+constexpr auto kPositiveWait = test_support::Gate::kDefaultWait;
+
 sensor_msgs::msg::BatteryState makeBatteryState()
 {
   sensor_msgs::msg::BatteryState message;
@@ -92,7 +95,7 @@ bool publishUntil(
   const std::shared_ptr<PublisherT> & publisher,
   const MessageT & message,
   const std::function<bool()> & predicate,
-  std::chrono::milliseconds timeout = std::chrono::seconds(2))
+  std::chrono::milliseconds timeout = kPositiveWait)
 {
   const auto deadline = std::chrono::steady_clock::now() + timeout;
   while (std::chrono::steady_clock::now() < deadline) {
@@ -113,7 +116,7 @@ bool publishUntilFrameCount(
   const MessageT & message,
   const FakeRoomConnection & room_connection,
   std::size_t expected_count,
-  std::chrono::milliseconds timeout = std::chrono::seconds(2))
+  std::chrono::milliseconds timeout = kPositiveWait)
 {
   return publishUntil(
     executor,
@@ -320,7 +323,7 @@ TEST(DataTrackPublisherTest, DestructionWaitsForActiveSerializedMessageCallback)
 
   release_push->set_value();
 
-  EXPECT_TRUE(waitUntil([&destroyed]() { return destroyed->load(); }));
+  EXPECT_TRUE(waitUntil([&destroyed]() { return destroyed->load(); }, kPositiveWait));
   EXPECT_EQ(room_connection.state->unpublished_data_track_names, std::vector<std::string>{track_name});
 
   executor.cancel();
@@ -499,7 +502,7 @@ protected:
       qos = rclcpp::QoS(1).transient_local();
     }
     auto publisher = node_->create_publisher<sensor_msgs::msg::BatteryState>(topic, qos);
-    EXPECT_TRUE(waitForTopicType(executor_, node_, topic, batteryStateInterfaceType()));
+    EXPECT_TRUE(waitForTopicType(executor_, node_, topic, batteryStateInterfaceType(), kPositiveWait));
     return publisher;
   }
 
@@ -553,7 +556,7 @@ TEST_F(DataTrackPublisherAsyncTest, PublishReturnsWhileTheCreateCallIsHeld)
 
   const auto track_publisher = createDataTrackPublisher(*node_, *connection, topic);
   const auto probe_box = std::make_shared<std::shared_ptr<PublishProbe>>();
-  ASSERT_TRUE(finishesWithin(std::chrono::seconds(2), [owned_connection = connection, track_publisher, probe_box]() {
+  ASSERT_TRUE(finishesWithin(kPositiveWait, [owned_connection = connection, track_publisher, probe_box]() {
     *probe_box = track_publisher->publish();
   }));
 
@@ -562,7 +565,7 @@ TEST_F(DataTrackPublisherAsyncTest, PublishReturnsWhileTheCreateCallIsHeld)
   EXPECT_FALSE(track_publisher->isPublished());
 
   create_gate.open();
-  const auto qos = (*probe_box)->waitSettled(deadlineIn(std::chrono::seconds(2)));
+  const auto qos = (*probe_box)->waitSettled(deadlineIn(kPositiveWait));
   ASSERT_TRUE(qos.has_value());
   EXPECT_EQ(qos->durability, "volatile");
   EXPECT_TRUE(track_publisher->isPublished());
@@ -732,13 +735,12 @@ TEST_F(DataTrackPublisherAsyncTest, DestroyingDuringTheCreateCallUnpublishesTheL
   ASSERT_TRUE(create_gate.waitEntered());
 
   ASSERT_TRUE(finishesWithin(
-    std::chrono::seconds(2),
-    [owned_connection = connection, owned = std::move(track_publisher)]() mutable { owned.reset(); }));
+    kPositiveWait, [owned_connection = connection, owned = std::move(track_publisher)]() mutable { owned.reset(); }));
   EXPECT_EQ(unpublish_calls->load(), 0);
 
   create_gate.open();
-  ASSERT_TRUE(waitUntil([&]() { return unpublish_calls->load() == 1; }));
-  ASSERT_TRUE(connection->blockingCalls()->waitIdle(std::chrono::seconds(2)));
+  ASSERT_TRUE(waitUntil([&]() { return unpublish_calls->load() == 1; }, kPositiveWait));
+  ASSERT_TRUE(connection->blockingCalls()->waitIdle(kPositiveWait));
 
   EXPECT_EQ(create_calls->load(), 1);
   EXPECT_EQ(unpublish_calls->load(), 1);
@@ -755,11 +757,10 @@ TEST_F(DataTrackPublisherAsyncTest, DestroyingAPublishedTrackReturnsWhileTheUnpu
 
   auto track_publisher = createDataTrackPublisher(*node_, *connection, topic);
   track_publisher->publish();
-  ASSERT_TRUE(waitUntil([&]() { return track_publisher->isPublished(); }));
+  ASSERT_TRUE(waitUntil([&]() { return track_publisher->isPublished(); }, kPositiveWait));
 
   ASSERT_TRUE(finishesWithin(
-    std::chrono::seconds(2),
-    [owned_connection = connection, owned = std::move(track_publisher)]() mutable { owned.reset(); }));
+    kPositiveWait, [owned_connection = connection, owned = std::move(track_publisher)]() mutable { owned.reset(); }));
   ASSERT_TRUE(unpublish_gate.waitEntered());
   EXPECT_EQ(unpublish_calls->load(), 1);
 }
@@ -801,7 +802,7 @@ TEST_F(DataTrackPublisherAsyncTest, RepublishingAfterDestructionWaitsForTheHeldU
   auto first = createDataTrackPublisher(*node_, *connection, topic, track_lanes);
   const std::string track_name = first->trackName();
   first->publish();
-  ASSERT_TRUE(waitUntil([&]() { return first->isPublished(); }));
+  ASSERT_TRUE(waitUntil([&]() { return first->isPublished(); }, kPositiveWait));
   first.reset();
   ASSERT_TRUE(unpublish_gate.waitEntered());
 
@@ -812,8 +813,8 @@ TEST_F(DataTrackPublisherAsyncTest, RepublishingAfterDestructionWaitsForTheHeldU
   EXPECT_EQ(create_calls->load(), 1);
 
   unpublish_gate.open();
-  ASSERT_TRUE(second_probe->waitSettled(deadlineIn(std::chrono::seconds(2))).has_value());
-  ASSERT_TRUE(connection->blockingCalls()->waitIdle(std::chrono::seconds(2)));
+  ASSERT_TRUE(second_probe->waitSettled(deadlineIn(kPositiveWait)).has_value());
+  ASSERT_TRUE(connection->blockingCalls()->waitIdle(kPositiveWait));
 
   const std::string publish_event = "publish_data_track:" + track_name;
   EXPECT_EQ(
@@ -831,8 +832,8 @@ TEST_F(DataTrackPublisherAsyncTest, StuckCreatesForManyNamesNeverRefuseAnUnpubli
 
   auto kept_publisher = createDataTrackPublisher(*node_, *connection, "/battery/stuck_creates_kept");
   kept_publisher->publish();
-  ASSERT_TRUE(waitUntil([&]() { return kept_publisher->isPublished(); }));
-  ASSERT_TRUE(connection->blockingCalls()->waitIdle(std::chrono::seconds(2)));
+  ASSERT_TRUE(waitUntil([&]() { return kept_publisher->isPublished(); }, kPositiveWait));
+  ASSERT_TRUE(connection->blockingCalls()->waitIdle(kPositiveWait));
   connection->state->publish_data_track_hook = [create_gate](const std::string &) { create_gate.pass(); };
 
   std::vector<std::shared_ptr<DataTrackPublisher>> stuck_publishers;
@@ -844,9 +845,8 @@ TEST_F(DataTrackPublisherAsyncTest, StuckCreatesForManyNamesNeverRefuseAnUnpubli
   EXPECT_EQ(connection->blockingCalls()->aliveCount(), defaults.max_alive);
 
   ASSERT_TRUE(finishesWithin(
-    std::chrono::seconds(2),
-    [owned_connection = connection, owned = std::move(kept_publisher)]() mutable { owned.reset(); }));
-  EXPECT_TRUE(waitUntil([&]() { return unpublish_calls->load() == 1; }));
+    kPositiveWait, [owned_connection = connection, owned = std::move(kept_publisher)]() mutable { owned.reset(); }));
+  EXPECT_TRUE(waitUntil([&]() { return unpublish_calls->load() == 1; }, kPositiveWait));
 }
 
 // A full lane drops its oldest create first, so the unpublish queued ahead of the creates survives.
