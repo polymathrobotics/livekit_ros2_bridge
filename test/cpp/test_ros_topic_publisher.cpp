@@ -14,10 +14,12 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -105,6 +107,88 @@ AccessPolicy makeAccessPolicy(std::vector<std::string> allow = {}, std::vector<s
   return AccessPolicy(config);
 }
 
+class ThreadGroup final
+{
+public:
+  ~ThreadGroup()
+  {
+    joinAll();
+  }
+
+  void start(std::function<void()> task)
+  {
+    threads_.emplace_back(std::move(task));
+  }
+
+  void joinAll()
+  {
+    for (auto & thread : threads_) {
+      if (thread.joinable()) {
+        thread.join();
+      }
+    }
+    threads_.clear();
+  }
+
+private:
+  std::vector<std::thread> threads_;
+};
+
+class PublishPauseHook final
+{
+public:
+  std::function<void()> hook()
+  {
+    return [this]() { pauseFirstPublish(); };
+  }
+
+  bool waitUntilPaused(std::chrono::milliseconds timeout)
+  {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return condition_.wait_for(lock, timeout, [this]() { return is_paused_; });
+  }
+
+  void release()
+  {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      is_released_ = true;
+    }
+    condition_.notify_all();
+  }
+
+private:
+  void pauseFirstPublish()
+  {
+    std::unique_lock<std::mutex> lock(mutex_);
+    ++call_count_;
+    if (call_count_ != 1U) {
+      return;
+    }
+    is_paused_ = true;
+    condition_.notify_all();
+    condition_.wait_for(lock, std::chrono::seconds(5), [this]() { return is_released_; });
+  }
+
+  std::mutex mutex_;
+  std::condition_variable condition_;
+  std::size_t call_count_ = 0U;
+  bool is_paused_ = false;
+  bool is_released_ = false;
+};
+
+bool waitForFlag(const std::atomic<bool> & flag, std::chrono::milliseconds timeout)
+{
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (flag.load(std::memory_order_acquire)) {
+      return true;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  return flag.load(std::memory_order_acquire);
+}
+
 class RosTopicPublisherHarness final
 {
 public:
@@ -188,6 +272,17 @@ public:
       publisher_node_->get_node_graph_interface(),
       std::move(access_policy),
       max_topics);
+  }
+
+  RosTopicPublisher makePublisher(
+    AccessPolicy access_policy, std::size_t max_topics, std::function<void()> before_publish_hook) const
+  {
+    return RosTopicPublisher(
+      publisher_node_->get_node_topics_interface(),
+      publisher_node_->get_node_graph_interface(),
+      std::move(access_policy),
+      max_topics,
+      std::move(before_publish_hook));
   }
 
   bool spinUntil(const std::function<bool()> & predicate, std::chrono::milliseconds timeout = std::chrono::seconds(2))
@@ -623,6 +718,103 @@ TEST(TopicPublisherTest, RejectedPayloadsAreLoggedOncePerReasonWithCount)
   EXPECT_EQ(
     logs.fieldValues({"livekit_packet_rejected", "reason=missing_requester_identity"}, "count"),
     std::vector<std::string>{"1"});
+}
+
+TEST(TopicPublisherTest, ConcurrentFirstPublishesCreateOnePublisherAndPreserveOrder)
+{
+  RosTopicPublisherHarness harness;
+  const std::string topic = "/battery/concurrent_first";
+  PublishPauseHook pause_hook;
+
+  std::vector<float> received_voltages;
+  [[maybe_unused]] const auto subscription = harness.observerNode().create_subscription<sensor_msgs::msg::BatteryState>(
+    topic, rclcpp::QoS(10), [&received_voltages](const sensor_msgs::msg::BatteryState & message) {
+      received_voltages.push_back(message.voltage);
+    });
+
+  auto publisher = harness.makePublisher(makeAccessPolicy({topic}), 50U, pause_hook.hook());
+  ASSERT_TRUE(harness.waitForTopicType<sensor_msgs::msg::BatteryState>(topic));
+
+  sensor_msgs::msg::BatteryState first_message;
+  first_message.voltage = 48.5F;
+  sensor_msgs::msg::BatteryState second_message;
+  second_message.voltage = 49.5F;
+  const RosPublishRequest first_request = makeRequest(topic, first_message);
+  const RosPublishRequest second_request = makeRequest(topic, second_message);
+
+  ThreadGroup threads;
+  threads.start([&]() { publisher.publish("alice", first_request); });
+  if (!pause_hook.waitUntilPaused(std::chrono::seconds(5))) {
+    pause_hook.release();
+    threads.joinAll();
+    FAIL() << "first publish did not reach the pause hook";
+  }
+  if (!harness.waitForPublisherSubscriberMatch(topic)) {
+    pause_hook.release();
+    threads.joinAll();
+    FAIL() << "publisher did not match the observer subscription";
+  }
+
+  std::atomic<bool> second_publish_finished{false};
+  threads.start([&]() {
+    publisher.publish("alice", second_request);
+    second_publish_finished.store(true, std::memory_order_release);
+  });
+
+  const bool finished_while_first_paused = waitForFlag(second_publish_finished, std::chrono::milliseconds(200));
+  pause_hook.release();
+  threads.joinAll();
+
+  EXPECT_FALSE(finished_while_first_paused);
+  ASSERT_TRUE(harness.spinUntil([&]() { return received_voltages.size() >= 2U; }));
+  EXPECT_EQ(received_voltages, (std::vector<float>{48.5F, 49.5F}));
+  EXPECT_EQ(harness.countPublishers(topic), 1U);
+}
+
+TEST(TopicPublisherTest, ShutdownWaitsForInFlightPublishAndBlocksLaterPublishes)
+{
+  RosTopicPublisherHarness harness;
+  const std::string topic = "/battery/shutdown_race";
+  PublishPauseHook pause_hook;
+
+  std::optional<sensor_msgs::msg::BatteryState> received_message;
+  [[maybe_unused]] const auto subscription = harness.observerNode().create_subscription<sensor_msgs::msg::BatteryState>(
+    topic, rclcpp::QoS(10), [&received_message](const sensor_msgs::msg::BatteryState & message) {
+      received_message = message;
+    });
+
+  auto publisher = harness.makePublisher(makeAccessPolicy({topic}), 50U, pause_hook.hook());
+  ASSERT_TRUE(harness.waitForTopicType<sensor_msgs::msg::BatteryState>(topic));
+
+  sensor_msgs::msg::BatteryState message;
+  const RosPublishRequest request = makeRequest(topic, message);
+  std::atomic<bool> shutdown_finished{false};
+
+  ThreadGroup threads;
+  threads.start([&]() { publisher.publish("alice", request); });
+  if (!pause_hook.waitUntilPaused(std::chrono::seconds(5))) {
+    pause_hook.release();
+    threads.joinAll();
+    FAIL() << "publish did not reach the pause hook";
+  }
+
+  threads.start([&]() {
+    publisher.shutdown();
+    shutdown_finished.store(true, std::memory_order_release);
+  });
+  const bool shutdown_finished_while_publish_paused = waitForFlag(shutdown_finished, std::chrono::milliseconds(200));
+  pause_hook.release();
+  threads.joinAll();
+
+  EXPECT_FALSE(shutdown_finished_while_publish_paused);
+  ASSERT_TRUE(harness.spinUntil([&]() { return harness.countPublishers(topic) == 0U; }));
+
+  received_message.reset();
+  sensor_msgs::msg::BatteryState late_message;
+  publisher.publish("alice", makeRequest(topic, late_message));
+
+  EXPECT_FALSE(harness.spinUntil([&]() { return received_message.has_value(); }, std::chrono::milliseconds(200)));
+  EXPECT_EQ(harness.countPublishers(topic), 0U);
 }
 
 TEST(TopicPublisherTest, ShutdownPreventsRosPublisherRecreationAndRepeatedShutdownIsHarmless)

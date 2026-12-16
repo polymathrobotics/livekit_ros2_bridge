@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -56,11 +57,13 @@ RosTopicPublisher::RosTopicPublisher(
   rclcpp::node_interfaces::NodeTopicsInterface::SharedPtr topics,
   rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
   AccessPolicy policy,
-  std::size_t max_topics)
+  std::size_t max_topics,
+  std::function<void()> before_publish_hook)
 : topics_(std::move(topics))
 , graph_(std::move(graph))
 , policy_(std::move(policy))
 , max_topics_(max_topics)
+, before_publish_hook_(std::move(before_publish_hook))
 {}
 
 RosTopicPublisher::~RosTopicPublisher()
@@ -187,6 +190,9 @@ void RosTopicPublisher::publish(const std::string & requester_identity, const Ro
       publisher = rclcpp::create_generic_publisher(topics_, topic, type, qos);
     }
 
+    if (before_publish_hook_) {
+      before_publish_hook_();
+    }
     publisher->publish(request.message);
     if (!was_cached) {
       publishers_.emplace(topic, Entry{type, std::move(publisher)});

@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -44,7 +45,8 @@ public:
     rclcpp::node_interfaces::NodeTopicsInterface::SharedPtr topics,
     rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
     AccessPolicy policy,
-    std::size_t max_topics);
+    std::size_t max_topics,
+    std::function<void()> before_publish_hook = {});
   ~RosTopicPublisher();
 
   // Invalid or denied requests, ROS publisher errors, and calls after shutdown
@@ -75,6 +77,8 @@ private:
   std::mutex mutex_;
   bool is_shutdown_ = false;
   std::unordered_map<std::string, Entry> publishers_;
+  // Optional test hook invoked under the mutex before each publish.
+  std::function<void()> before_publish_hook_;
 
   // One throttle per rejection site, so a repeated reason is counted on its own and never hides another.
   EventThrottle missing_requester_identity_throttle_{kLogThrottle};
