@@ -255,7 +255,9 @@ Two clients subscribing to the same [normalized](#versioning-and-terminology) no
 
 #### Lease Renewal
 
-- Each heartbeat MUST renew the listed subscription leases for 45 seconds.
+- The bridge processes heartbeats in arrival order. It drops an incoming heartbeat if 64 are already waiting, and discards any heartbeat that spends 45 seconds in the queue.
+- A dropped heartbeat renews no leases and produces no `lkros.status` reply. Clients SHOULD keep sending periodic heartbeats even if a reply is missing.
+- Each processed heartbeat MUST renew the listed subscription leases for 45 seconds from receipt by the bridge.
 - Omitting a previously requested target MUST leave its existing lease active until expiry.
 - A heartbeat with an empty `subscriptions` array MUST renew nothing and MUST publish no status packet.
 
