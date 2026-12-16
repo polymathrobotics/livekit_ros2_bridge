@@ -40,6 +40,7 @@
 #include "livekit/video_source.h"
 #include "protocol/constants.hpp"
 #include "rclcpp/logging.hpp"
+#include "utils/blocking_call_runner.hpp"
 #include "utils/log_event.hpp"
 
 namespace livekit_ros2_bridge
@@ -143,6 +144,11 @@ public:
   ~SdkRoomConnection() override
   {
     stop();
+  }
+
+  std::shared_ptr<utils::BlockingCallRunner> blockingCalls() override
+  {
+    return blocking_calls_;
   }
 
   void start(LiveKitConfig config, RoomEventCallbacks callbacks) override
@@ -460,22 +466,18 @@ public:
         .warn();
       return false;
     }
-    if (publication->subscribed()) {
+    // A pending job owns this track: subscribed() is not read, because the SDK writes that plain bool
+    // from the runner thread, a known race. A reconnect snapshot must not stack duplicate jobs.
+    if (!pending_subscribes_->contains(track_sid) && publication->subscribed()) {
       return true;
     }
 
-    // setSubscribed() is a blocking FFI request; never hold mutex_ across it.
-    try {
-      publication->setSubscribed(true);
-    } catch (const std::exception & exception) {
-      LogEvent(kLogger, "remote_track_subscribe_failed")
-        .fieldOr("participant_identity", participant_identity)
-        .fieldOr("track_sid", track_sid)
-        .fieldQuoted("error", exception.what())
-        .warn();
-      return false;
-    }
-    return true;
+    // setSubscribed() is a blocking FFI request: it runs as a job that holds only the publication,
+    // never mutex_ or this.
+    return queueRemoteTrackSubscribe(
+      *blocking_calls_, pending_subscribes_, participant_identity, track_sid, [publication]() {
+        publication->setSubscribed(true);
+      });
   }
 
   std::vector<RoomConnection::RemoteTrackSnapshotEntry> remoteTrackSnapshot() override
@@ -510,7 +512,7 @@ public:
     const std::string & destination_identity) override
   {
     // Defend the interface: callers dispatch only when a cached value exists, so a null buffer is a
-    // caller bug. Reject it before spawning a thread, and as an invalid argument (not a silent skip)
+    // caller bug. Reject it before queueing a job, and as an invalid argument (not a silent skip)
     // so the caller can't mistake "nothing sent" for a successful send.
     if (payload == nullptr) {
       throw std::invalid_argument("Byte-stream payload is required.");
@@ -521,56 +523,47 @@ public:
       throw std::runtime_error(kLocalParticipantUnavailable);
     }
 
-    // STOPGAP — converge with the broader uncancellable-blocking-.get() sweep.
-    //
-    // livekit::ByteStreamWriter::write() sends each chunk through an uncancellable blocking SDK
-    // call. On robot networks these block far more often than the SDK surface suggests, and a
-    // stalled client can hang it indefinitely. Running write()/close() on the ROS executor or a
-    // LiveKit callback thread would therefore freeze live data relay, heartbeats, and every other
-    // ROS callback. So the whole construct + write() + close() runs on a *detached, sacrificial*
-    // thread that holds a strong reference to the room (keeping the local participant alive for the
-    // transfer). A hung client wedges a sacrificial thread instead of a load-bearing one.
-    //
-    // This is a deliberately localized fix; it must merge into the systemic blocking-call sweep so
-    // both land on one policy. Do not move write()/close() back onto a caller thread.
-    std::thread([room = ref.room, topic, name, content_type, payload, destination_identity]() {
-      // One backstop for the whole body: the ByteStreamWriter constructor, the write, and both
-      // close() calls are uncancellable FFI that throw (per the SDK header) on transfer errors and
-      // teardown races. An exception escaping a detached thread calls std::terminate() and aborts
-      // the process, so — like RosExecutorQueue::drain() — nothing is allowed past this boundary,
-      // and every failure is logged here exactly once.
-      try {
-        auto participant = lockedLocalParticipant(room);
-        if (participant == nullptr) {
-          LogEvent(kLogger, "byte_stream_send_skipped")
-            .field("topic", topic)
-            .field("reason", "local_participant_unavailable")
-            .warn();
-          return;
-        }
-
-        livekit::ByteStreamWriter writer(
-          *participant, name, topic, {}, "", payload->size(), content_type, {destination_identity});
+    // write()/close() are uncancellable blocking calls, so they run as a runner job that holds a strong
+    // reference to the room (keeping the local participant alive) and never the connection.
+    queueByteStreamSend(
+      *blocking_calls_,
+      byte_stream_sends_,
+      [room = ref.room, topic, name, content_type, payload, destination_identity]() {
+        // One backstop for the whole body: the writer constructor, write and both close() calls are
+        // uncancellable FFI that throw on transfer errors and teardown races. Every failure is
+        // logged here exactly once.
         try {
-          writer.write(*payload);
-          writer.close();
-        } catch (...) {
-          // The writer does not close on destruction; an unterminated stream leaves the remote
-          // reader waiting forever, so close with a reason before letting the boundary below log it.
-          try {
-            writer.close("send failed");
-          } catch (...) {
+          auto participant = lockedLocalParticipant(room);
+          if (participant == nullptr) {
+            LogEvent(kLogger, "byte_stream_send_skipped")
+              .field("topic", topic)
+              .field("reason", "local_participant_unavailable")
+              .warn();
+            return;
           }
-          throw;
+
+          livekit::ByteStreamWriter writer(
+            *participant, name, topic, {}, "", payload->size(), content_type, {destination_identity});
+          try {
+            writer.write(*payload);
+            writer.close();
+          } catch (...) {
+            // The writer does not close on destruction; an unterminated stream leaves the remote
+            // reader waiting forever, so close with a reason before letting the boundary below log it.
+            try {
+              writer.close("send failed");
+            } catch (...) {
+            }
+            throw;
+          }
+        } catch (...) {
+          LogEvent(kLogger, "byte_stream_send_failed")
+            .field("topic", topic)
+            .field("destination_identity", destination_identity)
+            .fieldException("error", std::current_exception())
+            .warn();
         }
-      } catch (...) {
-        LogEvent(kLogger, "byte_stream_send_failed")
-          .field("topic", topic)
-          .field("destination_identity", destination_identity)
-          .fieldException("error", std::current_exception())
-          .warn();
-      }
-    }).detach();
+      });
   }
 
 private:
@@ -1125,6 +1118,11 @@ private:
     return true;
   }
 
+  const std::shared_ptr<utils::BlockingCallRunner> blocking_calls_ = std::make_shared<utils::BlockingCallRunner>();
+  // Shared with the jobs, which may outlive this connection.
+  const std::shared_ptr<ByteStreamSendCounter> byte_stream_sends_ = std::make_shared<ByteStreamSendCounter>(0U);
+  const std::shared_ptr<PendingRemoteSubscribes> pending_subscribes_ = std::make_shared<PendingRemoteSubscribes>();
+
   mutable std::mutex mutex_;
   std::thread connect_task_;
 
@@ -1154,6 +1152,135 @@ private:
 };
 
 }  // namespace
+
+namespace
+{
+
+// Counts a byte-stream send slot while armed; allocate it before acquiring so allocation cannot leak it.
+class ByteStreamSlotGuard
+{
+public:
+  explicit ByteStreamSlotGuard(std::shared_ptr<ByteStreamSendCounter> outstanding)
+  : outstanding_(std::move(outstanding))
+  {}
+
+  ~ByteStreamSlotGuard()
+  {
+    if (acquired_) {
+      outstanding_->fetch_sub(1U);
+    }
+  }
+
+  bool acquire()
+  {
+    if (outstanding_->fetch_add(1U) >= kMaxOutstandingByteStreamSends) {
+      outstanding_->fetch_sub(1U);
+      return false;
+    }
+    acquired_ = true;
+    return true;
+  }
+
+private:
+  std::shared_ptr<ByteStreamSendCounter> outstanding_;
+  bool acquired_ = false;
+};
+
+// Removes a pending subscribe sid while armed; allocate it before tryAdd so allocation cannot leak it.
+class PendingSubscribeEntry
+{
+public:
+  PendingSubscribeEntry(std::shared_ptr<PendingRemoteSubscribes> pending, std::string track_sid)
+  : pending_(std::move(pending))
+  , track_sid_(std::move(track_sid))
+  {}
+
+  ~PendingSubscribeEntry()
+  {
+    if (armed_) {
+      pending_->remove(track_sid_);
+    }
+  }
+
+  void arm()
+  {
+    armed_ = true;
+  }
+
+private:
+  std::shared_ptr<PendingRemoteSubscribes> pending_;
+  std::string track_sid_;
+  bool armed_ = false;
+};
+
+}  // namespace
+
+void queueByteStreamSend(
+  utils::BlockingCallRunner & runner,
+  const std::shared_ptr<ByteStreamSendCounter> & outstanding,
+  std::function<void()> write)
+{
+  const std::shared_ptr<ByteStreamSlotGuard> slot = std::make_shared<ByteStreamSlotGuard>(outstanding);
+  if (!slot->acquire()) {
+    throw std::runtime_error("Too many byte-stream sends outstanding.");
+  }
+
+  // The last copy frees the slot, whether the job finishes, throws, is refused or is discarded unrun.
+  const bool queued =
+    runner.run("byte_stream_send", [slot, write = std::move(write)](utils::BlockingCallRunner::Lease &) { write(); });
+  if (queued) {
+    return;
+  }
+  throw std::runtime_error(
+    "Blocking SDK call was refused: the runner is closed, too many are outstanding, or the thread could not start.");
+}
+
+bool PendingRemoteSubscribes::contains(const std::string & track_sid) const
+{
+  const std::lock_guard<std::mutex> lock(mutex_);
+  return track_sids_.count(track_sid) > 0U;
+}
+
+bool PendingRemoteSubscribes::tryAdd(const std::string & track_sid)
+{
+  const std::lock_guard<std::mutex> lock(mutex_);
+  return track_sids_.insert(track_sid).second;
+}
+
+void PendingRemoteSubscribes::remove(const std::string & track_sid)
+{
+  const std::lock_guard<std::mutex> lock(mutex_);
+  track_sids_.erase(track_sid);
+}
+
+bool queueRemoteTrackSubscribe(
+  utils::BlockingCallRunner & runner,
+  const std::shared_ptr<PendingRemoteSubscribes> & pending,
+  const std::string & participant_identity,
+  const std::string & track_sid,
+  std::function<void()> subscribe)
+{
+  const std::shared_ptr<PendingSubscribeEntry> entry = std::make_shared<PendingSubscribeEntry>(pending, track_sid);
+  if (!pending->tryAdd(track_sid)) {
+    return true;
+  }
+  entry->arm();
+
+  // Not under the pending lock: an inline spawn runs the job, and its release, before run() returns.
+  return runner.run(
+    "remote_track_subscribe",
+    [entry, participant_identity, track_sid, subscribe = std::move(subscribe)](utils::BlockingCallRunner::Lease &) {
+      try {
+        subscribe();
+      } catch (...) {
+        LogEvent(kLogger, "remote_track_subscribe_failed")
+          .fieldOr("participant_identity", participant_identity)
+          .fieldOr("track_sid", track_sid)
+          .fieldException("error", std::current_exception())
+          .warn();
+      }
+    });
+}
 
 std::unique_ptr<RoomConnection> createRoomConnection()
 {

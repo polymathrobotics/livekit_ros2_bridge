@@ -30,6 +30,7 @@
 #include "protocol/constants.hpp"
 #include "rclcpp/create_publisher.hpp"
 #include "rclcpp/create_timer.hpp"
+#include "utils/blocking_call_runner.hpp"
 #include "utils/log_event.hpp"
 
 namespace livekit_ros2_bridge
@@ -75,7 +76,7 @@ uint8_t diagnosticLevel(livekit::ConnectionState state)
 
 }  // namespace
 
-Runtime::Runtime(Runtime::NodeInterfaces interfaces, std::unique_ptr<RoomConnection> connection, RuntimeConfig config)
+Runtime::Runtime(Runtime::NodeInterfaces interfaces, std::shared_ptr<RoomConnection> connection, RuntimeConfig config)
 : clock_(interfaces.get_node_clock_interface()->get_clock())
 , logger_(interfaces.get_node_logging_interface()->get_logger())
 , config_(std::move(config))
@@ -122,7 +123,12 @@ Runtime::Runtime(Runtime::NodeInterfaces interfaces, std::unique_ptr<RoomConnect
     rclcpp::create_publisher<diagnostic_msgs::msg::DiagnosticArray>(interfaces, "/diagnostics", rclcpp::QoS(10));
   diagnostics_timer_ = rclcpp::create_wall_timer(
     kDiagnosticsPeriod,
-    [this]() { (void)callback_gate_.run([this]() { publishDiagnostics(); }); },
+    [this]() {
+      (void)callback_gate_.run([this]() {
+        publishDiagnostics();
+        room_connection_->blockingCalls()->reportStuck();
+      });
+    },
     nullptr,
     interfaces.get_node_base_interface().get(),
     interfaces.get_node_timers_interface().get());
@@ -149,7 +155,19 @@ Runtime::~Runtime()
   // reader's stop flag and closes the streams so no reader thread outlives
   // this Runtime.
   audio_output_manager_.reset();
+
+  // Wait a bounded time for blocking SDK calls, then refuse new ones. Whatever is still running
+  // borrows the connection, so a connection with live jobs is parked forever instead of destroyed.
+  const std::shared_ptr<utils::BlockingCallRunner> blocking_calls = room_connection_->blockingCalls();
+  (void)blocking_calls->waitIdle(kBlockingCallShutdownGrace);
+  blocking_calls->close();
+  const std::size_t abandoned_calls = blocking_calls->aliveCount();
   room_connection_->stop();
+  if (abandoned_calls == 0U) {
+    return;
+  }
+  utils::BlockingCallRunner::retire(std::move(room_connection_));
+  utils::BlockingCallRunner::logAbandoned(abandoned_calls);
 }
 
 RoomEventCallbacks Runtime::makeRoomCallbacks()

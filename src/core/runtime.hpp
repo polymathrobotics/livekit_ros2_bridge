@@ -67,7 +67,12 @@ public:
     rclcpp::node_interfaces::NodeTopicsInterface,
     rclcpp::node_interfaces::NodeWaitablesInterface>;
 
-  Runtime(NodeInterfaces interfaces, std::unique_ptr<RoomConnection> connection, RuntimeConfig config);
+  // How long shutdown waits for blocking SDK calls to finish before leaving them behind.
+  static constexpr std::chrono::milliseconds kBlockingCallShutdownGrace{1000};
+
+  // A unique_ptr converts implicitly. The connection is shared so shutdown can park it in the
+  // graveyard when a blocking call that borrows it is still running.
+  Runtime(NodeInterfaces interfaces, std::shared_ptr<RoomConnection> connection, RuntimeConfig config);
   ~Runtime();
 
   Runtime(const Runtime &) = delete;
@@ -88,7 +93,7 @@ private:
   rclcpp::Logger logger_;
   RuntimeConfig config_;
   CallbackGate callback_gate_;
-  std::unique_ptr<RoomConnection> room_connection_;
+  std::shared_ptr<RoomConnection> room_connection_;
   RosExecutorQueue ros_executor_queue_;
   RosTopicPublisher ros_topic_publisher_;
   RosServiceCaller ros_service_caller_;

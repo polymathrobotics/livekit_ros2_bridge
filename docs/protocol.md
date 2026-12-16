@@ -519,6 +519,7 @@ Frames arrive at 10 ms cadence, 48 kHz mono int16 PCM. The bridge reads the firs
 - The stream MUST be targeted to exactly the requesting client identity; existing subscribers MUST NOT receive it.
 - The subscribe access policy applies exactly as for live delivery; the requesting identity's `access.rules.subscribe.*` is re-checked on every call.
 - The byte-stream dispatch is non-blocking: the bridge hands the cached bytes to an asynchronous sender and reports `"sent"` at that point (see [`ros2.topic.echo.once`](#rpc-ros2topicechoonce)). A transfer failure that occurs after the handoff is logged by the bridge but does not change the already-returned `"sent"` result.
+- If 8 byte-stream sends are already outstanding, or the bridge's limit on blocking SDK calls is reached, the bridge does not send and reports `"none"`.
 
 ### Notes
 
@@ -789,7 +790,7 @@ Clients that omit `interface_type` should be prepared for ambiguity to fail the 
 
 - A successful response MUST be a JSON object with a string `result` field whose value is `"sent"` or `"none"`.
 - `result` MUST be `"sent"` when a cached value existed and was handed to the byte-stream sender, targeted to the calling identity.
-- `result` MUST be `"none"` in every other deliverable case: no active subscription for the topic, an empty cache, a volatile topic, a topic delivered as video, or a synchronous dispatch failure. No byte stream is sent in these cases.
+- `result` MUST be `"none"` in every other deliverable case: no active subscription for the topic, an empty cache, a volatile topic, a topic delivered as video, or a synchronous dispatch failure (including too many outstanding byte-stream sends). No byte stream is sent in these cases.
 - The bridge intentionally does not distinguish "no value yet" from "never has a value". Clients SHOULD retry a few times on `"none"` (the last message may still be in flight to the bridge) and then stop.
 
 ## RPC: `lkros.capability`

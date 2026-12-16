@@ -70,6 +70,47 @@ The status is named `livekit_ros2_bridge: connection` and carries a `connection_
 
 Each change also logs a `connection_state_changed` event with the new `state`.
 
+#### Blocking SDK calls
+
+LiveKit SDK calls that can block no longer run on the ROS executor or on SDK callback threads. They run on bridge-owned worker threads: publishing and unpublishing data, video and audio tracks, capturing video and audio frames, sending `lkros.status` packets and `lkros.echo.once` byte streams, and subscribing to the audio output track. A slow or unreachable server delays only the call involved, and a call that never returns is left behind rather than waited for.
+
+Some blocking work is unchanged in this release:
+
+- a `captureFrame` call that never returns wedges only that publisher's worker, which drops frames until the track is unpublished when its lease expires
+- a key frame request can still wait inside a user-supplied GStreamer element, blocking the requesting thread until it returns, but stopping or destroying the pipeline no longer waits for it
+- setting a device-backed GStreamer source to `PLAYING` still runs on the executor while the subscription is created
+- tearing down a device-backed GStreamer source with `set_state(NULL)` during pipeline stop or close can still block the executor
+- RPC method registration and unregistration (unregistration runs during shutdown), `stop()` and `connect()` on the connection, and the audio-output reader threads still call the SDK as before
+- `livekit::shutdown()` can run while abandoned calls are still inside the SDK
+
+Limits, which are not configurable:
+
+- at most 48 Droppable calls run at once; a call refused at that limit is dropped, never run inline
+- unpublish and teardown calls are Required and may use 16 more slots above that limit (64 total); an unpublish refused even then is not retried
+- at most 8 `lkros.echo.once` byte-stream sends are outstanding at a time
+
+Behavior to expect:
+
+- unpublishing a data, video or audio track is asynchronous, and at shutdown it is best effort within about 1 s
+- a client that subscribes again to the same video or audio stream right away may briefly see the new track overlap the previous track's unpublish under the same name; the server's behavior in that case is unverified
+- if the SDK is slow, raw video keeps only the newest frame and drops the rest
+- if encoded (`pre_encoded`) video queues up beyond 30 frames, the overflow is a discontinuity: the stream waits for the next key frame
+- a video publish or capture failure restarts the pipeline one frame later
+- `lkros.echo.once` returns `none` when 8 sends are already outstanding or the call limit above is reached
+- shutdown can take up to about 1 s longer while calls finish; if calls are still stuck, the bridge logs `blocking_calls_abandoned` and keeps the connection alive for the rest of the process instead of freeing it
+
+Related log events:
+
+- `blocking_calls_outstanding`: 16 or more calls are running, or one has made no progress for 5 s; carries `alive`, `stuck`, the oldest call, and `count`, the number of events folded by the 5 s throttle
+- `blocking_call_dropped`: a call or task was dropped and not run, with a `reason` of `cap` (at the limit), `spawn_failed` (the thread could not start), or `queue_overflow` (a worker dropped a required task on queue overflow, a refused drain start, or `close()`); throttled to every 5 s with a folded `count`
+- `blocking_call_failed`: a call or worker task threw an error nothing else handled; throttled to every 5 s with a folded `count`
+- `blocking_calls_abandoned`: shutdown waited 1 s and left `abandoned` calls running
+- `status_send_dropped`: an `lkros.status` packet was not sent because the call limit was reached (at most every 5 s, with a folded `count`); while a send to one client session is still running, only its newest pending packet is kept
+- `remote_track_subscribe_failed`: subscribing to a remote track failed, either when it could not be started or inside the SDK call
+- `audio_stream_frames_dropped`: audio frames were dropped, because more than 100 ms of audio was waiting for the SDK, because the call limit refused them, or because `close()` discarded frames still queued; logged at info until the first audio publish succeeded and at warn after, at most every 5 s with a folded `count`
+- `data_track_publish_failed`: creating a data track failed; logged once per failed create (errors that do not come from the SDK are throttled to every 5 s with a folded `count`)
+- `data_track_unpublish_dropped`: a required data-track unpublish could not be queued because the worker was closed or refused it; carries `resource`, `track_name`, `reason` (`refused`), and `count`, folded at most every 5 s
+
 ### Service calls
 
 | Parameter | Default | Allowed values | Notes |
