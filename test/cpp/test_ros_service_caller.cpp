@@ -557,7 +557,16 @@ TEST_F(RosServiceCallerTest, DisconnectSettlesInflightCallWhileAnotherClientIsBe
   {
   public:
     using NodeBase::get_shared_rcl_node_handle;
-    using NodeBase::NodeBase;
+
+    BlockingNodeBase()
+    : NodeBase(
+        "ros_service_caller_blocking_client_node",
+        "",
+        rclcpp::contexts::get_global_default_context(),
+        rcl_node_get_default_options(),
+        false,
+        {})  // Topic statistics on older ROS versions, default callback group on Rolling.
+    {}
 
     std::shared_ptr<rcl_node_t> get_shared_rcl_node_handle() override
     {
@@ -571,13 +580,7 @@ TEST_F(RosServiceCallerTest, DisconnectSettlesInflightCallWhileAnotherClientIsBe
   };
 
   ASSERT_TRUE(test_support::finishesWithin(2 * kSpinTimeout + kShutdownCoordinationTimeout, []() {
-    auto base = std::make_shared<BlockingNodeBase>(
-      "ros_service_caller_blocking_client_node",
-      "",
-      rclcpp::contexts::get_global_default_context(),
-      rcl_node_get_default_options(),
-      false,
-      false);
+    auto base = std::make_shared<BlockingNodeBase>();
     RosServiceCaller caller(
       base,
       std::make_shared<rclcpp::node_interfaces::NodeGraph>(base.get()),
