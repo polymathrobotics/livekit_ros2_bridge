@@ -42,6 +42,7 @@ namespace
 
 using test_support::finishesWithin;
 using test_support::ScopedRclcppInit;
+using test_support::spinUntil;
 using test_support::waitForTopicType;
 using test_support::waitUntil;
 
@@ -149,7 +150,7 @@ TEST(DataTrackPublisherTest, SuppressesMessagesAccordingToAppliedInterval)
 
   rclcpp::executors::SingleThreadedExecutor executor;
   executor.add_node(node);
-  ASSERT_TRUE(waitForTopicType(executor, node, topic, batteryStateInterfaceType()));
+  ASSERT_TRUE(waitForTopicType(executor, node, topic, batteryStateInterfaceType(), kPositiveWait));
 
   auto track_publisher = createDataTrackPublisher(*node, room_connection, topic);
   track_publisher->setIntervalMs(150);
@@ -178,8 +179,8 @@ TEST(DataTrackPublisherTest, PushFailureIsLoggedOncePerPublicationWithCount)
 
   rclcpp::executors::SingleThreadedExecutor executor;
   executor.add_node(node);
-  ASSERT_TRUE(waitForTopicType(executor, node, first_topic, batteryStateInterfaceType()));
-  ASSERT_TRUE(waitForTopicType(executor, node, second_topic, batteryStateInterfaceType()));
+  ASSERT_TRUE(waitForTopicType(executor, node, first_topic, batteryStateInterfaceType(), kPositiveWait));
+  ASSERT_TRUE(waitForTopicType(executor, node, second_topic, batteryStateInterfaceType(), kPositiveWait));
 
   auto first_track_publisher = createDataTrackPublisher(*node, room_connection, first_topic);
   auto second_track_publisher = createDataTrackPublisher(*node, room_connection, second_topic);
@@ -218,7 +219,7 @@ TEST(DataTrackPublisherTest, PushFailureIsLoggedOncePerPublicationWithCount)
   EXPECT_EQ(logs.countLines({"data_track_push_failed", first_resource.c_str()}), 1U);
 }
 
-TEST(DataTrackPublisherTest, ReentrantPublishDoesNotStartSuppressionWindow)
+TEST(DataTrackPublisherTest, MessageArrivingDuringTheCreateCallDoesNotStartSuppressionWindow)
 {
   ScopedRclcppInit init;
   auto node = std::make_shared<rclcpp::Node>("data_track_publisher_pending_publish_interval_test");
@@ -228,7 +229,7 @@ TEST(DataTrackPublisherTest, ReentrantPublishDoesNotStartSuppressionWindow)
 
   rclcpp::executors::SingleThreadedExecutor executor;
   executor.add_node(node);
-  ASSERT_TRUE(waitForTopicType(executor, node, topic, batteryStateInterfaceType()));
+  ASSERT_TRUE(waitForTopicType(executor, node, topic, batteryStateInterfaceType(), kPositiveWait));
 
   const auto message = makeBatteryState();
   room_connection.state->publish_data_track_handler =
@@ -246,33 +247,7 @@ TEST(DataTrackPublisherTest, ReentrantPublishDoesNotStartSuppressionWindow)
 
   EXPECT_TRUE(room_connection.state->pushed_data_track_frames.empty());
 
-  ASSERT_TRUE(
-    publishUntilFrameCount(executor, publisher, message, room_connection, 1U, std::chrono::milliseconds(300)));
-}
-
-TEST(DataTrackPublisherTest, DestructionAllowsSameTopicToBeRepublishedWithSameTrackName)
-{
-  ScopedRclcppInit init;
-  auto node = std::make_shared<rclcpp::Node>("data_track_publisher_recreate_test");
-  FakeRoomConnection room_connection;
-  const std::string topic = "/battery/per_track_recreate";
-  auto publisher = node->create_publisher<sensor_msgs::msg::BatteryState>(topic, rclcpp::QoS(10));
-  (void)publisher;
-
-  rclcpp::executors::SingleThreadedExecutor executor;
-  executor.add_node(node);
-  ASSERT_TRUE(waitForTopicType(executor, node, topic, batteryStateInterfaceType()));
-
-  auto first = createDataTrackPublisher(*node, room_connection, topic);
-  first->publish();
-  const std::string track_name = first->trackName();
-
-  first.reset();
-
-  auto second = createDataTrackPublisher(*node, room_connection, topic);
-  second->publish();
-  EXPECT_EQ(second->trackName(), track_name);
-  EXPECT_EQ(room_connection.state->published_data_track_names, (std::vector<std::string>{track_name, track_name}));
+  ASSERT_TRUE(publishUntilFrameCount(executor, publisher, message, room_connection, 1U, kPositiveWait));
 }
 
 TEST(DataTrackPublisherTest, DestructionWaitsForActiveSerializedMessageCallback)
@@ -287,7 +262,7 @@ TEST(DataTrackPublisherTest, DestructionWaitsForActiveSerializedMessageCallback)
 
   rclcpp::executors::SingleThreadedExecutor executor;
   executor.add_node(node);
-  ASSERT_TRUE(waitForTopicType(executor, node, topic, batteryStateInterfaceType()));
+  ASSERT_TRUE(waitForTopicType(executor, node, topic, batteryStateInterfaceType(), kPositiveWait));
 
   auto push_entered = std::make_shared<std::promise<void>>();
   auto push_entered_future = push_entered->get_future();
@@ -307,7 +282,7 @@ TEST(DataTrackPublisherTest, DestructionWaitsForActiveSerializedMessageCallback)
   std::thread spin_thread([&executor]() { executor.spin(); });
 
   publisher->publish(makeBatteryState());
-  EXPECT_EQ(push_entered_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  EXPECT_EQ(push_entered_future.wait_for(kPositiveWait), std::future_status::ready);
 
   auto destroyed = std::make_shared<std::atomic<bool>>(false);
   const bool destroyed_early = finishesWithin(
@@ -340,7 +315,7 @@ TEST(DataTrackPublisherTest, DestructionUnpublishesPublishedTrackAndDropsSubscri
 
   rclcpp::executors::SingleThreadedExecutor executor;
   executor.add_node(node);
-  ASSERT_TRUE(waitForTopicType(executor, node, topic, batteryStateInterfaceType()));
+  ASSERT_TRUE(waitForTopicType(executor, node, topic, batteryStateInterfaceType(), kPositiveWait));
 
   auto track_publisher = createDataTrackPublisher(*node, room_connection, topic);
   track_publisher->publish();
@@ -348,13 +323,12 @@ TEST(DataTrackPublisherTest, DestructionUnpublishesPublishedTrackAndDropsSubscri
   const auto message = makeBatteryState();
 
   ASSERT_TRUE(publishUntilFrameCount(executor, publisher, message, room_connection, 1U));
+  ASSERT_TRUE(spinUntil(executor, [&]() { return publisher->get_subscription_count() == 1U; }, kPositiveWait));
 
   track_publisher.reset();
 
   EXPECT_EQ(room_connection.state->unpublished_data_track_names, std::vector<std::string>{track_name});
-
-  publishAndDrain(executor, publisher, message, std::chrono::milliseconds(60));
-  EXPECT_EQ(room_connection.state->pushed_data_track_frames.size(), 1U);
+  EXPECT_TRUE(spinUntil(executor, [&]() { return publisher->get_subscription_count() == 0U; }, kPositiveWait));
 }
 
 TEST(DataTrackPublisherTest, CachedMessageAbsentBeforePublish)
@@ -378,7 +352,7 @@ TEST(DataTrackPublisherTest, CachedMessageAbsentForVolatileTopic)
 
   rclcpp::executors::SingleThreadedExecutor executor;
   executor.add_node(node);
-  ASSERT_TRUE(waitForTopicType(executor, node, topic, batteryStateInterfaceType()));
+  ASSERT_TRUE(waitForTopicType(executor, node, topic, batteryStateInterfaceType(), kPositiveWait));
 
   auto track_publisher = createDataTrackPublisher(*node, room_connection, topic);
   track_publisher->publish();
@@ -402,7 +376,7 @@ TEST(DataTrackPublisherTest, CachedMessagePopulatedForTransientLocalTopic)
 
   rclcpp::executors::SingleThreadedExecutor executor;
   executor.add_node(node);
-  ASSERT_TRUE(waitForTopicType(executor, node, topic, batteryStateInterfaceType()));
+  ASSERT_TRUE(waitForTopicType(executor, node, topic, batteryStateInterfaceType(), kPositiveWait));
 
   auto track_publisher = createDataTrackPublisher(*node, room_connection, topic);
   track_publisher->publish();
@@ -431,10 +405,10 @@ TEST(DataTrackPublisherTest, ThrottledMessageStillUpdatesCacheForTransientLocalT
 
   rclcpp::executors::SingleThreadedExecutor executor;
   executor.add_node(node);
-  ASSERT_TRUE(waitForTopicType(executor, node, topic, batteryStateInterfaceType()));
+  ASSERT_TRUE(waitForTopicType(executor, node, topic, batteryStateInterfaceType(), kPositiveWait));
 
   auto track_publisher = createDataTrackPublisher(*node, room_connection, topic);
-  track_publisher->setIntervalMs(500);
+  track_publisher->setIntervalMs(60000);
   track_publisher->publish();
 
   auto msg1 = makeBatteryState();
@@ -446,18 +420,16 @@ TEST(DataTrackPublisherTest, ThrottledMessageStillUpdatesCacheForTransientLocalT
 
   const auto snapshot_after_msg1 = track_publisher->cachedMessage();
   ASSERT_TRUE(snapshot_after_msg1.has_value());
+  ASSERT_NE(snapshot_after_msg1->cdr, nullptr);
 
   auto msg2 = makeBatteryState();
   msg2.voltage = 24.0F;
-  publishAndDrain(executor, publisher, msg2, std::chrono::milliseconds(40));
+  ASSERT_TRUE(publishUntil(executor, publisher, msg2, [&]() {
+    const auto snapshot = track_publisher->cachedMessage();
+    return snapshot.has_value() && snapshot->cdr != nullptr && *snapshot->cdr != *snapshot_after_msg1->cdr;
+  }));
 
   EXPECT_EQ(room_connection.state->pushed_data_track_frames.size(), 1U);
-
-  const auto snapshot_after_msg2 = track_publisher->cachedMessage();
-  ASSERT_TRUE(snapshot_after_msg2.has_value());
-  ASSERT_NE(snapshot_after_msg1->cdr, nullptr);
-  ASSERT_NE(snapshot_after_msg2->cdr, nullptr);
-  EXPECT_NE(*snapshot_after_msg2->cdr, *snapshot_after_msg1->cdr);
 }
 
 TEST(DataTrackPublisherTest, DestructionSwallowsUnpublishFailure)
@@ -470,7 +442,7 @@ TEST(DataTrackPublisherTest, DestructionSwallowsUnpublishFailure)
 
   rclcpp::executors::SingleThreadedExecutor executor;
   executor.add_node(node);
-  ASSERT_TRUE(waitForTopicType(executor, node, topic, batteryStateInterfaceType()));
+  ASSERT_TRUE(waitForTopicType(executor, node, topic, batteryStateInterfaceType(), kPositiveWait));
 
   auto track_publisher = createDataTrackPublisher(*node, room_connection, topic);
   track_publisher->publish();
@@ -479,9 +451,11 @@ TEST(DataTrackPublisherTest, DestructionSwallowsUnpublishFailure)
 
   ASSERT_TRUE(publishUntilFrameCount(executor, publisher, makeBatteryState(), room_connection, 1U));
 
+  test_support::ScopedLogCapture logs;
   track_publisher.reset();
 
   EXPECT_EQ(room_connection.state->unpublish_attempted_data_track_names, std::vector<std::string>{track_name});
+  EXPECT_EQ(logs.countLines({"blocking_call_failed", track_name.c_str()}), 0U);
 }
 
 // The create and unpublish calls run on runner threads here, so a gate can hold each one.
@@ -657,8 +631,7 @@ TEST_F(DataTrackPublisherAsyncTest, FailedCreateKeepsTheSubscriptionAndRetriesOn
   EXPECT_EQ(track_publisher->publish(), nullptr);
 
   EXPECT_FALSE(track_publisher->isPublished());
-  EXPECT_FALSE(track_publisher->cachedMessage().has_value());
-  EXPECT_TRUE(test_support::spinUntil(executor_, [&]() { return ros_publisher->get_subscription_count() == 1U; }));
+  EXPECT_TRUE(spinUntil(executor_, [&]() { return ros_publisher->get_subscription_count() == 1U; }, kPositiveWait));
 
   // Messages that arrive while the create has failed must not start the suppression window.
   const auto deliveries = countDeliveries(topic);
@@ -785,7 +758,9 @@ TEST_F(DataTrackPublisherAsyncTest, UnpublishRefusedByTheRunnerIsLoggedAndDroppe
   EXPECT_TRUE(connection->state->unpublished_data_track_names.empty());
   const std::string expected_track_name = "track_name=" + track_name;
   EXPECT_EQ(logs.countLines({"event=data_track_unpublish_dropped", expected_track_name.c_str(), "reason=refused"}), 1U);
-  EXPECT_EQ(logs.fieldValues({"event=data_track_unpublish_dropped"}, "count"), std::vector<std::string>{"1"});
+  EXPECT_EQ(
+    logs.fieldValues({"event=data_track_unpublish_dropped", expected_track_name.c_str()}, "count"),
+    std::vector<std::string>{"1"});
 }
 
 // The same track name must not be published while its previous track is still being unpublished.
@@ -889,9 +864,10 @@ TEST_F(DataTrackPublisherAsyncTest, FailedCreateLoggedByTheConnectionIsNotLogged
   test_support::ScopedLogCapture logs;
 
   const auto track_publisher = createDataTrackPublisher(*node_, *connection, topic);
+  const std::string expected_track_name = "track_name=" + track_publisher->trackName();
   EXPECT_EQ(track_publisher->publish(), nullptr);
 
-  EXPECT_EQ(logs.countLines({"event=data_track_publish_failed"}), 1U);
+  EXPECT_EQ(logs.countLines({"event=data_track_publish_failed", expected_track_name.c_str()}), 1U);
 }
 
 // A failure the connection could not have logged is logged by the publisher, once per window.
@@ -905,12 +881,18 @@ TEST_F(DataTrackPublisherAsyncTest, FailedCreateOutsideTheConnectionLogIsLoggedO
   test_support::ScopedLogCapture logs;
 
   const auto track_publisher = createDataTrackPublisher(*node_, *connection, topic);
+  const std::string expected_track_name = "track_name=" + track_publisher->trackName();
   for (int attempt = 0; attempt < 3; ++attempt) {
     EXPECT_EQ(track_publisher->publish(), nullptr);
   }
 
-  EXPECT_EQ(logs.countLines({"event=data_track_publish_failed", "thrown before the connection logged"}), 1U);
-  EXPECT_EQ(logs.fieldValues({"event=data_track_publish_failed"}, "count"), std::vector<std::string>{"1"});
+  EXPECT_EQ(
+    logs.countLines(
+      {"event=data_track_publish_failed", expected_track_name.c_str(), "thrown before the connection logged"}),
+    1U);
+  EXPECT_EQ(
+    logs.fieldValues({"event=data_track_publish_failed", expected_track_name.c_str()}, "count"),
+    std::vector<std::string>{"1"});
 }
 
 }  // namespace

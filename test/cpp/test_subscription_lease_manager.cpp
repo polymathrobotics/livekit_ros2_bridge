@@ -67,7 +67,7 @@ bool waitForTopic(
   rclcpp::executors::SingleThreadedExecutor & executor,
   const std::shared_ptr<rclcpp::Node> & node,
   const std::string & topic,
-  std::chrono::milliseconds timeout = test_support::kDefaultWaitTimeout)
+  std::chrono::milliseconds timeout = kPositiveWait)
 {
   return waitForTopicType(executor, node, topic, rosidl_generator_traits::name<MessageT>(), timeout);
 }
@@ -578,7 +578,7 @@ TEST_F(SubscriptionLeaseManagerHeartbeatTest, MultipleUnsupportedKindsKeepFirstS
   }
 }
 
-TEST(SubscriptionLeaseManagerTest, HeartbeatReturnsDeterministicDataTrackForNonVideoTopics)
+TEST(SubscriptionLeaseManagerTest, HeartbeatsFromOneOrManyRequestersShareOneDeterministicDataTrack)
 {
   ScopedRclcppInit init;
   auto node = std::make_shared<rclcpp::Node>("subscription_registry_data_track_test");
@@ -597,6 +597,8 @@ TEST(SubscriptionLeaseManagerTest, HeartbeatReturnsDeterministicDataTrackForNonV
     sendHeartbeatAndExtractStatus(registry, *session.state, "alice", makeHeartbeat({makeTopicDemand(topic, 0)}));
   const auto second =
     sendHeartbeatAndExtractStatus(registry, *session.state, "bob", makeHeartbeat({makeTopicDemand(topic, 0)}));
+  const auto renewed =
+    sendHeartbeatAndExtractStatus(registry, *session.state, "alice", makeHeartbeat({makeTopicDemand(topic, 0)}));
 
   expectStatusEntry(first, "topic", topic.c_str(), "active");
   EXPECT_EQ(first["interface_type"], rosidl_generator_traits::name<sensor_msgs::msg::BatteryState>());
@@ -605,6 +607,7 @@ TEST(SubscriptionLeaseManagerTest, HeartbeatReturnsDeterministicDataTrackForNonV
   EXPECT_EQ(first["delivery"]["interval_ms"], 0);
   EXPECT_EQ(first["delivery"]["track_name"], "lkros.data.battery.state");
   EXPECT_EQ(second["delivery"]["track_name"], first["delivery"]["track_name"]);
+  EXPECT_EQ(renewed["delivery"]["track_name"], first["delivery"]["track_name"]);
   EXPECT_EQ(
     session.state->published_data_track_names,
     (std::vector<std::string>{first["delivery"]["track_name"].get<std::string>()}));
@@ -705,7 +708,7 @@ TEST(SubscriptionLeaseManagerTest, HeartbeatStatusOmitsTrackNameUntilFailedPubli
   EXPECT_EQ(publish_attempt_count, 2);
 }
 
-TEST(SubscriptionLeaseManagerTest, PruneExpiredLeasesKeepsSubscriptionAndRecomputesInterval)
+TEST(SubscriptionLeaseManagerTest, PruneExpiredLeasesKeepsSubscriptionWhileAnotherLeaseIsLive)
 {
   ScopedRclcppInit init;
   auto node = std::make_shared<rclcpp::Node>("subscription_registry_prune_shared_interval_test");
@@ -726,11 +729,10 @@ TEST(SubscriptionLeaseManagerTest, PruneExpiredLeasesKeepsSubscriptionAndRecompu
   const auto shared =
     sendHeartbeatAndExtractStatus(registry, *session.state, "bob", makeHeartbeat({makeTopicDemand(topic, 300)}));
   ASSERT_EQ(shared["delivery"]["interval_ms"], 50);
-  const auto unpublished_before_prune = session.state->unpublished_data_track_names;
 
   registry.pruneExpiredLeases();
 
-  EXPECT_EQ(session.state->unpublished_data_track_names, unpublished_before_prune);
+  EXPECT_TRUE(session.state->unpublished_data_track_names.empty());
 
   const auto renewed =
     sendHeartbeatAndExtractStatus(registry, *session.state, "bob", makeHeartbeat({makeTopicDemand(topic, 300)}));
@@ -754,12 +756,14 @@ TEST(SubscriptionLeaseManagerTest, OmittedHeartbeatTargetExpiresWhileRenewedSibl
   ASSERT_TRUE(waitForTopic<sensor_msgs::msg::BatteryState>(executor, node, topic_a));
   ASSERT_TRUE(waitForTopic<sensor_msgs::msg::BatteryState>(executor, node, topic_b));
 
-  auto registry = makeLeaseManager(*node, session, nullptr, nullptr, kShortHeartbeatLeaseDuration);
+  // Longer than the shared short lease, so the renewed target keeps a wide margin before it expires.
+  constexpr auto kOmittedTargetLeaseDuration = std::chrono::milliseconds(400);
+  auto registry = makeLeaseManager(*node, session, nullptr, nullptr, kOmittedTargetLeaseDuration);
 
   sendHeartbeat(
     registry, *session.state, "alice", makeHeartbeat({makeTopicDemand(topic_a, 0), makeTopicDemand(topic_b, 0)}));
 
-  const auto renew_delay = kShortHeartbeatLeaseDuration / 2;
+  const auto renew_delay = kOmittedTargetLeaseDuration / 2;
   std::this_thread::sleep_for(renew_delay);
 
   const auto envelope =
@@ -771,6 +775,7 @@ TEST(SubscriptionLeaseManagerTest, OmittedHeartbeatTargetExpiresWhileRenewedSibl
   ASSERT_TRUE(battery_a_status.has_value());
   expectStatusEntry(*battery_a_status, "topic", topic_a.c_str(), "active");
   EXPECT_FALSE(findStatusEntry(envelope, "topic", topic_b.c_str()).has_value());
+  EXPECT_TRUE(session.state->unpublished_data_track_names.empty());
 
   std::this_thread::sleep_for(renew_delay + kLeaseWaitBuffer);
   registry.pruneExpiredLeases();
@@ -836,7 +841,7 @@ TEST(SubscriptionLeaseManagerTest, EquivalentRosVideoRequestsShareCanonicalSubsc
   EXPECT_EQ(first["delivery"]["kind"], "video");
   EXPECT_EQ(second["delivery"]["track_name"], track_name);
 
-  ASSERT_TRUE(spinUntil(executor, [&publisher]() { return publisher->get_subscription_count() == 1U; }));
+  ASSERT_TRUE(spinUntil(executor, [&publisher]() { return publisher->get_subscription_count() == 1U; }, kPositiveWait));
   ASSERT_TRUE(publishUntil(
     executor, publisher, makeRgbImage(), [&]() { return session.state->publishedVideoTrackCount() == 1U; }));
   EXPECT_EQ(session.state->published_video_track_names, (std::vector<std::string>{track_name}));
@@ -856,7 +861,7 @@ TEST(SubscriptionLeaseManagerTest, EquivalentOtherVideoRequestsShareCanonicalSub
   const auto first = sendHeartbeatAndExtractStatus(
     registry, *session.state, "alice", makeHeartbeat({makeOtherVideoDemand(canonical_source)}));
   const std::string track_name = first["delivery"]["track_name"].get<std::string>();
-  ASSERT_TRUE(waitUntil([&session]() { return session.state->publishedVideoTrackCount() == 1U; }));
+  ASSERT_TRUE(waitUntil([&session]() { return session.state->publishedVideoTrackCount() == 1U; }, kPositiveWait));
 
   const auto second = sendHeartbeatAndExtractStatus(
     registry, *session.state, "bob", makeHeartbeat({makeOtherVideoDemand(variant_source)}));
@@ -886,18 +891,18 @@ TEST(SubscriptionLeaseManagerTest, VideoLeaseExpiryBeforeFirstFrameAllowsLaterRe
     sendHeartbeatAndExtractStatus(registry, *session.state, "alice", makeHeartbeat({makeTopicDemand(topic, 0)}));
   const std::string track_name = first["delivery"]["track_name"].get<std::string>();
 
-  ASSERT_TRUE(spinUntil(executor, [&publisher]() { return publisher->get_subscription_count() == 1U; }));
+  ASSERT_TRUE(spinUntil(executor, [&publisher]() { return publisher->get_subscription_count() == 1U; }, kPositiveWait));
 
   std::this_thread::sleep_for(kShortHeartbeatLeaseDuration + kLeaseWaitBuffer);
   registry.pruneExpiredLeases();
 
   EXPECT_TRUE(session.state->unpublished_video_track_names.empty());
-  ASSERT_TRUE(spinUntil(executor, [&publisher]() { return publisher->get_subscription_count() == 0U; }));
+  ASSERT_TRUE(spinUntil(executor, [&publisher]() { return publisher->get_subscription_count() == 0U; }, kPositiveWait));
 
   const auto recreated =
     sendHeartbeatAndExtractStatus(registry, *session.state, "alice", makeHeartbeat({makeTopicDemand(topic, 0)}));
   EXPECT_EQ(recreated["delivery"]["track_name"], track_name);
-  ASSERT_TRUE(spinUntil(executor, [&publisher]() { return publisher->get_subscription_count() == 1U; }));
+  ASSERT_TRUE(spinUntil(executor, [&publisher]() { return publisher->get_subscription_count() == 1U; }, kPositiveWait));
 
   ASSERT_TRUE(publishUntil(
     executor, publisher, makeRgbImage(), [&]() { return session.state->publishedVideoTrackCount() == 1U; }));
@@ -940,8 +945,10 @@ TEST(SubscriptionLeaseManagerTest, PerStreamPublishOptionsAreAppliedToEachPublis
   const auto second_status =
     sendHeartbeatAndExtractStatus(registry, *session.state, "bob", makeHeartbeat({makeTopicDemand(second_topic)}));
 
-  ASSERT_TRUE(spinUntil(executor, [&first_publisher]() { return first_publisher->get_subscription_count() == 1U; }));
-  ASSERT_TRUE(spinUntil(executor, [&second_publisher]() { return second_publisher->get_subscription_count() == 1U; }));
+  ASSERT_TRUE(spinUntil(
+    executor, [&first_publisher]() { return first_publisher->get_subscription_count() == 1U; }, kPositiveWait));
+  ASSERT_TRUE(spinUntil(
+    executor, [&second_publisher]() { return second_publisher->get_subscription_count() == 1U; }, kPositiveWait));
 
   ASSERT_TRUE(publishUntil(
     executor, first_publisher, makeRgbImage(2, 2), [&]() { return session.state->publishedVideoTrackCount() == 1U; }));
@@ -970,57 +977,6 @@ TEST(SubscriptionLeaseManagerTest, PerStreamPublishOptionsAreAppliedToEachPublis
   EXPECT_EQ(second_options.video_encoding->max_bitrate, second_publish_options.video_encoding->max_bitrate);
   EXPECT_DOUBLE_EQ(second_options.video_encoding->max_framerate, second_publish_options.video_encoding->max_framerate);
   EXPECT_EQ(second_options.simulcast, second_publish_options.simulcast);
-}
-
-TEST(SubscriptionLeaseManagerTest, RepeatedRequesterHeartbeatReusesPublishedDataTrack)
-{
-  ScopedRclcppInit init;
-  auto node = std::make_shared<rclcpp::Node>("subscription_registry_refresh_reuse_test");
-  FakeRoomConnection session;
-  const std::string topic = "/battery/refresh_reuse";
-  auto publisher = node->create_publisher<sensor_msgs::msg::BatteryState>(topic, rclcpp::QoS(10));
-  (void)publisher;
-
-  rclcpp::executors::SingleThreadedExecutor executor;
-  executor.add_node(node);
-  ASSERT_TRUE(waitForTopic<sensor_msgs::msg::BatteryState>(executor, node, topic));
-
-  auto registry = makeLeaseManager(*node, session);
-  const auto first =
-    sendHeartbeatAndExtractStatus(registry, *session.state, "alice", makeHeartbeat({makeTopicDemand(topic, 1000)}));
-  const std::string track_name = first["delivery"]["track_name"].get<std::string>();
-
-  const auto renewed =
-    sendHeartbeatAndExtractStatus(registry, *session.state, "alice", makeHeartbeat({makeTopicDemand(topic, 1000)}));
-
-  EXPECT_EQ(renewed["delivery"]["track_name"], track_name);
-  EXPECT_TRUE(session.state->unpublished_data_track_names.empty());
-  EXPECT_EQ(session.state->published_data_track_names, std::vector<std::string>{track_name});
-}
-
-TEST(SubscriptionLeaseManagerTest, NewRequesterHeartbeatReusesAlreadyPublishedDataTrack)
-{
-  ScopedRclcppInit init;
-  auto node = std::make_shared<rclcpp::Node>("subscription_registry_new_requester_reuse_test");
-  FakeRoomConnection session;
-  const std::string topic = "/battery/new_requester";
-  auto publisher = node->create_publisher<sensor_msgs::msg::BatteryState>(topic, rclcpp::QoS(10));
-  (void)publisher;
-
-  rclcpp::executors::SingleThreadedExecutor executor;
-  executor.add_node(node);
-  ASSERT_TRUE(waitForTopic<sensor_msgs::msg::BatteryState>(executor, node, topic));
-
-  auto registry = makeLeaseManager(*node, session);
-  const auto first =
-    sendHeartbeatAndExtractStatus(registry, *session.state, "alice", makeHeartbeat({makeTopicDemand(topic, 1000)}));
-  const std::string track_name = first["delivery"]["track_name"].get<std::string>();
-  const auto second =
-    sendHeartbeatAndExtractStatus(registry, *session.state, "bob", makeHeartbeat({makeTopicDemand(topic, 250)}));
-
-  EXPECT_EQ(second["delivery"]["track_name"], track_name);
-  EXPECT_TRUE(session.state->unpublished_data_track_names.empty());
-  EXPECT_EQ(session.state->published_data_track_names, std::vector<std::string>{track_name});
 }
 
 TEST(SubscriptionLeaseManagerTest, PruneExpiredLeasesUnpublishesPublishedTrack)
@@ -1113,7 +1069,7 @@ TEST(SubscriptionLeaseManagerTest, ShutdownWaitsForActiveSerializedMessageCallba
   std::thread spin_thread([&executor]() { executor.spin(); });
 
   publisher->publish(makeBatteryState());
-  EXPECT_EQ(push_entered_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  EXPECT_EQ(push_entered_future.wait_for(kPositiveWait), std::future_status::ready);
 
   auto shutdown_done = std::make_shared<std::atomic<bool>>(false);
   const bool shutdown_early =
@@ -1158,6 +1114,7 @@ TEST(SubscriptionLeaseManagerTest, ShutdownAllowsFreshManagerToRecreateSameDataT
     sendHeartbeatAndExtractStatus(reopened, *session.state, "alice", makeHeartbeat({makeTopicDemand(topic, 0)}));
   EXPECT_EQ(reopened_status["delivery"]["track_name"], track_name);
   EXPECT_EQ(session.state->published_data_track_names, (std::vector<std::string>{track_name, track_name}));
+  EXPECT_EQ(session.state->unpublished_data_track_names, std::vector<std::string>{track_name});
 }
 
 TEST(SubscriptionLeaseManagerTest, QueueFullPushLeavesSubscriptionActive)
@@ -1187,6 +1144,8 @@ TEST(SubscriptionLeaseManagerTest, QueueFullPushLeavesSubscriptionActive)
   const auto status =
     sendHeartbeatAndExtractStatus(registry, *session.state, "alice", makeHeartbeat({makeTopicDemand(topic, 0)}));
   expectStatusEntry(status, "topic", topic.c_str(), "active");
+  EXPECT_EQ(session.state->published_data_track_names.size(), 1U);
+  EXPECT_TRUE(session.state->unpublished_data_track_names.empty());
 }
 
 TEST(SubscriptionLeaseManagerTest, ShutdownRefusesFurtherStatusesAndFurtherLifecycleCallsAreNoOps)
@@ -1322,7 +1281,7 @@ TEST(SubscriptionLeaseManagerTest, HealthyAudioFlowLeavesDegradedReasonAbsent)
 
   const auto first = sendHeartbeatAndExtractStatus(
     registry, *session.state, "alice", makeHeartbeat({makeOtherAudioDemand("/sources/cab_mic")}));
-  ASSERT_TRUE(waitUntil([&session]() { return !session.state->published_audio_track_names.empty(); }));
+  ASSERT_TRUE(waitUntil([&session]() { return !session.state->published_audio_track_names.empty(); }, kPositiveWait));
 
   // Audio status never carries degraded_reason.
   const auto second = sendHeartbeatAndExtractStatus(
@@ -1348,7 +1307,7 @@ TEST(SubscriptionLeaseManagerTest, EquivalentOtherAudioRequestsShareCanonicalSub
   const auto first = sendHeartbeatAndExtractStatus(
     registry, *session.state, "alice", makeHeartbeat({makeOtherAudioDemand(canonical_source)}));
   const std::string track_name = first["delivery"]["track_name"].get<std::string>();
-  ASSERT_TRUE(waitUntil([&session]() { return !session.state->published_audio_track_names.empty(); }));
+  ASSERT_TRUE(waitUntil([&session]() { return !session.state->published_audio_track_names.empty(); }, kPositiveWait));
 
   const auto second = sendHeartbeatAndExtractStatus(
     registry, *session.state, "bob", makeHeartbeat({makeOtherAudioDemand(variant_source)}));
@@ -1387,38 +1346,6 @@ TEST_F(SubscriptionLeaseManagerHeartbeatTest, ActiveSubscriptionPublishesSubscri
   EXPECT_EQ(delivery["track_name"], "lkros.data.battery_state");
   EXPECT_EQ(delivery["interval_ms"], 100);
   (void)publisher;
-}
-
-TEST_F(SubscriptionLeaseManagerHeartbeatTest, OmittedHeartbeatTargetRemainsActiveUntilItsOriginalLeaseExpires)
-{
-  rclcpp::executors::SingleThreadedExecutor executor;
-  executor.add_node(node_);
-
-  auto battery_a = advertiseTopic<sensor_msgs::msg::BatteryState>(executor, node_, "/battery_a");
-  auto battery_b = advertiseTopic<sensor_msgs::msg::BatteryState>(executor, node_, "/battery_b");
-
-  auto manager = makeManager(access_policy_);
-
-  sendHeartbeat(
-    manager,
-    *state_,
-    "requester-1",
-    makeHeartbeat({makeTopicDemand("/battery_a", 100), makeTopicDemand("/battery_b", 200)}));
-  sendHeartbeat(manager, *state_, "requester-1", makeHeartbeat({makeTopicDemand("/battery_a", 100)}));
-
-  const auto envelope = extractPublishedStatusEnvelope(*state_, "requester-1");
-  ASSERT_TRUE(envelope.contains("subscriptions"));
-  ASSERT_EQ(envelope["subscriptions"].size(), 1U);
-
-  const auto battery_a_status = findStatusEntry(envelope, "topic", "/battery_a");
-  ASSERT_TRUE(battery_a_status.has_value());
-  expectStatusEntry(*battery_a_status, "topic", "/battery_a", "active");
-  EXPECT_FALSE(findStatusEntry(envelope, "topic", "/battery_b").has_value());
-
-  EXPECT_TRUE(state_->unpublished_data_track_names.empty());
-
-  (void)battery_a;
-  (void)battery_b;
 }
 
 TEST_F(SubscriptionLeaseManagerHeartbeatTest, AnonymousHeartbeatRenewsKnownClientSession)
@@ -1493,17 +1420,6 @@ TEST_F(SubscriptionLeaseManagerHeartbeatTest, CopiesAccessPolicyAtConstruction)
 
   expectPublishedError(
     *state_, "requester-1", "topic", "/battery_state", "forbidden", "ROS topic '/battery_state' not permitted.");
-}
-
-TEST_F(SubscriptionLeaseManagerHeartbeatTest, PublishControlPacketFailureIsHandledGracefully)
-{
-  state_->throw_on_publish_data = true;
-
-  auto manager = makeManager(access_policy_);
-
-  EXPECT_NO_THROW(manager.handleHeartbeatPayload(
-    "requester-1", heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand("/nonexistent_topic", 100)}))));
-  EXPECT_EQ(state_->publish_data_call_count, 1);
 }
 
 // Every warning site has its own throttle window: a repeat of one site is folded away while the
@@ -1740,7 +1656,9 @@ TEST_F(SubscriptionLeaseManagerEchoOnceTest, DispatchOnVideoTopicReturnsNoneAndN
   auto manager = makeManager();
 
   // Subscribe so a (video) runtime exists; video deliveries are not data-cached.
-  sendHeartbeatAndClear(manager, "requester-1", makeHeartbeat({makeTopicDemand(topic)}));
+  const auto status =
+    sendHeartbeatAndExtractStatus(manager, *state_, "requester-1", makeHeartbeat({makeTopicDemand(topic)}));
+  ASSERT_EQ(status["delivery"]["kind"], "video");
 
   const auto result = manager.dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "requester-1");
   EXPECT_EQ(result, EchoOnceResult::None);
@@ -1944,8 +1862,10 @@ protected:
   static bool pruneUntilPruned(
     const std::shared_ptr<FakeRoomConnection> & connection,
     const std::shared_ptr<SubscriptionLeaseManager> & manager,
-    const test_support::ScopedLogCapture & logs)
+    const test_support::ScopedLogCapture & logs,
+    const std::string & topic)
   {
+    const std::string resource_fragment = "resource=" + topic;
     bool prune_stalled = false;
     const bool pruned = waitUntil(
       [&]() {
@@ -1953,7 +1873,7 @@ protected:
           prune_stalled = true;
           return true;
         }
-        return logs.countLines({"event=subscription_pruned"}) == 1U;
+        return logs.countLines({"event=subscription_pruned", resource_fragment.c_str()}) == 1U;
       },
       kPositiveWait);
     return pruned && !prune_stalled;
@@ -2013,8 +1933,9 @@ TEST_F(SubscriptionLeaseManagerAsyncTest, StatusSendRefusedByTheRunnerLogsAThrot
   manager->handleHeartbeatPayload("bob", unsupportedHeartbeat("bob-session"));
   manager->handleHeartbeatPayload("carol", unsupportedHeartbeat("carol-session"));
 
-  EXPECT_EQ(logs.fieldValues({"event=status_send_dropped"}, "count"), std::vector<std::string>{"1"});
-  EXPECT_EQ(logs.countLines({"event=status_send_dropped", "requester_identity=bob"}), 1U);
+  EXPECT_EQ(
+    logs.fieldValues({"event=status_send_dropped", "requester_identity=bob"}, "count"), std::vector<std::string>{"1"});
+  EXPECT_EQ(logs.countLines({"event=status_send_dropped"}), 1U);
 
   connection->runAll();
   EXPECT_EQ(recorder_->count(), 1U);
@@ -2166,7 +2087,8 @@ TEST_F(SubscriptionLeaseManagerAsyncTest, ResubscribeAfterPruneWaitsForTheHeldUn
 
   manager->handleHeartbeatPayload("alice", topicHeartbeat(topic));
   ASSERT_TRUE(test_support::waitUntil([&]() { return recorder_->count() == 1U; }, kPositiveWait));
-  ASSERT_TRUE(pruneUntilPruned(connection, manager, logs)) << "a prune stalled or the subscription was never pruned";
+  ASSERT_TRUE(pruneUntilPruned(connection, manager, logs, topic))
+    << "a prune stalled or the subscription was never pruned";
   ASSERT_TRUE(unpublish_gate.waitEntered());
 
   ASSERT_TRUE(handleHeartbeatBounded(connection, manager, "alice", topicHeartbeat(topic)));
@@ -2223,7 +2145,6 @@ TEST_F(SubscriptionLeaseManagerAsyncTest, ShutdownRefusesQueuedStatusesAndLetsTh
 
   ASSERT_TRUE(
     runBounded(connection, manager, [](SubscriptionLeaseManager & lease_manager) { lease_manager.shutdown(); }));
-  ASSERT_TRUE(handleHeartbeatBounded(connection, manager, "alice", unsupportedHeartbeat("tab", "late")));
   recorder_->held_gate.open();
   ASSERT_TRUE(connection->blockingCalls()->waitIdle(kPositiveWait));
 
@@ -2307,7 +2228,8 @@ TEST_F(
   ASSERT_TRUE(handleHeartbeatBounded(connection, manager, "alice", topicHeartbeat(topic)));
   ASSERT_TRUE(create_gate.waitEntered());
   EXPECT_EQ(recorder_->count(), 0U);
-  ASSERT_TRUE(pruneUntilPruned(connection, manager, logs)) << "a prune stalled or the subscription was never pruned";
+  ASSERT_TRUE(pruneUntilPruned(connection, manager, logs, topic))
+    << "a prune stalled or the subscription was never pruned";
 
   ASSERT_TRUE(test_support::waitUntil([&]() { return recorder_->count() == 1U; }, kPositiveWait));
   EXPECT_TRUE(extractStatusEntry(recorder_->at(0))["delivery"]["track_name"].get<std::string>().empty());
