@@ -126,15 +126,13 @@ SubscriptionLeaseManager::SubscriptionLeaseManager(
   AccessPolicy access_policy,
   const SubscriptionQosConfig * qos_config,
   const video::StreamConfig * video_stream_config,
-  const audio::StreamConfig * audio_stream_config,
-  Clock::duration heartbeat_lease_duration)
+  const audio::StreamConfig * audio_stream_config)
 : node_interfaces_(std::move(parameters), std::move(topics), std::move(graph))
 , room_connection_(room_connection)
 , access_policy_(std::move(access_policy))
 , qos_config_(qos_config)
 , video_stream_config_(video_stream_config)
 , audio_stream_config_(audio_stream_config)
-, heartbeat_lease_duration_(heartbeat_lease_duration)
 {}
 
 SubscriptionLeaseManager::~SubscriptionLeaseManager()
@@ -193,37 +191,31 @@ void SubscriptionLeaseManager::handleHeartbeatPayload(
 void SubscriptionLeaseManager::handleHeartbeat(
   const std::string & requester_identity, const SubscriptionHeartbeat & heartbeat, Clock::time_point received_at)
 {
-  const auto expiry = received_at + heartbeat_lease_duration_;
-  std::optional<std::string> identity;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    identity = resolveIdentity(requester_identity, heartbeat.session_id, received_at);
-    if (!identity.has_value()) {
-      return;
-    }
-    if (!shutdown_started_) {
-      renewSessionLease(*identity, heartbeat.session_id, expiry);
-    }
+  const auto expiry = received_at + kHeartbeatLeaseDuration;
+  const auto requester = resolveAndRenewSession(requester_identity, heartbeat.session_id, received_at, expiry);
+  if (!requester) {
+    return;
   }
-  const auto & requester = *identity;
 
-  const auto report = createStatusReport(heartbeat, requester, expiry);
-
-  publishStatusReport(requester, heartbeat.session_id, report);
+  const auto report = createStatusReport(heartbeat, *requester, expiry);
+  publishStatusReport(*requester, heartbeat.session_id, report);
 }
 
-std::optional<std::string> SubscriptionLeaseManager::resolveIdentity(
-  const std::string & requester_identity, const std::optional<std::string> & session_id, Clock::time_point received_at)
+std::optional<std::string> SubscriptionLeaseManager::resolveAndRenewSession(
+  const std::string & requester_identity,
+  const std::optional<std::string> & session_id,
+  Clock::time_point received_at,
+  Clock::time_point expiry)
 {
+  std::lock_guard<std::mutex> lock(mutex_);
   auto it = session_id.has_value() ? session_leases_.find(*session_id) : session_leases_.end();
   if (it != session_leases_.end() && it->second.expiry <= received_at) {
     session_leases_.erase(it);
     it = session_leases_.end();
   }
 
-  if (requester_identity.empty()) {
-    // A live client-session lease can authenticate anonymous heartbeats when LiveKit omits identity.
-    if (it == session_leases_.end()) {
+  if (it == session_leases_.end()) {
+    if (requester_identity.empty()) {
       if (const std::size_t pending = anonymous_heartbeat_throttle_.record(); pending > 0U) {
         LogEvent(kLogger, "heartbeat_dropped")
           .field("reason", "anonymous_requester_without_resolvable_client_session")
@@ -235,10 +227,13 @@ std::optional<std::string> SubscriptionLeaseManager::resolveIdentity(
       return std::nullopt;
     }
 
-    return it->second.requester_identity;
+    if (session_id && !shutdown_started_) {
+      session_leases_.emplace(*session_id, SessionLease{requester_identity, expiry});
+    }
+    return requester_identity;
   }
 
-  if (it != session_leases_.end() && it->second.requester_identity != requester_identity) {
+  if (!requester_identity.empty() && it->second.requester_identity != requester_identity) {
     if (const std::size_t pending = conflict_throttle_.record(); pending > 0U) {
       LogEvent(kLogger, "heartbeat_client_session_conflict")
         .field("requester_identity", requester_identity)
@@ -251,22 +246,11 @@ std::optional<std::string> SubscriptionLeaseManager::resolveIdentity(
     return std::nullopt;
   }
 
-  return requester_identity;
-}
-
-void SubscriptionLeaseManager::renewSessionLease(
-  const std::string & requester_identity, const std::optional<std::string> & session_id, Clock::time_point expiry)
-{
-  if (!session_id.has_value()) {
-    return;
+  // A live session also authenticates a heartbeat when LiveKit omits the identity.
+  if (!shutdown_started_) {
+    it->second.expiry = std::max(it->second.expiry, expiry);
   }
-
-  auto [it, inserted] = session_leases_.try_emplace(*session_id, SessionLease{requester_identity, expiry});
-  if (!inserted && it->second.requester_identity != requester_identity) {
-    throw std::logic_error("session lease invariant violated: session_id must resolve to one requester");
-  }
-
-  it->second.expiry = std::max(it->second.expiry, expiry);
+  return it->second.requester_identity;
 }
 
 const video::StreamConfig & SubscriptionLeaseManager::videoStreamConfig() const

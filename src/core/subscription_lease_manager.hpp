@@ -69,8 +69,7 @@ public:
     AccessPolicy access_policy,
     const SubscriptionQosConfig * qos_config = nullptr,
     const video::StreamConfig * video_stream_config = nullptr,
-    const audio::StreamConfig * audio_stream_config = nullptr,
-    Clock::duration heartbeat_lease_duration = kHeartbeatLeaseDuration);
+    const audio::StreamConfig * audio_stream_config = nullptr);
   ~SubscriptionLeaseManager();
 
   void handleHeartbeatPayload(
@@ -139,7 +138,6 @@ private:
   const SubscriptionQosConfig * qos_config_;
   const video::StreamConfig * video_stream_config_;
   const audio::StreamConfig * audio_stream_config_;
-  Clock::duration heartbeat_lease_duration_;
 
   // Guards the maps, active calls, and shutdown flags.
   mutable std::mutex mutex_;
@@ -169,12 +167,11 @@ private:
   void endActiveCall();
   void handleHeartbeat(
     const std::string & requester_identity, const SubscriptionHeartbeat & heartbeat, Clock::time_point received_at);
-  std::optional<std::string> resolveIdentity(
+  std::optional<std::string> resolveAndRenewSession(
     const std::string & requester_identity,
     const std::optional<std::string> & session_id,
-    Clock::time_point received_at);
-  void renewSessionLease(
-    const std::string & requester_identity, const std::optional<std::string> & session_id, Clock::time_point expiry);
+    Clock::time_point received_at,
+    Clock::time_point expiry);
   const video::StreamConfig & videoStreamConfig() const;
   const audio::StreamConfig & audioStreamConfig() const;
   video::StreamSpec resolveVideoSpec(
