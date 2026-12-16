@@ -21,6 +21,8 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
 
 #include "livekit/encoded_video_source.h"
@@ -52,7 +54,8 @@ struct EncodedVideoFrame
 struct PipelineCallbacks
 {
   std::function<bool()> is_shutdown;
-  std::function<void(const livekit::VideoFrame & frame, std::int64_t timestamp_us)> on_frame;
+  // By value, so a callback can hand the frame to another thread.
+  std::function<void(livekit::VideoFrame frame, std::int64_t timestamp_us)> on_frame;
   std::function<void(const std::string & error)> on_unpack_failed;
   std::function<void(const std::string & error)> on_capture_failed;
   std::function<void(const std::string & reason)> on_failed;
@@ -80,13 +83,24 @@ public:
   GstAppSrc * appsrc() const noexcept;
 
   void start(const std::string & description, bool require_appsrc);
+  // Waits for pipeline callbacks and GStreamer's state change, which can block on a device source.
+  // It does not wait for an in-flight requestKeyFrame(): the request keeps its own references.
   void stop();
 
-  // Call only from a pipeline callback (stop() waits for those before releasing the pad); the event
-  // runs on the calling thread, so a source element holding its stream lock can block it.
+  // Safe from any thread. A request keeps its pad and pipeline alive, so stop() does not wait for
+  // it; an in-flight request finishes against those retained objects. A source element holding
+  // its stream lock can still block the calling thread.
   void requestKeyFrame();
 
 private:
+  friend struct GStreamerPipelineTestAccess;
+
+  struct KeyFrameTarget
+  {
+    GstElementPtr pipeline;
+    GstObjectPtr<GstPad> pad;
+  };
+
   bool beginCallback();
   void endCallback();
   void resumeCallbacks();
@@ -103,8 +117,10 @@ private:
   std::atomic<std::size_t> callback_state_{0};
   GstElementPtr pipeline_;
   GstAppSrcPtr appsrc_;
-  // Atomic: requestKeyFrame() runs on callback threads.
-  std::atomic<GstPad *> key_frame_pad_{nullptr};
+  std::mutex key_frame_mutex_;
+  std::shared_ptr<KeyFrameTarget> key_frame_target_;
+  // Shared so an in-flight request can decrement it after this object is gone.
+  std::shared_ptr<std::atomic<std::size_t>> key_frame_requests_active_ = std::make_shared<std::atomic<std::size_t>>(0U);
 };
 
 }  // namespace livekit_ros2_bridge::video

@@ -19,7 +19,6 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
 
@@ -33,7 +32,6 @@
 #include "rclcpp/node_interfaces/node_interfaces.hpp"
 #include "rclcpp/node_interfaces/node_parameters_interface.hpp"
 #include "rclcpp/node_interfaces/node_topics_interface.hpp"
-#include "utils/event_throttle.hpp"
 #include "video/stream_spec.hpp"
 
 namespace livekit_ros2_bridge::video
@@ -68,9 +66,21 @@ private:
   std::uint64_t window_bytes_ = 0U;
 };
 
+// The public face of a video publisher. All state lives in a Core that SerialWorker tasks hold
+// while they run, so destroying this wrapper never waits on an SDK call that is stuck; it still
+// stops its input stream, which can block on a device-backed GStreamer source.
 class TrackPublisher final
 {
 public:
+  // The seams for tests: a real source can't be driven without a room, or held in a call.
+  using EncodedFeedbackReader =
+    std::function<livekit::EncodedVideoSource::Feedback(const livekit::EncodedVideoSource & source)>;
+  using RawFrameSender = std::function<void(
+    livekit::VideoSource & source, const livekit::VideoFrame & frame, const livekit::VideoCaptureOptions & options)>;
+  using EncodedFrameSender =
+    std::function<bool(const livekit::EncodedVideoSource & source, const livekit::EncodedVideoSource::Frame & frame)>;
+
+  // Starts the input stream the spec names; the publisher owns it. A null sender means the SDK call.
   static std::shared_ptr<TrackPublisher> create(
     rclcpp::node_interfaces::NodeInterfaces<
       rclcpp::node_interfaces::NodeParametersInterface,
@@ -78,11 +88,9 @@ public:
       rclcpp::node_interfaces::NodeGraphInterface> node_interfaces,
     RoomConnection & connection,
     StreamSpec spec,
-    const SubscriptionQosConfig * qos_config);
-
-  // The seam for tests: a real source can't be driven without a room.
-  using EncodedFeedbackReader =
-    std::function<livekit::EncodedVideoSource::Feedback(const livekit::EncodedVideoSource & source)>;
+    const SubscriptionQosConfig * qos_config,
+    RawFrameSender send_raw_frame = nullptr,
+    EncodedFrameSender send_encoded_frame = nullptr);
 
   // The seam for tests: lets them advance time instead of sleeping.
   using NowProvider = std::function<std::chrono::steady_clock::time_point()>;
@@ -92,8 +100,11 @@ public:
     RoomConnection & connection,
     StreamSpec spec,
     EncodedFeedbackReader read_encoded_feedback = nullptr,
-    NowProvider now_provider = nullptr);
+    NowProvider now_provider = nullptr,
+    RawFrameSender send_raw_frame = nullptr,
+    EncodedFrameSender send_encoded_frame = nullptr);
 
+  // Never waits for the SDK: unpublishing runs on a blocking-call thread.
   ~TrackPublisher();
 
   TrackPublisher(const TrackPublisher &) = delete;
@@ -101,12 +112,10 @@ public:
   TrackPublisher(TrackPublisher &&) = delete;
   TrackPublisher & operator=(TrackPublisher &&) = delete;
 
-  const StreamSpec & spec() const
-  {
-    return spec_;
-  }
+  const StreamSpec & spec() const;
 
-  // First frame publishes; size changes recreate the LiveKit VideoSource.
+  // First frame publishes; size changes recreate the LiveKit VideoSource. This and captureEncoded()
+  // run on the calling thread, for tests; pipelines post to the worker instead.
   void capture(const livekit::VideoFrame & frame, std::int64_t timestamp_us);
 
   // Passthrough: publishes on the first keyframe, in its codec. Discards frames until then, after a
@@ -114,15 +123,18 @@ public:
   // failed publish or a stall without a keyframe. Returns whether the frame was sent.
   bool captureEncoded(
     EncodedVideoFrame encoded, const std::function<void()> & request_key_frame, bool discontinuous = false);
+
+  // Queued behind the frames already posted, so a frame from before the restart cannot resume the track.
   void awaitKeyFrame();
 
 private:
   friend class GStreamerStream;
   friend class RosStream;
+  friend struct TrackPublisherTestAccess;
+
+  class Core;
 
   // May be invoked from ROS, GStreamer, or LiveKit worker threads after close() starts.
-  void onSampleUnpackFailed(const std::string & error);
-  void onCaptureFailed(const std::string & error);
   void onRestartFailed(const std::string & error);
   void onAppsrcPushFailed(const std::string & error);
 
@@ -134,70 +146,7 @@ private:
     std::function<void(const std::string & reason, const std::string & offered_caps)> on_caps_mismatch,
     std::function<void()> request_key_frame);
 
-  void close();
-
-  bool captureEncodedLocked(EncodedVideoFrame encoded, bool discontinuous);
-  void logWaitingForFirstKeyFrameLocked();
-  bool sendEncodedFrameLocked(livekit::EncodedVideoSource::Frame & frame);
-  void awaitKeyFrameLocked();
-  bool keyFrameRequestDueLocked();
-  void checkKeyFrameStallLocked();
-  void publishEncodedSourceLocked(livekit::VideoCodec codec, std::uint32_t width, std::uint32_t height);
-  void readEncodedFeedbackLocked();
-  void checkEncodedBitrateLocked(std::size_t frame_bytes);
-  void logResumedLocked();
-  void logDiscontinuityLocked();
-  void logViewerKeyFrameRequestLocked();
-  void logCodecChangedLocked(livekit::VideoCodec published_codec, livekit::VideoCodec source_codec);
-  void logThrottledFailureLocked(EventThrottle & throttle, const char * event, const std::string & error);
-
-  static constexpr auto kKeyFrameRequestInterval = std::chrono::milliseconds(500);
-  // How long a published track may wait for a keyframe before the pipeline restarts.
-  static constexpr auto kKeyFrameStallTimeout = std::chrono::seconds(5);
-  // A restart of a source with a long keyframe interval can need longer than the base to get one.
-  static constexpr auto kMaxKeyFrameStallTimeout = std::chrono::seconds(30);
-  static constexpr auto kLogThrottle = std::chrono::seconds(5);
-
-  RoomConnection & connection_;
-  StreamSpec spec_;
-  EncodedFeedbackReader read_encoded_feedback_;
-  NowProvider now_provider_;
-  // Doubles after each stall restart and persists across them; a sent keyframe resets it.
-  std::chrono::milliseconds current_key_frame_stall_timeout_ = kKeyFrameStallTimeout;
-
-  // Guards stream handles, publication state, and late callbacks racing with close().
-  std::mutex mutex_;
-  bool closed_ = false;
-  bool published_once_ = false;
-  bool captured_frame_logged_ = false;
-  std::shared_ptr<RosStream> ros_stream_;
-  // A source that stays broken fails every restart; log it once per interval.
-  EventThrottle restart_failed_log_throttle_{kLogThrottle};
-  std::unique_ptr<GStreamerStream> gstreamer_stream_;
-  std::shared_ptr<livekit::VideoSource> source_;
-  std::shared_ptr<livekit::LocalVideoTrack> track_;
-
-  std::shared_ptr<livekit::EncodedVideoSource> encoded_source_;
-  bool awaiting_key_frame_ = true;
-  // Only set while awaiting_key_frame_, by the first frame the wait discards or fails, so a slow
-  // camera start doesn't count.
-  std::optional<std::chrono::steady_clock::time_point> awaiting_since_;
-  // Set by a publish, which stalls the sample thread, so a gap right after it is expected.
-  bool just_published_ = false;
-  // LiveKit asks once and then drops delta frames until a keyframe arrives, so keep asking the source.
-  bool livekit_key_frame_request_pending_ = false;
-  // Warn once: the cause is the source's setup, and the publisher outlives restarts.
-  bool parameter_sets_warning_logged_ = false;
-  std::size_t discarded_frame_count_ = 0U;
-  EventThrottle key_frame_request_throttle_{kKeyFrameRequestInterval};
-  EventThrottle discontinuity_log_throttle_{kLogThrottle};
-  EventThrottle resumed_log_throttle_{kLogThrottle};
-  EventThrottle waiting_log_throttle_{kLogThrottle};
-  EventThrottle viewer_key_frame_request_log_throttle_{kLogThrottle};
-  EventThrottle feedback_failed_log_throttle_{kLogThrottle};
-  EventThrottle send_failed_log_throttle_{kLogThrottle};
-  EventThrottle codec_changed_log_throttle_{kLogThrottle};
-  PassthroughBitrateMonitor bitrate_monitor_;
+  std::shared_ptr<Core> core_;
 };
 
 }  // namespace livekit_ros2_bridge::video

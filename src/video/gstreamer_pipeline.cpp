@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -366,7 +367,8 @@ void GStreamerPipeline::endCallback()
 
 void GStreamerPipeline::resumeCallbacks()
 {
-  callback_state_.store(0U, std::memory_order_release);
+  // Keeps the count: a callback that began before this ends after it, and must not underflow it.
+  (void)callback_state_.fetch_and(kCallbackCountMask, std::memory_order_acq_rel);
 }
 
 void GStreamerPipeline::stopCallbacksAndWait()
@@ -417,11 +419,17 @@ void GStreamerPipeline::start(const std::string & description, bool require_apps
 
   GstAppSinkPtr appsink(GST_APP_SINK(sink_element.release()));
   GstObjectPtr<GstPad> sink_pad(gst_element_get_static_pad(GST_ELEMENT(appsink.get()), "sink"));
+  auto key_frame_target = std::make_shared<KeyFrameTarget>();
+  key_frame_target->pipeline = GstElementPtr(GST_ELEMENT(gst_object_ref(pipeline.get())));
+  key_frame_target->pad = GstObjectPtr<GstPad>(sink_pad.release());
 
   // Set these before installing the callbacks below, which read them.
   pipeline_ = std::move(pipeline);
   appsrc_ = std::move(appsrc);
-  key_frame_pad_.store(sink_pad.release(), std::memory_order_release);
+  {
+    const std::lock_guard<std::mutex> lock(key_frame_mutex_);
+    key_frame_target_ = std::move(key_frame_target);
+  }
 
   // stop() clears this C callback before releasing the bin. It catches
   // everything: an exception unwinding through GStreamer's C frames would
@@ -465,11 +473,16 @@ void GStreamerPipeline::start(const std::string & description, bool require_apps
 void GStreamerPipeline::stop()
 {
   if (pipeline_ == nullptr) {
+    // No pipeline to quiesce, but a callback may still be running; stop admitting and wait for it.
+    stopCallbacksAndWait();
     return;
   }
 
-  // Released at return, after in-flight requestKeyFrame() calls finish.
-  const GstObjectPtr<GstPad> key_frame_pad(key_frame_pad_.exchange(nullptr, std::memory_order_acq_rel));
+  // An in-flight request keeps its own target reference and finishes without stopping us.
+  {
+    const std::lock_guard<std::mutex> lock(key_frame_mutex_);
+    key_frame_target_.reset();
+  }
 
   GstElementPtr appsink(gst_bin_get_by_name(GST_BIN(pipeline_.get()), kBridgeAppSinkName));
   if (appsink != nullptr && GST_IS_APP_SINK(appsink.get())) {
@@ -498,14 +511,24 @@ void GStreamerPipeline::stop()
 
 void GStreamerPipeline::requestKeyFrame()
 {
-  GstPad * pad = key_frame_pad_.load(std::memory_order_acquire);
-  if (pad == nullptr) {
+  std::shared_ptr<KeyFrameTarget> target;
+  std::shared_ptr<std::atomic<std::size_t>> active_requests;
+  {
+    const std::lock_guard<std::mutex> lock(key_frame_mutex_);
+    target = key_frame_target_;
+    active_requests = key_frame_requests_active_;
+  }
+  if (target == nullptr) {
     return;
   }
 
-  // Push from the sink pad rather than gst_element_send_event(), which takes the
-  // appsink's state lock that a concurrent stop() holds while it waits for this thread.
-  (void)gst_pad_push_event(pad, gst_video_event_new_upstream_force_key_unit(GST_CLOCK_TIME_NONE, TRUE, 0U));
+  (void)active_requests->fetch_add(1U, std::memory_order_acq_rel);
+  const ScopeExit request_exit(
+    [active_requests]() { (void)active_requests->fetch_sub(1U, std::memory_order_acq_rel); });
+  // Push from the sink pad rather than gst_element_send_event(), which takes the appsink's
+  // state lock that a concurrent stop() can hold during its state change.
+  (void)gst_pad_push_event(
+    target->pad.get(), gst_video_event_new_upstream_force_key_unit(GST_CLOCK_TIME_NONE, TRUE, 0U));
 }
 
 GstFlowReturn GStreamerPipeline::onSample(GstAppSink * sink)
@@ -544,7 +567,7 @@ GstFlowReturn GStreamerPipeline::onSample(GstAppSink * sink)
   }
 
   try {
-    callbacks_.on_frame(frame, timestamp_us);
+    callbacks_.on_frame(std::move(frame), timestamp_us);
     return GST_FLOW_OK;
   } catch (const std::exception & exc) {
     callbacks_.on_capture_failed(exc.what());

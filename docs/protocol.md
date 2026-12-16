@@ -440,6 +440,7 @@ Video deliveries use deterministic track names.
 - Active `topic` entries using video delivery MUST still include `interface_type`.
 - Video `track_name` values MUST be deterministic and stable for the target name.
 - `other_video` track names MUST percent-encode any byte outside the RFC 3986 unreserved set.
+- Unpublishing a video track is asynchronous. If a client subscribes to the same stream again right after it ended, the new track may briefly overlap the previous track's unpublish under the same name; the server's behavior in that case has not been verified.
 
 ### Audio-Track Delivery
 
