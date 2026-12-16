@@ -256,6 +256,7 @@ Notes:
 
 - `auto` leaves the LiveKit SDK default (off) in place
 - per-source `publish.*` values override these globals; `-1` (bitrate) or `""` (dtx/red) inherit the global
+- if the SDK is slow to take audio, the bridge keeps at most 100 ms of queued audio, dropping the oldest frames, and logs `audio_stream_frames_dropped` (see [Blocking SDK calls](#blocking-sdk-calls))
 
 #### Other audio sources
 
@@ -301,6 +302,7 @@ Behavior notes:
 - a non-empty `audio.out.sink` enables the feature and advertises `audio.out`, with the `track_name` to publish, through the [`lkros.capability`](protocol.md#rpc-lkroscapability) RPC, so clients can tell whether a bridge plays audio output
 - the bridge connects with auto-subscribe disabled and subscribes only to the fixed-name audio output track (`lkros.audio.out`); other published media is never received
 - the bridge performs no identity checks on the audio output publisher; who may publish is enforced by the application layer
+- subscribing to the output track is a blocking SDK request that runs on a worker thread; `audio_out_subscribe_failed` is logged only when the subscribe could not be started (no such track, or the call limit refused it), and a failure inside the SDK call is logged as `remote_track_subscribe_failed`
 - the playback pipeline is `appsrc ! audioconvert ! audioresample ! <audio.out.sink>`; appsrc is the only bridge-owned buffer and holds at most 200 ms, dropping the oldest audio beyond that, so an output that falls behind skips instead of building up delay; the fragment is inserted verbatim after those bridge-owned stages
 - `audio.out.sink` must not define `appsrc` or `appsink`; the bridge owns those endpoints
 - playback is paced by arrival: the bridge sets `sync=false` on every sink in the fragment, overriding the fragment's own setting, so outputs that buffer more than they declare (e.g. `alsasink` through the ALSA pulse plugin) still play

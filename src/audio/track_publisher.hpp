@@ -15,17 +15,16 @@
 #pragma once
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <string>
 
 #include "audio/stream_spec.hpp"
 #include "core/room_connection.hpp"
 #include "livekit/audio_frame.h"
 #include "livekit/audio_source.h"
-#include "utils/event_throttle.hpp"
 
 namespace livekit_ros2_bridge::audio
 {
@@ -33,23 +32,43 @@ namespace livekit_ros2_bridge::audio
 class GStreamerStream;
 struct PipelineCallbacks;
 
+// Publishes one audio track. Every blocking LiveKit call (source creation, publish, capture,
+// unpublish) runs on a blocking-call thread, never on the GStreamer thread or in close(), so a
+// stuck SDK call cannot hold up a pipeline stop or caller; a device-backed pipeline stop still can.
 class TrackPublisher final
 {
 public:
   // Backoff before a capture retries the publish after a LiveKit publish failure.
   static constexpr std::chrono::milliseconds kDefaultPublishRetryInterval{250};
+  // Longest audio that may wait behind a running capture; the oldest frames are dropped beyond it.
+  static constexpr std::chrono::milliseconds kMaxQueuedAudioDuration{100};
+
+  // Test seams; an empty member selects the production behaviour.
+  struct Seams
+  {
+    // Hands one frame to the source; the default calls AudioSource::captureFrame.
+    std::function<void(livekit::AudioSource & source, const livekit::AudioFrame & frame)> capture_frame;
+    // Clock for the publish retry backoff and the log throttle.
+    std::function<std::chrono::steady_clock::time_point()> now;
+    // Runs after submitFrame() queues a frame and before it posts the drain task; tests race close().
+    std::function<void()> after_submit_queued;
+  };
 
   static std::shared_ptr<TrackPublisher> create(
     RoomConnection & connection,
     StreamSpec spec,
-    std::chrono::milliseconds publish_retry_interval = kDefaultPublishRetryInterval);
+    std::chrono::milliseconds publish_retry_interval = kDefaultPublishRetryInterval,
+    Seams seams = {});
 
   // Does not start a GStreamer input stream.
   TrackPublisher(
     RoomConnection & connection,
     StreamSpec spec,
-    std::chrono::milliseconds publish_retry_interval = kDefaultPublishRetryInterval);
+    std::chrono::milliseconds publish_retry_interval = kDefaultPublishRetryInterval,
+    Seams seams = {});
 
+  // Does not wait for any SDK call: it stops the stream and hands the unpublish to the runner.
+  // Stopping a device-backed source can still block close in GStreamer.
   ~TrackPublisher();
 
   TrackPublisher(const TrackPublisher &) = delete;
@@ -57,52 +76,30 @@ public:
   TrackPublisher(TrackPublisher &&) = delete;
   TrackPublisher & operator=(TrackPublisher &&) = delete;
 
-  const StreamSpec & spec() const
-  {
-    return spec_;
-  }
+  const StreamSpec & spec() const;
 
-  // First frame publishes; the AudioSource is created lazily from the first
-  // sample's caps. The bridge tail forces mono 48 kHz, so no republish path
-  // is needed on rate or channel change.
+  // Runs the capture on the calling thread, SDK calls included; for tests. First frame publishes;
+  // the AudioSource is created lazily from the first sample's caps. The bridge tail forces mono
+  // 48 kHz, so no republish path is needed on rate or channel change. Do not mix with submitFrame().
   void capture(const livekit::AudioFrame & frame);
+
+  // The pipeline's entry: queues the frame for the publisher's worker and returns without waiting
+  // for any SDK call. Beyond kMaxQueuedAudioDuration the oldest frames are dropped, and the
+  // drops are logged, throttled, as audio_stream_frames_dropped.
+  void submitFrame(livekit::AudioFrame frame);
 
 private:
   friend class GStreamerStream;
+  class Core;
 
   // May be invoked from GStreamer or LiveKit worker threads after close() starts.
-  void onSampleUnpackFailed(const std::string & error);
-  void onCaptureFailed(const std::string & error);
   void onRestartFailed(const std::string & error);
 
   PipelineCallbacks makePipelineCallbacks(
     std::function<bool()> is_shutdown, std::function<void(const std::string & reason)> on_failed);
 
-  // Logs a transient LiveKit failure at most once per interval. Caller holds mutex_.
-  void logTransientFailure(const char * event_name, const std::string & error);
-
-  void close();
-
-  static constexpr auto kLogThrottle = std::chrono::seconds(5);
-
-  RoomConnection & connection_;
-  StreamSpec spec_;
-
-  // Guards stream handles, publication state, and late callbacks racing with close().
-  mutable std::mutex mutex_;
-  bool closed_ = false;
-  bool captured_frame_logged_ = false;
-  // Backoff before the next (re)publish attempt after a LiveKit publish failure. Keeps a
-  // dead room from turning a healthy pipeline into a per-frame publish storm.
-  std::chrono::milliseconds publish_retry_interval_;
-  std::chrono::steady_clock::time_point next_publish_attempt_{};
-  // Throttle for transient-failure logging so a persistent hiccup cannot flood the log.
-  std::chrono::steady_clock::time_point next_failure_log_{};
-  // A source that stays broken fails every restart; log it once per interval.
-  EventThrottle restart_failed_log_throttle_{kLogThrottle};
-  std::unique_ptr<GStreamerStream> gstreamer_stream_;
-  std::shared_ptr<livekit::AudioSource> source_;
-  std::shared_ptr<livekit::LocalAudioTrack> track_;
+  // Worker tasks keep the core alive after this object is gone.
+  std::shared_ptr<Core> core_;
 };
 
 }  // namespace livekit_ros2_bridge::audio

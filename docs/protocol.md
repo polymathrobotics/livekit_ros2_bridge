@@ -468,6 +468,7 @@ Audio deliveries use deterministic track names.
 - Audio `track_name` values MUST be deterministic and stable for the target name.
 - `other_audio` track names MUST percent-encode any byte outside the RFC 3986 unreserved set.
 - Each configured other-audio source publishes as exactly one mono audio track; stereo is client-side routing of two mono tracks.
+- Unpublishing an audio track is asynchronous, with the same possible same-name overlap on a quick re-subscribe as for video.
 
 ## Remote Media Track: `lkros.audio.out` (Audio Output)
 
