@@ -33,7 +33,6 @@
 #include "protocol/constants.hpp"
 #include "protocol/subscriptions_json.hpp"
 #include "protocol/validation_error.hpp"
-#include "rclcpp/create_timer.hpp"
 #include "rclcpp/logging.hpp"
 #include "ros_interfaces/graph_lookup.hpp"
 #include "utils/log_event.hpp"
@@ -49,7 +48,6 @@ namespace
 {
 
 const auto kLogger = rclcpp::get_logger("livekit_ros2_bridge.subscription_lease_manager");
-constexpr auto kPruneInterval = std::chrono::seconds(1);
 constexpr const char * kLeaseExpiredReason = "lease_expired";
 constexpr const char * kShutdownError = "Subscription registry is shut down.";
 
@@ -164,7 +162,7 @@ void SubscriptionLeaseManager::endActiveCall()
 }
 
 void SubscriptionLeaseManager::handleHeartbeatPayload(
-  const std::string & requester_identity, const std::vector<std::uint8_t> & payload)
+  const std::string & requester_identity, const std::vector<std::uint8_t> & payload, Clock::time_point received_at)
 {
   if (!beginActiveCall()) {
     return;
@@ -189,39 +187,17 @@ void SubscriptionLeaseManager::handleHeartbeatPayload(
     return;
   }
 
-  handleHeartbeat(requester_identity, *heartbeat);
-}
-
-void SubscriptionLeaseManager::startPruneTimer(
-  rclcpp::node_interfaces::NodeBaseInterface::SharedPtr base,
-  rclcpp::node_interfaces::NodeTimersInterface::SharedPtr timers,
-  std::function<void()> run_prune)
-{
-  rclcpp::TimerBase::SharedPtr timer = rclcpp::create_wall_timer(
-    kPruneInterval,
-    [run_prune = std::move(run_prune)]() {
-      if (run_prune) {
-        run_prune();
-      }
-    },
-    nullptr,
-    base.get(),
-    timers.get());
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (shutdown_started_) {
-    return;
-  }
-  prune_timer_.swap(timer);
+  handleHeartbeat(requester_identity, *heartbeat, received_at);
 }
 
 void SubscriptionLeaseManager::handleHeartbeat(
-  const std::string & requester_identity, const SubscriptionHeartbeat & heartbeat)
+  const std::string & requester_identity, const SubscriptionHeartbeat & heartbeat, Clock::time_point received_at)
 {
-  const auto expiry = Clock::now() + heartbeat_lease_duration_;
+  const auto expiry = received_at + heartbeat_lease_duration_;
   std::optional<std::string> identity;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    identity = resolveIdentity(requester_identity, heartbeat.session_id);
+    identity = resolveIdentity(requester_identity, heartbeat.session_id, received_at);
     if (!identity.has_value()) {
       return;
     }
@@ -237,11 +213,16 @@ void SubscriptionLeaseManager::handleHeartbeat(
 }
 
 std::optional<std::string> SubscriptionLeaseManager::resolveIdentity(
-  const std::string & requester_identity, const std::optional<std::string> & session_id)
+  const std::string & requester_identity, const std::optional<std::string> & session_id, Clock::time_point received_at)
 {
+  auto it = session_id.has_value() ? session_leases_.find(*session_id) : session_leases_.end();
+  if (it != session_leases_.end() && it->second.expiry <= received_at) {
+    session_leases_.erase(it);
+    it = session_leases_.end();
+  }
+
   if (requester_identity.empty()) {
     // A live client-session lease can authenticate anonymous heartbeats when LiveKit omits identity.
-    const auto it = session_id.has_value() ? session_leases_.find(*session_id) : session_leases_.end();
     if (it == session_leases_.end()) {
       if (const std::size_t pending = anonymous_heartbeat_throttle_.record(); pending > 0U) {
         LogEvent(kLogger, "heartbeat_dropped")
@@ -257,11 +238,6 @@ std::optional<std::string> SubscriptionLeaseManager::resolveIdentity(
     return it->second.requester_identity;
   }
 
-  if (!session_id.has_value()) {
-    return requester_identity;
-  }
-
-  const auto it = session_leases_.find(*session_id);
   if (it != session_leases_.end() && it->second.requester_identity != requester_identity) {
     if (const std::size_t pending = conflict_throttle_.record(); pending > 0U) {
       LogEvent(kLogger, "heartbeat_client_session_conflict")
@@ -667,7 +643,7 @@ SubscriptionStatus SubscriptionLeaseManager::ensure(
   return result;
 }
 
-void SubscriptionLeaseManager::pruneExpiredLeases()
+void SubscriptionLeaseManager::pruneExpiredLeases(Clock::time_point now)
 {
   if (!beginActiveCall()) {
     return;
@@ -689,7 +665,6 @@ void SubscriptionLeaseManager::pruneExpiredLeases()
     if (shutdown_started_) {
       return;
     }
-    const auto now = Clock::now();
     removeExpiredLeases(session_leases_, now);
     for (auto & [key, subscription] : subscriptions_) {
       if (!subscription) {
@@ -784,11 +759,9 @@ void SubscriptionLeaseManager::shutdown()
   });
   Subscriptions owned_subscriptions;
   owned_subscriptions.swap(subscriptions_);
-  auto timer = std::move(prune_timer_);
   session_leases_.clear();
   lock.unlock();
 
-  timer.reset();
   if (!owned_subscriptions.empty()) {
     LogEvent(kLogger, "subscription_registry_shutdown_begin")
       .field("subscription_count", owned_subscriptions.size())

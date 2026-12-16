@@ -1681,6 +1681,24 @@ TEST_F(SubscriptionLeaseManagerHeartbeatTest, AnonymousHeartbeatRenewsKnownClien
   (void)publisher;
 }
 
+TEST_F(SubscriptionLeaseManagerHeartbeatTest, ExpiredSessionRejectsAnonymousRenewalAndCanBeReboundBeforePruning)
+{
+  auto manager = makeManager(access_policy_);
+  const auto bound = SubscriptionLeaseManager::Clock::now();
+  const auto expired = bound + std::chrono::seconds(45);
+  const auto bind = heartbeatPayloadBytes(makeHeartbeat({}, std::string("tab")));
+  const auto request = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand("/battery_state")}, std::string("tab")));
+
+  manager.handleHeartbeatPayload("alice", bind, bound);
+  manager.handleHeartbeatPayload("bob", bind, expired);
+  manager.handleHeartbeatPayload("", request, expired);
+  EXPECT_EQ(extractPublishedStatusEnvelope(*state_, "bob")["session_id"], "tab");
+
+  state_->published_data_calls.clear();
+  manager.handleHeartbeatPayload("", request, expired + std::chrono::seconds(45));
+  EXPECT_TRUE(state_->published_data_calls.empty());
+}
+
 TEST_F(SubscriptionLeaseManagerHeartbeatTest, AnonymousHeartbeatWithoutResolvableClientSessionIsDropped)
 {
   auto manager = makeManager(access_policy_);
@@ -1837,12 +1855,9 @@ protected:
     state_ = fake_room_connection_->state;
   }
 
-  SubscriptionLeaseManager makeManager(
-    AccessPolicy access_policy = makeSubscribePolicy({"*"}),
-    SubscriptionLeaseManager::Clock::duration heartbeat_lease_duration = std::chrono::seconds(45))
+  SubscriptionLeaseManager makeManager()
   {
-    return makeLeaseManager(
-      *node_, *fake_room_connection_, std::move(access_policy), nullptr, nullptr, heartbeat_lease_duration);
+    return makeLeaseManager(*node_, *fake_room_connection_);
   }
 
   // Sends a heartbeat and clears the published_data_calls so the next call starts fresh.
@@ -1988,7 +2003,7 @@ TEST_F(SubscriptionLeaseManagerEchoOnceTest, DispatchOnVideoTopicReturnsNoneAndN
   (void)publisher;
 }
 
-TEST_F(SubscriptionLeaseManagerEchoOnceTest, DispatchAfterTeardownReturnsNoneAndNoStream)
+TEST_F(SubscriptionLeaseManagerEchoOnceTest, TimelyQueuedRenewalKeepsCacheUntilReceiptBasedExpiry)
 {
   const std::string topic = "/battery/echo_once_teardown_evicts";
   rclcpp::QoS transient_local_qos(1);
@@ -1996,19 +2011,27 @@ TEST_F(SubscriptionLeaseManagerEchoOnceTest, DispatchAfterTeardownReturnsNoneAnd
   auto publisher = node_->create_publisher<sensor_msgs::msg::BatteryState>(topic, transient_local_qos);
   ASSERT_TRUE(waitForTopic<sensor_msgs::msg::BatteryState>(executor_, node_, topic));
 
-  auto manager = makeManager(makeSubscribePolicy({"*"}), kShortHeartbeatLeaseDuration);
-  sendHeartbeatAndClear(manager, "requester-1", makeHeartbeat({makeTopicDemand(topic)}));
+  auto manager = makeManager();
+  const auto heartbeat = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand(topic)}, std::string("tab")));
+  const auto first = SubscriptionLeaseManager::Clock::now() - std::chrono::seconds(47);
+  const auto renewal = first + std::chrono::seconds(44);
+  manager.handleHeartbeatPayload("requester-1", heartbeat, first);
+  state_->published_data_calls.clear();
 
   const auto message = makeBatteryState();
   ASSERT_TRUE(publishUntil(executor_, publisher, message, [&]() { return !state_->pushed_data_track_frames.empty(); }));
 
-  // The cache is populated.
+  // The worker is late, but pruning only up to the queued receipt preserves the session and cache.
+  manager.pruneExpiredLeases(renewal);
+  manager.handleHeartbeatPayload("", heartbeat, renewal);
+  const auto envelope = extractPublishedStatusEnvelope(*state_, "requester-1");
+  EXPECT_LE(envelope.at("lease_expires_in_ms").get<std::int64_t>(), 42000);
+  const auto expiry = renewal + std::chrono::seconds(45);
+  manager.pruneExpiredLeases(expiry - std::chrono::milliseconds(1));
   EXPECT_EQ(manager.dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "requester-1"), EchoOnceResult::Sent);
   state_->sent_byte_streams.clear();
 
-  // Let the lease expire and prune: the subscription teardown evicts the cache.
-  std::this_thread::sleep_for(kShortHeartbeatLeaseDuration + kLeaseWaitBuffer);
-  manager.pruneExpiredLeases();
+  manager.pruneExpiredLeases(expiry);
   ASSERT_FALSE(state_->unpublished_data_track_names.empty());
 
   // With the subscription gone, the request finds nothing.

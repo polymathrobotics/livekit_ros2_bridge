@@ -111,6 +111,7 @@ private:
   // Publishing heartbeat replies waits for the SDK to process more events on its delegate thread.
   struct Heartbeat
   {
+    SubscriptionLeaseManager::Clock::time_point received_at;
     std::string requester;
     std::vector<std::uint8_t> data;
   };
@@ -125,6 +126,7 @@ private:
   EventThrottle heartbeat_queue_full_throttle_{kLogThrottle};
   EventThrottle unsupported_topic_throttle_{kLogThrottle};
   EventThrottle packet_handler_failed_throttle_{kLogThrottle};
+  EventThrottle prune_failed_throttle_{kLogThrottle};
   EventThrottle participant_disconnected_failed_throttle_{kLogThrottle};
 };
 

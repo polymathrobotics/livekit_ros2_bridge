@@ -43,6 +43,7 @@ namespace
 {
 
 constexpr auto kDiagnosticsPeriod = std::chrono::milliseconds(1000);
+constexpr auto kPruneInterval = std::chrono::seconds(1);
 constexpr std::size_t kMaxPendingHeartbeats = 64U;
 
 template <typename StreamConfig>
@@ -120,11 +121,6 @@ Runtime::Runtime(Runtime::NodeInterfaces interfaces, std::unique_ptr<RoomConnect
 
 void Runtime::start(NodeInterfaces interfaces)
 {
-  subscription_lease_manager_.startPruneTimer(
-    interfaces.get_node_base_interface(), interfaces.get_node_timers_interface(), [this, gate = callback_gate_]() {
-      (void)gate->run([this]() { subscription_lease_manager_.pruneExpiredLeases(); });
-    });
-
   // Created only when a sink is configured, so an unconfigured bridge ignores track events.
   if (!config_.audio_output.sink_fragment.empty()) {
     audio_output_manager_ =
@@ -275,7 +271,7 @@ void Runtime::onUserPacketReceived(const livekit::UserDataPacketEvent & event)
       return;
     }
     if (pending_heartbeats_.size() < kMaxPendingHeartbeats) {
-      pending_heartbeats_.push_back({std::move(requester), event.data});
+      pending_heartbeats_.push_back({SubscriptionLeaseManager::Clock::now(), std::move(requester), event.data});
       heartbeat_ready_.notify_one();
       return;
     }
@@ -296,18 +292,37 @@ void Runtime::onUserPacketReceived(const livekit::UserDataPacketEvent & event)
 
 void Runtime::processHeartbeats()
 {
+  using Clock = SubscriptionLeaseManager::Clock;
+  auto next_prune = Clock::now() + kPruneInterval;
   while (true) {
     std::unique_lock<std::mutex> lock(heartbeat_mutex_);
-    heartbeat_ready_.wait(lock, [this]() { return stopping_heartbeats_ || !pending_heartbeats_.empty(); });
+    heartbeat_ready_.wait_until(
+      lock, next_prune, [this]() { return stopping_heartbeats_ || !pending_heartbeats_.empty(); });
     if (stopping_heartbeats_) {
       return;
     }
+
+    const auto now = Clock::now();
+    if (now >= next_prune) {
+      // Pruning must not overtake a timely renewal still waiting behind a slow publication.
+      const auto cutoff = pending_heartbeats_.empty() ? now : pending_heartbeats_.front().received_at;
+      lock.unlock();
+      runGuardedCallback(prune_failed_throttle_, "subscription_prune_failed", [this, cutoff]() {
+        subscription_lease_manager_.pruneExpiredLeases(cutoff);
+      });
+      next_prune = Clock::now() + kPruneInterval;
+      continue;
+    }
+
     auto heartbeat = std::move(pending_heartbeats_.front());
     pending_heartbeats_.pop_front();
     lock.unlock();
 
+    if (now - heartbeat.received_at >= SubscriptionLeaseManager::kHeartbeatLeaseDuration) {
+      continue;
+    }
     runGuardedCallback(packet_handler_failed_throttle_, "livekit_packet_handler_failed", [this, &heartbeat]() {
-      subscription_lease_manager_.handleHeartbeatPayload(heartbeat.requester, heartbeat.data);
+      subscription_lease_manager_.handleHeartbeatPayload(heartbeat.requester, heartbeat.data, heartbeat.received_at);
     });
   }
 }

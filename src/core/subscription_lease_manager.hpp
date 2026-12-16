@@ -17,7 +17,6 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
-#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -31,13 +30,10 @@
 #include "core/access_policy.hpp"
 #include "protocol/echo_once.hpp"
 #include "protocol/subscriptions.hpp"
-#include "rclcpp/node_interfaces/node_base_interface.hpp"
 #include "rclcpp/node_interfaces/node_graph_interface.hpp"
 #include "rclcpp/node_interfaces/node_interfaces.hpp"
 #include "rclcpp/node_interfaces/node_parameters_interface.hpp"
-#include "rclcpp/node_interfaces/node_timers_interface.hpp"
 #include "rclcpp/node_interfaces/node_topics_interface.hpp"
-#include "rclcpp/timer.hpp"
 #include "utils/event_throttle.hpp"
 #include "video/stream_spec.hpp"
 
@@ -63,6 +59,7 @@ class SubscriptionLeaseManager final
 {
 public:
   using Clock = std::chrono::steady_clock;
+  static constexpr auto kHeartbeatLeaseDuration = std::chrono::seconds(45);
 
   SubscriptionLeaseManager(
     rclcpp::node_interfaces::NodeParametersInterface::SharedPtr parameters,
@@ -73,16 +70,14 @@ public:
     const SubscriptionQosConfig * qos_config = nullptr,
     const video::StreamConfig * video_stream_config = nullptr,
     const audio::StreamConfig * audio_stream_config = nullptr,
-    Clock::duration heartbeat_lease_duration = std::chrono::seconds(45));
+    Clock::duration heartbeat_lease_duration = kHeartbeatLeaseDuration);
   ~SubscriptionLeaseManager();
 
-  // Creates the prune timer and invokes run_prune on each tick.
-  void startPruneTimer(
-    rclcpp::node_interfaces::NodeBaseInterface::SharedPtr base,
-    rclcpp::node_interfaces::NodeTimersInterface::SharedPtr timers,
-    std::function<void()> run_prune);
-  void handleHeartbeatPayload(const std::string & requester_identity, const std::vector<std::uint8_t> & payload);
-  void pruneExpiredLeases();
+  void handleHeartbeatPayload(
+    const std::string & requester_identity,
+    const std::vector<std::uint8_t> & payload,
+    Clock::time_point received_at = Clock::now());
+  void pruneExpiredLeases(Clock::time_point now = Clock::now());
   void shutdown();
 
   // Dispatches the cached last message to one requester via a targeted byte stream.
@@ -154,7 +149,6 @@ private:
   bool shutdown_started_ = false;
   bool shutdown_complete_ = false;
   std::size_t active_calls_ = 0U;
-  rclcpp::TimerBase::SharedPtr prune_timer_;
 
   // Browser-tab scoped leases resolve anonymous heartbeats when LiveKit omits identity.
   std::unordered_map<std::string, SessionLease> session_leases_;
@@ -173,9 +167,12 @@ private:
 
   bool beginActiveCall();
   void endActiveCall();
-  void handleHeartbeat(const std::string & requester_identity, const SubscriptionHeartbeat & heartbeat);
+  void handleHeartbeat(
+    const std::string & requester_identity, const SubscriptionHeartbeat & heartbeat, Clock::time_point received_at);
   std::optional<std::string> resolveIdentity(
-    const std::string & requester_identity, const std::optional<std::string> & session_id);
+    const std::string & requester_identity,
+    const std::optional<std::string> & session_id,
+    Clock::time_point received_at);
   void renewSessionLease(
     const std::string & requester_identity, const std::optional<std::string> & session_id, Clock::time_point expiry);
   const video::StreamConfig & videoStreamConfig() const;
