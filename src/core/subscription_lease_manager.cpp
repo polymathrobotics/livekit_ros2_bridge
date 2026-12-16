@@ -104,6 +104,20 @@ std::string resolveName(
   return name;
 }
 
+template <typename LeaseMap>
+bool removeExpiredLeases(LeaseMap & leases, SubscriptionLeaseManager::Clock::time_point now)
+{
+  const auto before = leases.size();
+  for (auto it = leases.begin(); it != leases.end();) {
+    if (it->second.expiry <= now) {
+      it = leases.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  return leases.size() != before;
+}
+
 }  // namespace
 
 SubscriptionLeaseManager::SubscriptionLeaseManager(
@@ -183,7 +197,7 @@ void SubscriptionLeaseManager::startPruneTimer(
   rclcpp::node_interfaces::NodeTimersInterface::SharedPtr timers,
   std::function<void()> run_prune)
 {
-  auto timer = rclcpp::create_wall_timer(
+  rclcpp::TimerBase::SharedPtr timer = rclcpp::create_wall_timer(
     kPruneInterval,
     [run_prune = std::move(run_prune)]() {
       if (run_prune) {
@@ -197,7 +211,7 @@ void SubscriptionLeaseManager::startPruneTimer(
   if (shutdown_started_) {
     return;
   }
-  prune_timer_ = std::move(timer);
+  prune_timer_.swap(timer);
 }
 
 void SubscriptionLeaseManager::handleHeartbeat(
@@ -276,19 +290,7 @@ void SubscriptionLeaseManager::renewSessionLease(
     throw std::logic_error("session lease invariant violated: session_id must resolve to one requester");
   }
 
-  it->second.expiry = expiry;
-}
-
-void SubscriptionLeaseManager::pruneSessionLeases(Clock::time_point now)
-{
-  for (auto it = session_leases_.begin(); it != session_leases_.end();) {
-    if (now < it->second.expiry) {
-      ++it;
-      continue;
-    }
-
-    it = session_leases_.erase(it);
-  }
+  it->second.expiry = std::max(it->second.expiry, expiry);
 }
 
 const video::StreamConfig & SubscriptionLeaseManager::videoStreamConfig() const
@@ -435,9 +437,7 @@ void SubscriptionLeaseManager::appendDemandStatus(
         throw std::runtime_error(kShutdownError);
       }
     }
-    const auto resolved = resolveDemand(demand);
-    auto subscription_status = ensure(requester_identity, resolved, expiry);
-    report.statuses.emplace_back(std::move(subscription_status));
+    report.statuses.emplace_back(ensure(requester_identity, resolveDemand(demand), expiry));
   } catch (const std::exception & exc) {
     report.statuses.emplace_back(SubscriptionErrorStatus{
       demand.kind,
@@ -469,16 +469,12 @@ EchoOnceResult SubscriptionLeaseManager::dispatchEchoOnce(
       return EchoOnceResult::None;
     }
     const auto it = subscriptions_.find(key);
-    if (it == subscriptions_.end()) {
-      return EchoOnceResult::None;
-    }
-    const auto & slot = *it->second;
-    if (slot.phase != SlotPhase::Ready || !slot.subscription.has_value()) {
+    if (it == subscriptions_.end() || !it->second) {
       return EchoOnceResult::None;
     }
 
     // Only data deliveries carry a cache; video and other non-data runtimes never do.
-    const auto * data_publisher_ptr = std::get_if<DataPublisher>(&slot.subscription->runtime);
+    const auto * data_publisher_ptr = std::get_if<DataPublisher>(&it->second->runtime);
     if (data_publisher_ptr == nullptr) {
       return EchoOnceResult::None;
     }
@@ -583,139 +579,92 @@ SubscriptionLeaseManager::Subscription SubscriptionLeaseManager::createSubscript
 }
 
 SubscriptionStatus SubscriptionLeaseManager::ensure(
-  const std::string & requester_identity, const ResolvedDemand & demand, Clock::time_point expiry)
+  const std::string & requester_identity, ResolvedDemand demand, Clock::time_point expiry)
 {
   const Lease lease{demand.preferred_interval_ms, expiry};
-
-  while (true) {
-    std::unique_lock<std::mutex> lock(mutex_);
-    if (shutdown_started_) {
-      throw std::runtime_error(kShutdownError);
-    }
-
+  std::unique_lock<std::mutex> lock(mutex_);
+  state_changed_.wait(lock, [&]() {
     const auto it = subscriptions_.find(demand.key);
-    if (it == subscriptions_.end()) {
-      auto slot = std::make_shared<SubscriptionSlot>();
-      slot->phase = SlotPhase::Creating;
-      subscriptions_.emplace(demand.key, slot);
-      lock.unlock();
+    return shutdown_started_ || it == subscriptions_.end() || it->second != nullptr;
+  });
+  if (shutdown_started_) {
+    throw std::runtime_error(kShutdownError);
+  }
 
-      std::optional<Subscription> created;
-      bool build_started = false;
-      try {
-        auto create_demand = demand;
-        resolveDemandDelivery(create_demand);
-        build_started = true;
-        created = createSubscription(create_demand, requester_identity, lease);
-      } catch (...) {
-        const auto failure = std::current_exception();
-        lock.lock();
-        const auto current = subscriptions_.find(demand.key);
-        if (current != subscriptions_.end() && current->second == slot) {
-          subscriptions_.erase(current);
-        }
-        slot->phase = SlotPhase::Failed;
-        state_changed_.notify_all();
-        lock.unlock();
-        if (build_started) {
-          LogEvent(kLogger, "subscription_create_failed")
-            .field("resource", demand.name)
-            .fieldEnum("kind", demand.kind)
-            .field("requester_identity", requester_identity)
-            .fieldException("error", failure)
-            .warn();
-        }
-        std::rethrow_exception(failure);
-      }
-
-      lock.lock();
-      if (shutdown_started_) {
-        const auto current = subscriptions_.find(demand.key);
-        if (current != subscriptions_.end() && current->second == slot) {
-          subscriptions_.erase(current);
-        }
-        slot->phase = SlotPhase::Failed;
-        state_changed_.notify_all();
-        lock.unlock();
-        created.reset();
-        throw std::runtime_error(kShutdownError);
-      }
-
-      slot->subscription = std::move(*created);
-      slot->phase = SlotPhase::Ready;
-      SubscriptionStatus result = status(*slot->subscription);
-      LogEvent(kLogger, "subscription_created")
-        .field("resource", slot->subscription->name)
-        .fieldEnum("kind", demand.kind)
-        .fieldEnum("delivery", result.delivery)
-        .field("requester_identity", requester_identity)
-        .info();
-      state_changed_.notify_all();
-      lock.unlock();
-      return result;
-    }
-
-    auto slot = it->second;
-    if (slot->phase == SlotPhase::Failed) {
-      subscriptions_.erase(it);
-      state_changed_.notify_all();
-      continue;
-    }
-    if (slot->phase != SlotPhase::Ready) {
-      state_changed_.wait(lock, [this, &demand, &slot]() {
-        if (shutdown_started_) {
-          return true;
-        }
-        if (slot->phase == SlotPhase::Creating || slot->phase == SlotPhase::Publishing) {
-          return false;
-        }
-        if (slot->phase == SlotPhase::Retiring) {
-          const auto current = subscriptions_.find(demand.key);
-          return current == subscriptions_.end() || current->second != slot;
-        }
-        return true;
-      });
-      continue;
-    }
-    if (!slot->subscription.has_value()) {
-      subscriptions_.erase(it);
-      state_changed_.notify_all();
-      continue;
-    }
-
-    auto & subscription = *slot->subscription;
-    DataTrackPublisher * data_publisher = nullptr;
+  auto & slot = subscriptions_[demand.key];
+  if (slot) {
     try {
-      subscription.leases[requester_identity] = lease;
-      if (auto * publisher_ptr = std::get_if<DataPublisher>(&subscription.runtime); publisher_ptr != nullptr) {
-        auto & publisher = **publisher_ptr;
-        const bool was_published = publisher.isPublished();
-        publisher.setIntervalMs(minimumIntervalMs(subscription.leases));
-        if (!was_published) {
-          data_publisher = &publisher;
-        }
+      // A heartbeat delayed by an earlier target must not undo a newer renewal.
+      auto [it, inserted] = slot->leases.try_emplace(requester_identity, lease);
+      if (!inserted && it->second.expiry <= expiry) {
+        it->second = lease;
+      }
+      const auto * publisher = std::get_if<DataPublisher>(&slot->runtime);
+      if (publisher == nullptr) {
+        return status(*slot);
+      }
+      (*publisher)->setIntervalMs(minimumIntervalMs(slot->leases));
+      if ((*publisher)->isPublished()) {
+        return status(*slot);
       }
     } catch (...) {
       LogEvent(kLogger, "subscription_renew_failed")
-        .field("resource", subscription.name)
-        .fieldEnum("kind", subscription.kind)
+        .field("resource", demand.name)
+        .fieldEnum("kind", demand.kind)
         .field("requester_identity", requester_identity)
         .fieldException("error", std::current_exception())
         .warn();
       throw;
     }
-
-    if (data_publisher != nullptr) {
-      slot->phase = SlotPhase::Publishing;
-      lock.unlock();
-      data_publisher->publish();
-      lock.lock();
-      slot->phase = SlotPhase::Ready;
-      state_changed_.notify_all();
-    }
-
-    return status(subscription);
   }
+
+  // The empty slot excludes only this key. Restore it even if a retry throws,
+  // or erase it after a failed creation so a waiter can try again.
+  auto pending = std::move(slot);
+  lock.unlock();
+  ScopeExit release([&]() {
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (pending) {
+      slot = std::move(pending);
+    } else {
+      subscriptions_.erase(demand.key);
+    }
+    state_changed_.notify_all();
+  });
+
+  if (pending) {
+    std::get<DataPublisher>(pending->runtime)->publish();
+    return status(*pending);
+  }
+
+  resolveDemandDelivery(demand);
+  std::unique_ptr<Subscription> created;
+  try {
+    created = std::make_unique<Subscription>(createSubscription(demand, requester_identity, lease));
+  } catch (...) {
+    LogEvent(kLogger, "subscription_create_failed")
+      .field("resource", demand.name)
+      .fieldEnum("kind", demand.kind)
+      .field("requester_identity", requester_identity)
+      .fieldException("error", std::current_exception())
+      .warn();
+    throw;
+  }
+  {
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (shutdown_started_) {
+      throw std::runtime_error(kShutdownError);
+    }
+  }
+  pending = std::move(created);
+  auto result = status(*pending);
+  LogEvent(kLogger, "subscription_created")
+    .field("resource", demand.name)
+    .fieldEnum("kind", demand.kind)
+    .fieldEnum("delivery", result.delivery)
+    .field("requester_identity", requester_identity)
+    .info();
+  return result;
 }
 
 void SubscriptionLeaseManager::pruneExpiredLeases()
@@ -723,39 +672,44 @@ void SubscriptionLeaseManager::pruneExpiredLeases()
   if (!beginActiveCall()) {
     return;
   }
-  ScopeExit finish([this]() { endActiveCall(); });
+  std::vector<std::pair<std::string, std::unique_ptr<Subscription>>> retired;
+  // Release every reserved key even if collecting or logging a later expiry fails.
+  ScopeExit finish([&]() {
+    for (auto & [key, subscription] : retired) {
+      subscription.reset();
+      std::lock_guard<std::mutex> lock(mutex_);
+      subscriptions_.erase(key);
+      state_changed_.notify_all();
+    }
+    endActiveCall();
+  });
 
-  std::vector<RetiredSubscription> retired;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (shutdown_started_) {
       return;
     }
     const auto now = Clock::now();
-    pruneSessionLeases(now);
-    retired = pruneLeases(now);
-  }
-  if (retired.empty()) {
-    return;
+    removeExpiredLeases(session_leases_, now);
+    for (auto & [key, subscription] : subscriptions_) {
+      if (!subscription) {
+        continue;
+      }
+      const bool removed = removeExpiredLeases(subscription->leases, now);
+      if (subscription->leases.empty()) {
+        retired.emplace_back(key, std::move(subscription));
+      } else if (const auto * publisher = std::get_if<DataPublisher>(&subscription->runtime); removed && publisher) {
+        (*publisher)->setIntervalMs(minimumIntervalMs(subscription->leases));
+      }
+    }
   }
 
-  for (auto & entry : retired) {
-    {
-      const auto & subscription = *entry.slot->subscription;
-      LogEvent(kLogger, "subscription_pruned")
-        .field("resource", subscription.name)
-        .fieldEnum("kind", subscription.kind)
-        .field("reason", kLeaseExpiredReason)
-        .info();
-    }
-    entry.slot->subscription.reset();
-
-    std::lock_guard<std::mutex> lock(mutex_);
-    const auto it = subscriptions_.find(entry.key);
-    if (it != subscriptions_.end() && it->second == entry.slot) {
-      subscriptions_.erase(it);
-    }
-    state_changed_.notify_all();
+  for (const auto & [key, subscription] : retired) {
+    LogEvent(kLogger, "subscription_pruned")
+      .field("resource", subscription->name)
+      .fieldEnum("kind", subscription->kind)
+      .field("reason", kLeaseExpiredReason)
+      .info();
   }
 }
 
@@ -812,90 +766,33 @@ int SubscriptionLeaseManager::minimumIntervalMs(const std::map<std::string, Leas
   return interval_ms;
 }
 
-std::vector<SubscriptionLeaseManager::RetiredSubscription> SubscriptionLeaseManager::pruneLeases(Clock::time_point now)
-{
-  std::vector<RetiredSubscription> retired;
-  for (auto it = subscriptions_.begin(); it != subscriptions_.end(); ++it) {
-    auto & slot = *it->second;
-    if (slot.phase != SlotPhase::Ready || !slot.subscription.has_value()) {
-      continue;
-    }
-
-    auto & subscription = *slot.subscription;
-    bool removed_any = false;
-    bool all_expired = true;
-    for (const auto & [id, lease] : subscription.leases) {
-      (void)id;
-      if (now < lease.expiry) {
-        all_expired = false;
-        continue;
-      }
-
-      removed_any = true;
-    }
-    if (!removed_any) {
-      continue;
-    }
-
-    if (all_expired) {
-      RetiredSubscription retired_entry{it->first, it->second};
-      retired.push_back(std::move(retired_entry));
-      continue;
-    }
-
-    for (auto lease_it = subscription.leases.begin(); lease_it != subscription.leases.end();) {
-      if (now < lease_it->second.expiry) {
-        ++lease_it;
-        continue;
-      }
-
-      lease_it = subscription.leases.erase(lease_it);
-    }
-    if (const auto * publisher = std::get_if<DataPublisher>(&subscription.runtime); publisher != nullptr) {
-      (*publisher)->setIntervalMs(minimumIntervalMs(subscription.leases));
-    }
-  }
-  for (auto & entry : retired) {
-    entry.slot->phase = SlotPhase::Retiring;
-  }
-  return retired;
-}
-
 void SubscriptionLeaseManager::shutdown()
 {
-  std::shared_ptr<rclcpp::TimerBase> timer;
-  Subscriptions owned_subscriptions;
-  std::size_t subscription_count = 0U;
+  std::unique_lock<std::mutex> lock(mutex_);
+  if (shutdown_started_) {
+    shutdown_changed_.wait(lock, [this]() { return shutdown_complete_; });
+    return;
+  }
 
-  {
-    std::unique_lock<std::mutex> lock(mutex_);
-    if (shutdown_complete_) {
-      return;
-    }
-    if (shutdown_started_) {
-      shutdown_changed_.wait(lock, [this]() { return shutdown_complete_; });
-      return;
-    }
-
-    shutdown_started_ = true;
-    state_changed_.notify_all();
-    shutdown_changed_.wait(lock, [this]() { return active_calls_ == 0U; });
-    timer = std::move(prune_timer_);
-    subscription_count = subscriptions_.size();
-    owned_subscriptions = std::move(subscriptions_);
-    subscriptions_.clear();
-    session_leases_.clear();
-    lock.unlock();
-
-    timer.reset();
-    if (subscription_count > 0U) {
-      LogEvent(kLogger, "subscription_registry_shutdown_begin").field("subscription_count", subscription_count).info();
-    }
-    owned_subscriptions.clear();
-
-    lock.lock();
+  shutdown_started_ = true;
+  state_changed_.notify_all();
+  shutdown_changed_.wait(lock, [this]() { return active_calls_ == 0U; });
+  ScopeExit complete([this]() {
+    std::lock_guard<std::mutex> guard(mutex_);
     shutdown_complete_ = true;
     shutdown_changed_.notify_all();
+  });
+  Subscriptions owned_subscriptions;
+  owned_subscriptions.swap(subscriptions_);
+  auto timer = std::move(prune_timer_);
+  session_leases_.clear();
+  lock.unlock();
+
+  timer.reset();
+  if (!owned_subscriptions.empty()) {
+    LogEvent(kLogger, "subscription_registry_shutdown_begin")
+      .field("subscription_count", owned_subscriptions.size())
+      .info();
   }
 }
 

@@ -61,8 +61,6 @@ class TrackPublisher;
 // Maintains per-requester leases for shared publishers and reports subscription status.
 class SubscriptionLeaseManager final
 {
-  struct Subscription;
-
 public:
   using Clock = std::chrono::steady_clock;
 
@@ -120,27 +118,6 @@ private:
     Runtime runtime;
   };
 
-  enum class SlotPhase
-  {
-    Creating,
-    Publishing,
-    Ready,
-    Retiring,
-    Failed,
-  };
-
-  struct SubscriptionSlot
-  {
-    SlotPhase phase = SlotPhase::Creating;
-    std::optional<Subscription> subscription;
-  };
-
-  struct RetiredSubscription
-  {
-    std::string key;
-    std::shared_ptr<SubscriptionSlot> slot;
-  };
-
   struct ResolvedDemand
   {
     SubscriptionTargetKind kind = SubscriptionTargetKind::Topic;
@@ -152,7 +129,7 @@ private:
     std::optional<audio::StreamSpec> audio_spec;
   };
 
-  using Subscriptions = std::unordered_map<std::string, std::shared_ptr<SubscriptionSlot>>;
+  using Subscriptions = std::unordered_map<std::string, std::unique_ptr<Subscription>>;
 
   static constexpr auto kLogThrottle = std::chrono::seconds(5);
   static int minimumIntervalMs(const std::map<std::string, Lease> & leases);
@@ -169,7 +146,7 @@ private:
   const audio::StreamConfig * audio_stream_config_;
   Clock::duration heartbeat_lease_duration_;
 
-  // Guards the maps, slot phases, and shutdown flags.
+  // Guards the maps, active calls, and shutdown flags.
   mutable std::mutex mutex_;
   std::condition_variable state_changed_;
   std::condition_variable shutdown_changed_;
@@ -182,7 +159,8 @@ private:
   // Browser-tab scoped leases resolve anonymous heartbeats when LiveKit omits identity.
   std::unordered_map<std::string, SessionLease> session_leases_;
 
-  // Canonical target (`kind:name`) slots; creating and retiring slots are placeholders.
+  // A null entry reserves a target while a caller creates, republishes, or destroys its
+  // publisher outside the lock. Only that caller may fill or erase the entry.
   Subscriptions subscriptions_;
 
   // One throttle per log site, so a flood of one failure never hides another.
@@ -200,7 +178,6 @@ private:
     const std::string & requester_identity, const std::optional<std::string> & session_id);
   void renewSessionLease(
     const std::string & requester_identity, const std::optional<std::string> & session_id, Clock::time_point expiry);
-  void pruneSessionLeases(Clock::time_point now);
   const video::StreamConfig & videoStreamConfig() const;
   const audio::StreamConfig & audioStreamConfig() const;
   video::StreamSpec resolveVideoSpec(
@@ -210,8 +187,7 @@ private:
   void resolveDemandDelivery(ResolvedDemand & demand) const;
   Subscription createSubscription(
     const ResolvedDemand & demand, const std::string & requester_identity, const Lease & lease);
-  SubscriptionStatus ensure(
-    const std::string & requester_identity, const ResolvedDemand & demand, Clock::time_point expiry);
+  SubscriptionStatus ensure(const std::string & requester_identity, ResolvedDemand demand, Clock::time_point expiry);
   SubscriptionStatus status(const Subscription & subscription) const;
   SubscriptionStatusReport createStatusReport(
     const SubscriptionHeartbeat & heartbeat, const std::string & requester_identity, Clock::time_point expiry);
@@ -228,8 +204,6 @@ private:
     const std::string & requester_identity,
     const std::optional<std::string> & session_id,
     const SubscriptionStatusReport & report);
-
-  std::vector<RetiredSubscription> pruneLeases(Clock::time_point now);
 };
 
 }  // namespace livekit_ros2_bridge
