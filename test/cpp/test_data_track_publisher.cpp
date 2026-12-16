@@ -456,26 +456,33 @@ TEST(DataTrackPublisherTest, RenewalExtendsForwardingAndExpiryStopsBothDeliveryA
   });
   auto track = createDataTrackPublisher(*node, connection, topic, deadline);
   track->publish();
+  ASSERT_TRUE(test_support::spinUntil(executor, [&]() { return publisher->get_subscription_count() == 1U; }));
+  const auto & frames = connection.state->pushed_data_track_frames;
   auto message = makeBatteryState();
-  ASSERT_TRUE(publishUntilFrameCount(executor, publisher, message, connection, 1U));
+  publisher->publish(message);
+  ASSERT_TRUE(test_support::spinUntil(executor, [&]() { return !frames.empty(); }));
 
+  const auto before_renewal = frames.size();
   deadline->extend(now + 2 * interval);
   now += interval;
   message.voltage = 24.0F;
-  ASSERT_TRUE(publishUntilFrameCount(executor, publisher, message, connection, 2U));
-  const auto & frames = connection.state->pushed_data_track_frames;
-  ASSERT_NE(frames.front().frame.payload, frames.back().frame.payload);
+  publisher->publish(message);
+  ASSERT_TRUE(test_support::spinUntil(executor, [&]() {
+    return frames.size() > before_renewal && frames.back().frame.payload != frames.front().frame.payload;
+  }));
   const auto last_live = track->cachedMessage();
   ASSERT_TRUE(last_live.has_value());
   ASSERT_NE(last_live->cdr, nullptr);
   EXPECT_EQ(*last_live->cdr, frames.back().frame.payload);
 
+  const auto before_expiry = frames.size();
   now += interval;
   EXPECT_FALSE(track->cachedMessage().has_value());
   message.voltage = 12.0F;
   checked_deadline = false;
-  ASSERT_TRUE(publishUntil(executor, publisher, message, [&]() { return checked_deadline; }));
-  EXPECT_EQ(frames.size(), 2U);
+  publisher->publish(message);
+  ASSERT_TRUE(test_support::spinUntil(executor, [&]() { return checked_deadline; }));
+  EXPECT_EQ(frames.size(), before_expiry);
   EXPECT_FALSE(track->cachedMessage().has_value());
 
   // Make the cache visible again solely to check that the expired callback left it untouched.
