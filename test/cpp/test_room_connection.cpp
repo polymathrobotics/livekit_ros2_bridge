@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -139,6 +140,16 @@ TEST(RoomConnectionDataTrackTest, ReturnedSdkPublishErrorIsLeftForTheCallerToLog
 class QueuedBlockingCallTest : public test_support::ZombieSafeFixture
 {
 protected:
+  static void SetUpTestSuite()
+  {
+    rclcpp_init_.emplace();
+  }
+
+  static void TearDownTestSuite()
+  {
+    rclcpp_init_.reset();
+  }
+
   static constexpr std::chrono::milliseconds kReturnsWithin = test_support::Gate::kDefaultWait;
   static constexpr const char * kRunnerRefusedMessage =
     "Blocking SDK call was refused: the runner is closed, too many are outstanding, or the thread could not start.";
@@ -183,6 +194,9 @@ protected:
     }
     ASSERT_TRUE(gate.waitEntered(kMaxOutstandingByteStreamSends));
   }
+
+private:
+  inline static std::optional<test_support::ScopedRclcppInit> rclcpp_init_;
 };
 
 TEST_F(QueuedBlockingCallTest, SubscribeReturnsQueuedAndRunsOffTheCallingThread)
@@ -321,7 +335,9 @@ TEST_F(QueuedBlockingCallTest, FakeSubscribeReturnsQueuedAndMarksTheTrackSubscri
     "participant-1", "TR_a", "track", livekit::TrackKind::KIND_AUDIO, false}});
 
   EXPECT_TRUE(connection->subscribeRemoteTrack("participant-1", "TR_a"));
+  EXPECT_TRUE(connection->subscribeRemoteTrack("participant-1", "TR_a"));
 
+  EXPECT_EQ(connection->state->subscribe_remote_track_calls.size(), 2U);
   EXPECT_EQ(connection->pendingJobCount(), 1U);
   ASSERT_EQ(connection->remoteTrackSnapshot().size(), 1U);
   EXPECT_FALSE(connection->remoteTrackSnapshot().front().subscribed);
@@ -336,19 +352,6 @@ TEST_F(QueuedBlockingCallTest, FakeSubscribeReturnsQueuedAndMarksTheTrackSubscri
   EXPECT_TRUE(connection->remoteTrackSnapshot().front().subscribed);
   EXPECT_TRUE(connection->subscribeRemoteTrack("participant-1", "TR_a"));
   EXPECT_EQ(connection->pendingJobCount(), 0U);
-}
-
-TEST_F(QueuedBlockingCallTest, FakeSubscribeForAPendingTrackQueuesNoSecondJob)
-{
-  const auto connection = makeConnection(FakeSpawnMode::Manual);
-  connection->setRemoteTrackSnapshot({RoomConnection::RemoteTrackSnapshotEntry{
-    "participant-1", "TR_a", "track", livekit::TrackKind::KIND_AUDIO, false}});
-
-  EXPECT_TRUE(connection->subscribeRemoteTrack("participant-1", "TR_a"));
-  EXPECT_TRUE(connection->subscribeRemoteTrack("participant-1", "TR_a"));
-
-  EXPECT_EQ(connection->state->subscribe_remote_track_calls.size(), 2U);
-  EXPECT_EQ(connection->pendingJobCount(), 1U);
 }
 
 TEST_F(QueuedBlockingCallTest, ByteStreamSendRunsOffTheCallingThread)

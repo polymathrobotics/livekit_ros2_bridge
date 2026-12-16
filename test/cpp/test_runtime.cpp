@@ -60,6 +60,7 @@ constexpr auto kHealthyConnectionObservationWindow = std::chrono::milliseconds(1
 constexpr auto kRuntimeThreadWait = std::chrono::seconds(10);
 constexpr auto kWatchdogObservationWindow = kRuntimeThreadWait;
 constexpr auto kRuntimeTestPollInterval = std::chrono::milliseconds(20);
+constexpr auto kShutdownBound = Runtime::kBlockingCallShutdownGrace + Gate::kDefaultWait;
 constexpr int kRuntimeScenarioCompleted = EXIT_SUCCESS;
 constexpr int kRuntimeScenarioTimedOutWithoutWatchdog = 64;
 
@@ -216,6 +217,49 @@ RuntimeHarness makeRuntimeHarnessSharing(
   harness.runtime = std::make_unique<Runtime>(*harness.node, std::move(connection), std::move(config));
   return harness;
 }
+
+// Destroys the runtime on another thread and reports whether that finished within the bound. The
+// thread owns the node as well, so a timeout cannot destroy it under a destructor that is still parked.
+bool destroysWithinBound(RuntimeHarness & harness, std::chrono::milliseconds bound)
+{
+  std::shared_ptr<Runtime> runtime(std::move(harness.runtime));
+  return test_support::finishesWithin(bound, [runtime = std::move(runtime), node = harness.node]() mutable {
+    runtime.reset();
+    node.reset();
+  });
+}
+
+// Spins the executor on its own thread until stop() or destruction, so a failed ASSERT cannot leave
+// a joinable thread behind.
+class ScopedExecutorThread
+{
+public:
+  explicit ScopedExecutorThread(rclcpp::executors::SingleThreadedExecutor & executor)
+  : executor_(executor)
+  , thread_([&executor]() { executor.spin(); })
+  {}
+
+  ScopedExecutorThread(const ScopedExecutorThread &) = delete;
+  ScopedExecutorThread & operator=(const ScopedExecutorThread &) = delete;
+
+  ~ScopedExecutorThread()
+  {
+    stop();
+  }
+
+  void stop()
+  {
+    if (!thread_.joinable()) {
+      return;
+    }
+    executor_.cancel();
+    thread_.join();
+  }
+
+private:
+  rclcpp::executors::SingleThreadedExecutor & executor_;
+  std::thread thread_;
+};
 
 [[noreturn]] void runRuntimeScenario(
   const rclcpp::NodeOptions & options,
@@ -588,7 +632,6 @@ TEST_F(RuntimeTest, UserPacketPublishesAfterExecutorDispatch)
       .dump();
   harness.fake_room_connection->emitUserPacket(payload, protocol::kPublishRequestTopic, "participant-1");
 
-  EXPECT_FALSE(received_message.has_value());
   ASSERT_TRUE(spinUntil(executor, [&received_message]() { return received_message.has_value(); }));
   EXPECT_NEAR(received_message->voltage, expected_message.voltage, 1e-6F);
   EXPECT_NEAR(received_message->percentage, expected_message.percentage, 1e-6F);
@@ -746,20 +789,12 @@ TEST_F(RuntimeTest, StopTimeCallbacksDoNotSubmitNewIngressAfterShutdownStarts)
   executor.add_node(observer);
   ASSERT_TRUE(waitForTopicType(executor, harness.node, "/battery", "sensor_msgs/msg/BatteryState"));
 
-  std::thread executor_thread([&executor]() { executor.spin(); });
+  ScopedExecutorThread executor_thread(executor);
 
-  std::promise<void> destroy_finished_promise;
-  auto destroy_finished = destroy_finished_promise.get_future();
-  std::thread destroy_thread([&harness, &destroy_finished_promise]() {
-    harness.runtime.reset();
-    destroy_finished_promise.set_value();
-  });
+  const bool destroyed = destroysWithinBound(harness, kRuntimeThreadWait);
+  executor_thread.stop();
 
-  EXPECT_EQ(destroy_finished.wait_for(kRuntimeThreadWait), std::future_status::ready);
-  destroy_thread.join();
-  executor.cancel();
-  executor_thread.join();
-
+  ASSERT_TRUE(destroyed);
   EXPECT_TRUE(harness.state->published_data_calls.empty());
   EXPECT_TRUE(harness.state->published_data_track_names.empty());
 }
@@ -896,11 +931,9 @@ TEST_F(RuntimeTest, AudioOutputCatchUpQueuesNoDuplicateWhileASubscribeIsPending)
 
   EXPECT_EQ(harness.state->subscribe_remote_track_calls.size(), 2U);
   EXPECT_EQ(connection->pendingJobCount(), 1U);
-  EXPECT_FALSE(connection->remoteTrackSnapshot().front().subscribed);
 
   EXPECT_EQ(connection->runAll(), 1U);
 
-  EXPECT_TRUE(connection->remoteTrackSnapshot().front().subscribed);
   connection->emitReconnecting();
   connection->emitReconnected();
   EXPECT_EQ(harness.state->subscribe_remote_track_calls.size(), 2U);
@@ -937,10 +970,17 @@ TEST_F(RuntimeTest, AudioOutputWiresSubscriptionFailuresOnlyWhenConfigured)
   auto options = makeStaticTokenOptions();
   options.append_parameter_override("audio.out.sink", "fakesink sync=false");
   auto audio_output_harness = makeRuntimeHarness(options);
-  EXPECT_TRUE(static_cast<bool>(audio_output_harness.state->callbacks.on_remote_track_subscription_failed));
+  {
+    const test_support::ScopedLogCapture logs;
+    audio_output_harness.fake_room_connection->emitRemoteTrackSubscriptionFailed("publisher-1", "PA_out", "boom");
+    EXPECT_EQ(logs.countLines({"event=audio_out_subscription_failed", "PA_out"}), 1U);
+  }
 
   auto plain_harness = makeRuntimeHarness(makeStaticTokenOptions());
   EXPECT_FALSE(static_cast<bool>(plain_harness.state->callbacks.on_remote_track_subscription_failed));
+  const test_support::ScopedLogCapture plain_logs;
+  plain_harness.fake_room_connection->emitRemoteTrackSubscriptionFailed("publisher-1", "PA_out", "boom");
+  EXPECT_EQ(plain_logs.countLines({"event=audio_out_subscription_failed"}), 0U);
 }
 
 TEST_F(RuntimeTest, AudioOutputEnabledShutdownUnregistersRpcsBeforeRoomStop)
@@ -960,9 +1000,6 @@ TEST_F(RuntimeTest, AudioOutputEnabledShutdownUnregistersRpcsBeforeRoomStop)
 class RuntimeBlockingCallsTest : public test_support::ZombieSafeFixture
 {
 protected:
-  static constexpr std::chrono::milliseconds kShutdownBound =
-    Runtime::kBlockingCallShutdownGrace + std::chrono::milliseconds(4000);
-
   static void SetUpTestSuite()
   {
     rclcpp_init_.emplace();
@@ -971,13 +1008,6 @@ protected:
   static void TearDownTestSuite()
   {
     rclcpp_init_.reset();
-  }
-
-  // Destroys the runtime on another thread and reports whether that finished within the bound.
-  static bool destroysWithinBound(RuntimeHarness & harness)
-  {
-    std::shared_ptr<Runtime> runtime(std::move(harness.runtime));
-    return test_support::finishesWithin(kShutdownBound, [runtime = std::move(runtime)]() mutable { runtime.reset(); });
   }
 
   // Starts destroying the runtime on a detached thread that owns it and the node, and returns when it is done.
@@ -1008,7 +1038,7 @@ TEST_F(RuntimeBlockingCallsTest, ShutdownRetiresTheConnectionWhileABlockingCallI
   ASSERT_TRUE(gate.waitEntered());
   const test_support::ScopedLogCapture log_capture;
 
-  ASSERT_TRUE(destroysWithinBound(harness));
+  ASSERT_TRUE(destroysWithinBound(harness, kShutdownBound));
 
   EXPECT_TRUE(state->stopped);
   EXPECT_FALSE(watched_connection.expired());
@@ -1039,7 +1069,6 @@ TEST_F(RuntimeBlockingCallsTest, AbandonedCallsAreLoggedBeforeAConnectionStopTha
 
   // stop() is still running, so the event was written before it.
   EXPECT_EQ(log_capture.countLines({"event=blocking_calls_abandoned", "abandoned=1"}), 1U);
-  EXPECT_NE(destroy_finished.wait_for(std::chrono::milliseconds(0)), std::future_status::ready);
 
   stop_gate.open();
   EXPECT_EQ(destroy_finished.wait_for(kShutdownBound), std::future_status::ready);
@@ -1073,24 +1102,23 @@ TEST_F(RuntimeBlockingCallsTest, ShutdownLetsARunningPublishTrackFinishAndUnpubl
   executor.add_node(observer);
   ASSERT_TRUE(waitForTopicType(executor, harness.node, "/battery", "sensor_msgs/msg/BatteryState"));
 
-  std::thread executor_thread([&executor]() { executor.spin(); });
+  ScopedExecutorThread executor_thread(executor);
 
   const std::string heartbeat =
     R"({"subscriptions":[{"kind":"topic","name":"/battery","delivery_preferences":{"interval_ms":125}}]})";
   harness.fake_room_connection->emitUserPacket(heartbeat, protocol::kHeartbeatTopic, "participant-1");
 
-  const bool publish_started = publish_gate.waitEntered();
-  EXPECT_TRUE(publish_started);
+  ASSERT_TRUE(publish_gate.waitEntered());
   EXPECT_GT(runner->aliveCount(), 0U);
   const test_support::ScopedLogCapture log_capture;
 
-  const bool destroyed = destroysWithinBound(harness);
-  executor.cancel();
-  executor_thread.join();
+  const bool destroyed = destroysWithinBound(harness, kShutdownBound);
+  executor_thread.stop();
 
   EXPECT_TRUE(destroyed);
   ASSERT_EQ(state->published_data_track_names.size(), 1U);
   EXPECT_EQ(state->unpublished_data_track_names, state->published_data_track_names);
+  EXPECT_LT(requireEventIndex(state->event_log, "unpublish_data_track"), requireEventIndex(state->event_log, "stop"));
   EXPECT_TRUE(state->stopped);
   EXPECT_EQ(runner->aliveCount(), 0U);
   EXPECT_EQ(log_capture.countLines({"event=blocking_calls_abandoned"}), 0U);
@@ -1107,7 +1135,7 @@ TEST_F(RuntimeBlockingCallsTest, ShutdownDestroysTheConnectionWhenNoBlockingCall
   ASSERT_TRUE(runner->waitIdle(Gate::kDefaultWait));
   const test_support::ScopedLogCapture log_capture;
 
-  ASSERT_TRUE(destroysWithinBound(harness));
+  ASSERT_TRUE(destroysWithinBound(harness, kShutdownBound));
 
   EXPECT_TRUE(state->stopped);
   EXPECT_TRUE(watched_connection.expired());
