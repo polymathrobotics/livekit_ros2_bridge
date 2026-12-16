@@ -71,7 +71,11 @@ public:
     rclcpp::node_interfaces::NodeTopicsInterface,
     rclcpp::node_interfaces::NodeWaitablesInterface>;
 
-  Runtime(NodeInterfaces interfaces, std::unique_ptr<RoomConnection> connection, RuntimeConfig config);
+  Runtime(
+    NodeInterfaces interfaces,
+    std::unique_ptr<RoomConnection> connection,
+    RuntimeConfig config,
+    SubscriptionLeaseManager::NowProvider now = SubscriptionLeaseManager::Clock::now);
   ~Runtime();
 
   Runtime(const Runtime &) = delete;
@@ -95,6 +99,7 @@ private:
   rclcpp::Clock::SharedPtr clock_;
   rclcpp::Logger logger_;
   RuntimeConfig config_;
+  SubscriptionLeaseManager::NowProvider now_;
   // Timers and SDK callbacks can outlive Runtime. They retain the gate and borrow this only inside run().
   std::shared_ptr<CallbackGate> callback_gate_ = std::make_shared<CallbackGate>();
   std::unique_ptr<RoomConnection> room_connection_;
@@ -109,16 +114,9 @@ private:
   rclcpp::TimerBase::SharedPtr diagnostics_timer_;
 
   // Publishing heartbeat replies waits for the SDK to process more events on its delegate thread.
-  struct Heartbeat
-  {
-    SubscriptionLeaseManager::Clock::time_point received_at;
-    std::string requester;
-    std::vector<std::uint8_t> data;
-  };
-
   std::mutex heartbeat_mutex_;
   std::condition_variable heartbeat_ready_;
-  std::deque<Heartbeat> pending_heartbeats_;
+  std::deque<SubscriptionLeaseManager::Heartbeat> pending_heartbeats_;
   bool stopping_heartbeats_ = false;
   std::thread heartbeat_thread_;
 

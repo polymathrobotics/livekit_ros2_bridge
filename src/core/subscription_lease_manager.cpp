@@ -29,6 +29,7 @@
 #include "audio/stream_spec.hpp"
 #include "audio/track_publisher.hpp"
 #include "core/data_track_publisher.hpp"
+#include "core/lease_deadline.hpp"
 #include "core/room_connection.hpp"
 #include "protocol/constants.hpp"
 #include "protocol/subscriptions_json.hpp"
@@ -164,8 +165,16 @@ void SubscriptionLeaseManager::endActiveCall()
 void SubscriptionLeaseManager::handleHeartbeatPayload(
   const std::string & requester_identity, const std::vector<std::uint8_t> & payload, Clock::time_point received_at)
 {
+  if (auto admitted = admitHeartbeat(requester_identity, payload, received_at)) {
+    processHeartbeat(std::move(*admitted));
+  }
+}
+
+std::optional<SubscriptionLeaseManager::Heartbeat> SubscriptionLeaseManager::admitHeartbeat(
+  const std::string & requester_identity, const std::vector<std::uint8_t> & payload, Clock::time_point received_at)
+{
   if (!beginActiveCall()) {
-    return;
+    return std::nullopt;
   }
   ScopeExit finish([this]() { endActiveCall(); });
 
@@ -175,7 +184,7 @@ void SubscriptionLeaseManager::handleHeartbeatPayload(
   } catch (const std::exception & exc) {
     const std::size_t pending = invalid_heartbeat_throttle_.record();
     if (pending == 0U) {
-      return;
+      return std::nullopt;
     }
 
     LogEvent event(kLogger, "livekit_packet_rejected");
@@ -184,23 +193,22 @@ void SubscriptionLeaseManager::handleHeartbeatPayload(
       event.field("request_field", validation->field());
     }
     event.fieldQuoted("error", exc.what()).field("count", pending).warn();
-    return;
+    return std::nullopt;
   }
 
-  handleHeartbeat(requester_identity, *heartbeat, received_at);
-}
-
-void SubscriptionLeaseManager::handleHeartbeat(
-  const std::string & requester_identity, const SubscriptionHeartbeat & heartbeat, Clock::time_point received_at)
-{
   const auto expiry = received_at + kHeartbeatLeaseDuration;
-  const auto requester = resolveAndRenewSession(requester_identity, heartbeat.session_id, received_at, expiry);
+  auto requester = resolveAndRenewSession(requester_identity, heartbeat->session_id, received_at, expiry);
   if (!requester) {
-    return;
+    return std::nullopt;
   }
 
-  const auto report = createStatusReport(heartbeat, *requester, expiry);
-  publishStatusReport(*requester, heartbeat.session_id, report);
+  Heartbeat result{
+    received_at, std::move(*requester), std::move(heartbeat->session_id), {}, std::move(heartbeat->unsupported)};
+  result.demands.reserve(heartbeat->demands.size());
+  for (const auto & demand : heartbeat->demands) {
+    result.demands.emplace_back(admitDemand(demand, received_at));
+  }
+  return result;
 }
 
 std::optional<std::string> SubscriptionLeaseManager::resolveAndRenewSession(
@@ -301,15 +309,45 @@ audio::StreamSpec SubscriptionLeaseManager::resolveAudioSpec(
   throw std::logic_error("unreachable audio stream request kind");
 }
 
-SubscriptionLeaseManager::ResolvedDemand SubscriptionLeaseManager::resolveDemand(
-  const SubscriptionDemand & demand) const
+SubscriptionLeaseManager::Request SubscriptionLeaseManager::admitDemand(
+  const SubscriptionDemand & demand, Clock::time_point received_at)
 {
+  // A denied request must never extend the deadline of a shared track.
+  if (demand.kind == SubscriptionTargetKind::Topic && !access_policy_.allows(AccessOperation::Subscribe, demand.name)) {
+    return SubscriptionErrorStatus{
+      demand.kind,
+      demand.name,
+      "",
+      std::nullopt,
+      SubscriptionErrorReason::Forbidden,
+      "ROS topic '" + demand.name + "' not permitted."};
+  }
+
   ResolvedDemand resolved;
   resolved.kind = demand.kind;
   resolved.preferred_interval_ms = std::max(demand.preferred_interval_ms.value_or(0), 0);
-  const auto topics = node_interfaces_.get_node_topics_interface();
-  resolved.name = resolveName(*topics, demand.kind, demand.name);
+  try {
+    resolved.name = resolveName(*node_interfaces_.get_node_topics_interface(), demand.kind, demand.name);
+  } catch (const std::exception & exc) {
+    return SubscriptionErrorStatus{
+      demand.kind, demand.name, "", std::nullopt, SubscriptionErrorReason::NotFound, exc.what()};
+  }
   resolved.key = makeKey(demand.kind, resolved.name);
+  const auto expiry = received_at + kHeartbeatLeaseDuration;
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (shutdown_started_) {
+    return SubscriptionErrorStatus{
+      demand.kind, demand.name, "", std::nullopt, SubscriptionErrorReason::NotFound, kShutdownError};
+  }
+  auto & latest = deadlines_[resolved.key];
+  resolved.deadline = latest.lock();
+  if (!resolved.deadline || !resolved.deadline->active(received_at)) {
+    // A lease gap must never revive an old publisher's cached data.
+    resolved.deadline = std::make_shared<LeaseDeadline>(expiry, now_);
+    latest = resolved.deadline;
+  } else {
+    resolved.deadline->extend(expiry);
+  }
   return resolved;
 }
 
@@ -331,28 +369,45 @@ void SubscriptionLeaseManager::resolveDemandDelivery(ResolvedDemand & demand) co
   demand.video_spec = resolveVideoSpec(demand.kind, demand.name, demand.interface_type);
 }
 
-SubscriptionStatusReport SubscriptionLeaseManager::createStatusReport(
-  const SubscriptionHeartbeat & heartbeat, const std::string & requester_identity, Clock::time_point expiry)
+void SubscriptionLeaseManager::processHeartbeat(Heartbeat heartbeat)
 {
+  const auto expiry = heartbeat.received_at + kHeartbeatLeaseDuration;
+  if (now_() >= expiry || !beginActiveCall()) {
+    return;
+  }
+  ScopeExit finish([this]() { endActiveCall(); });
+
   SubscriptionStatusReport report;
   report.session_id = heartbeat.session_id;
   report.lease_expiry = expiry;
   report.statuses.reserve(heartbeat.demands.size() + heartbeat.unsupported.size());
-
-  for (const auto & demand : heartbeat.demands) {
+  for (auto & request : heartbeat.demands) {
     if (now_() >= expiry) {
-      return {};
+      return;
     }
-    appendDemandStatus(report, requester_identity, demand, expiry);
+    if (auto * error = std::get_if<SubscriptionErrorStatus>(&request)) {
+      report.statuses.emplace_back(std::move(*error));
+      continue;
+    }
+    auto & demand = std::get<ResolvedDemand>(request);
+    try {
+      auto status = ensure(heartbeat.requester, demand, expiry);
+      if (!status) {
+        return;
+      }
+      report.statuses.emplace_back(std::move(*status));
+    } catch (const std::exception & exc) {
+      report.statuses.emplace_back(SubscriptionErrorStatus{
+        demand.kind, demand.name, "", std::nullopt, SubscriptionErrorReason::NotFound, exc.what()});
+    }
   }
   for (const auto & unsupported : heartbeat.unsupported) {
     if (now_() >= expiry) {
-      return {};
+      return;
     }
-    appendUnsupportedStatus(report, requester_identity, unsupported);
+    appendUnsupportedStatus(report, heartbeat.requester, unsupported);
   }
-
-  return report;
+  publishStatusReport(heartbeat.requester, heartbeat.session_id, report);
 }
 
 void SubscriptionLeaseManager::appendUnsupportedStatus(
@@ -380,47 +435,6 @@ void SubscriptionLeaseManager::appendUnsupportedStatus(
     SubscriptionErrorReason::UnsupportedKind,
     "This bridge does not support subscription kind '" + unsupported.kind + "'.",
   });
-}
-
-void SubscriptionLeaseManager::appendDemandStatus(
-  SubscriptionStatusReport & report,
-  const std::string & requester_identity,
-  const SubscriptionDemand & demand,
-  Clock::time_point expiry)
-{
-  // Bridge-owned `other_video` sources are config entries; subscribe ACLs apply to ROS topics.
-  if (demand.kind == SubscriptionTargetKind::Topic && !access_policy_.allows(AccessOperation::Subscribe, demand.name)) {
-    report.statuses.emplace_back(SubscriptionErrorStatus{
-      demand.kind,
-      demand.name,
-      "",
-      std::nullopt,
-      SubscriptionErrorReason::Forbidden,
-      "ROS topic '" + demand.name + "' not permitted.",
-    });
-    return;
-  }
-
-  try {
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      if (shutdown_started_) {
-        throw std::runtime_error(kShutdownError);
-      }
-    }
-    if (auto status = ensure(requester_identity, resolveDemand(demand), expiry)) {
-      report.statuses.emplace_back(std::move(*status));
-    }
-  } catch (const std::exception & exc) {
-    report.statuses.emplace_back(SubscriptionErrorStatus{
-      demand.kind,
-      demand.name,
-      "",
-      std::nullopt,
-      SubscriptionErrorReason::NotFound,
-      exc.what(),
-    });
-  }
 }
 
 EchoOnceResult SubscriptionLeaseManager::dispatchEchoOnce(
@@ -527,11 +541,12 @@ SubscriptionLeaseManager::Subscription SubscriptionLeaseManager::createSubscript
 
   Runtime runtime = [&]() -> Runtime {
     if (demand.audio_spec.has_value()) {
-      return Runtime{audio::TrackPublisher::create(room_connection_, *demand.audio_spec)};
+      return Runtime{audio::TrackPublisher::create(
+        room_connection_, *demand.audio_spec, audio::TrackPublisher::kDefaultPublishRetryInterval, demand.deadline)};
     }
     if (demand.video_spec.has_value()) {
-      return Runtime{
-        video::TrackPublisher::create(node_interfaces_, room_connection_, *demand.video_spec, qos_config_)};
+      return Runtime{video::TrackPublisher::create(
+        node_interfaces_, room_connection_, *demand.video_spec, qos_config_, demand.deadline)};
     }
 
     auto publisher = std::make_shared<DataTrackPublisher>(
@@ -540,7 +555,8 @@ SubscriptionLeaseManager::Subscription SubscriptionLeaseManager::createSubscript
       node_interfaces_.get_node_topics_interface(),
       node_interfaces_.get_node_graph_interface(),
       room_connection_,
-      qos_config_);
+      qos_config_,
+      demand.deadline);
     publisher->setIntervalMs(minimumIntervalMs(leases));
     publisher->publish();
     return Runtime{std::move(publisher)};
@@ -551,12 +567,13 @@ SubscriptionLeaseManager::Subscription SubscriptionLeaseManager::createSubscript
     demand.name,
     demand.interface_type,
     std::move(leases),
+    demand.deadline,
     std::move(runtime),
   };
 }
 
 std::optional<SubscriptionStatus> SubscriptionLeaseManager::ensure(
-  const std::string & requester_identity, ResolvedDemand demand, Clock::time_point expiry)
+  const std::string & requester_identity, ResolvedDemand & demand, Clock::time_point expiry)
 {
   const Lease lease{demand.preferred_interval_ms, expiry};
   std::unique_lock<std::mutex> lock(mutex_);
@@ -572,7 +589,7 @@ std::optional<SubscriptionStatus> SubscriptionLeaseManager::ensure(
   }
 
   auto & slot = subscriptions_[demand.key];
-  if (slot) {
+  if (slot && slot->deadline == demand.deadline) {
     try {
       // A heartbeat delayed by an earlier target must not undo a newer renewal.
       auto [it, inserted] = slot->leases.try_emplace(requester_identity, lease);
@@ -612,6 +629,13 @@ std::optional<SubscriptionStatus> SubscriptionLeaseManager::ensure(
     state_changed_.notify_all();
   });
 
+  if (pending && pending->deadline != demand.deadline) {
+    // Retire the old track outside the lock, before reusing its name.
+    pending.reset();
+    if (now_() >= expiry) {
+      return std::nullopt;
+    }
+  }
   if (pending) {
     const auto & publisher = std::get<DataPublisher>(pending->runtime);
     publisher->publish();
@@ -689,6 +713,13 @@ void SubscriptionLeaseManager::pruneExpiredLeases(Clock::time_point now)
       return;
     }
     removeExpiredLeases(session_leases_, now);
+    for (auto it = deadlines_.begin(); it != deadlines_.end();) {
+      if (it->second.expired()) {
+        it = deadlines_.erase(it);
+      } else {
+        ++it;
+      }
+    }
     for (auto & [key, subscription] : subscriptions_) {
       if (!subscription) {
         continue;
@@ -783,6 +814,7 @@ void SubscriptionLeaseManager::shutdown()
   Subscriptions owned_subscriptions;
   owned_subscriptions.swap(subscriptions_);
   session_leases_.clear();
+  deadlines_.clear();
   lock.unlock();
 
   if (!owned_subscriptions.empty()) {

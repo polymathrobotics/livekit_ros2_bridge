@@ -37,9 +37,12 @@ public:
   , now_(std::move(now))
   {}
 
-  void set(TimePoint expires_at)
+  // The manager serializes renewals. Older packets must never shorten a live lease.
+  void extend(TimePoint expires_at)
   {
-    expires_at_.store(expires_at);
+    if (expires_at > expires_at_.load()) {
+      expires_at_.store(expires_at);
+    }
   }
 
   bool active(TimePoint now) const

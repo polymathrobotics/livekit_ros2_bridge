@@ -42,6 +42,7 @@ namespace livekit_ros2_bridge
 {
 
 class DataTrackPublisher;
+class LeaseDeadline;
 class RoomConnection;
 struct SubscriptionQosConfig;
 
@@ -58,6 +59,20 @@ class TrackPublisher;
 // Maintains per-requester leases for shared publishers and reports subscription status.
 class SubscriptionLeaseManager final
 {
+  struct ResolvedDemand
+  {
+    SubscriptionTargetKind kind = SubscriptionTargetKind::Topic;
+    std::string name;
+    std::string key;
+    std::shared_ptr<LeaseDeadline> deadline;
+    std::string interface_type;
+    int preferred_interval_ms = 0;
+    std::optional<video::StreamSpec> video_spec;
+    std::optional<audio::StreamSpec> audio_spec;
+  };
+
+  using Request = std::variant<ResolvedDemand, SubscriptionErrorStatus>;
+
 public:
   using Clock = std::chrono::steady_clock;
   using NowProvider = std::function<Clock::time_point()>;
@@ -75,6 +90,19 @@ public:
     NowProvider now = Clock::now);
   ~SubscriptionLeaseManager();
 
+  struct Heartbeat
+  {
+    Clock::time_point received_at;
+    std::string requester;
+    std::optional<std::string> session_id;
+    std::vector<Request> demands;
+    std::vector<UnsupportedSubscription> unsupported;
+  };
+
+  // Admission updates live deadlines without doing graph lookups or waiting for the SDK.
+  std::optional<Heartbeat> admitHeartbeat(
+    const std::string & requester_identity, const std::vector<std::uint8_t> & payload, Clock::time_point received_at);
+  void processHeartbeat(Heartbeat heartbeat);
   void handleHeartbeatPayload(
     const std::string & requester_identity,
     const std::vector<std::uint8_t> & payload,
@@ -112,18 +140,8 @@ private:
     std::string name;
     std::string interface_type;
     std::map<std::string, Lease> leases;
+    std::shared_ptr<LeaseDeadline> deadline;
     Runtime runtime;
-  };
-
-  struct ResolvedDemand
-  {
-    SubscriptionTargetKind kind = SubscriptionTargetKind::Topic;
-    std::string name;
-    std::string key;
-    std::string interface_type;
-    int preferred_interval_ms = 0;
-    std::optional<video::StreamSpec> video_spec;
-    std::optional<audio::StreamSpec> audio_spec;
   };
 
   using Subscriptions = std::unordered_map<std::string, std::unique_ptr<Subscription>>;
@@ -155,6 +173,10 @@ private:
   // Browser-tab scoped leases resolve anonymous heartbeats when LiveKit omits identity.
   std::unordered_map<std::string, SessionLease> session_leases_;
 
+  // Queued demands and their publishers share one deadline per continuous lease.
+  // Weak references avoid retaining rejected or abandoned requests.
+  std::unordered_map<std::string, std::weak_ptr<LeaseDeadline>> deadlines_;
+
   // A null entry reserves a target while a caller creates, republishes, or destroys its
   // publisher outside the lock. Only that caller may fill or erase the entry.
   Subscriptions subscriptions_;
@@ -169,8 +191,6 @@ private:
 
   bool beginActiveCall();
   void endActiveCall();
-  void handleHeartbeat(
-    const std::string & requester_identity, const SubscriptionHeartbeat & heartbeat, Clock::time_point received_at);
   std::optional<std::string> resolveAndRenewSession(
     const std::string & requester_identity,
     const std::optional<std::string> & session_id,
@@ -181,20 +201,13 @@ private:
   video::StreamSpec resolveVideoSpec(
     SubscriptionTargetKind kind, const std::string & name, const std::string & interface_type) const;
   audio::StreamSpec resolveAudioSpec(SubscriptionTargetKind kind, const std::string & name) const;
-  ResolvedDemand resolveDemand(const SubscriptionDemand & demand) const;
+  Request admitDemand(const SubscriptionDemand & demand, Clock::time_point received_at);
   void resolveDemandDelivery(ResolvedDemand & demand) const;
   Subscription createSubscription(
     const ResolvedDemand & demand, const std::string & requester_identity, const Lease & lease);
   std::optional<SubscriptionStatus> ensure(
-    const std::string & requester_identity, ResolvedDemand demand, Clock::time_point expiry);
+    const std::string & requester_identity, ResolvedDemand & demand, Clock::time_point expiry);
   SubscriptionStatus status(const Subscription & subscription) const;
-  SubscriptionStatusReport createStatusReport(
-    const SubscriptionHeartbeat & heartbeat, const std::string & requester_identity, Clock::time_point expiry);
-  void appendDemandStatus(
-    SubscriptionStatusReport & report,
-    const std::string & requester_identity,
-    const SubscriptionDemand & demand,
-    Clock::time_point expiry);
   void appendUnsupportedStatus(
     SubscriptionStatusReport & report,
     const std::string & requester_identity,

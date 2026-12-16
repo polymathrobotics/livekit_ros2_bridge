@@ -255,9 +255,10 @@ Two clients subscribing to the same [normalized](#versioning-and-terminology) no
 
 #### Lease Renewal
 
-- The bridge processes heartbeats in arrival order. It drops an incoming heartbeat if 64 are already waiting, and discards any heartbeat that spends 45 seconds in the queue.
-- A dropped heartbeat renews no leases and produces no `lkros.status` reply. Clients SHOULD keep sending periodic heartbeats even if a reply is missing.
-- Each processed heartbeat MUST renew the listed subscription leases for 45 seconds from receipt by the bridge.
+- The bridge accepts heartbeats in arrival order. If 64 heartbeats are already waiting, it drops the incoming heartbeat without renewing leases or sending a status reply.
+- Each accepted heartbeat MUST renew the listed, authorized subscriptions for 45 seconds from receipt. An existing subscription can keep delivering while an unrelated publication delays the reply.
+- Once the last lease expires, the bridge MUST stop forwarding samples and serving cached values, even if it is still tearing down the track.
+- If a heartbeat expires while waiting for a track or reply, the bridge skips its remaining requests and sends no status reply. Clients SHOULD keep sending periodic heartbeats even if a reply is missing.
 - Omitting a previously requested target MUST leave its existing lease active until expiry.
 - A heartbeat with an empty `subscriptions` array MUST renew nothing and MUST publish no status packet.
 
@@ -554,6 +555,7 @@ An echo-once stream MAY arrive after newer live track frames. Clients SHOULD pre
 - The bridge MUST check authorization against `access.rules.publish.*` using the normalized topic name.
 - Once a publisher is cached for a topic, later requests MUST be checked against the cached type rather than the ROS graph.
 - This path MUST be best-effort and MUST NOT emit an acknowledgement packet.
+- The bridge processes writes in arrival order on a separate thread. It drops incoming requests when 64 are already waiting and skips requests that spend at least one second waiting. This limit does not cancel a write already in progress.
 - Malformed, forbidden, or late requests MUST be logged and dropped (see [Error Model](#error-model)).
 
 ### Notes

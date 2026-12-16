@@ -204,7 +204,7 @@ TEST(TrackPublisherTest, EncodedFramesContinueThroughRenewalAndStopAtExpiry)
   const auto unexpected_request = []() { ADD_FAILURE(); };
 
   ASSERT_TRUE(publisher.captureEncoded(makeEncodedFrame(true, 64, 48), unexpected_request));
-  deadline->set(clock.now + 2 * kOneMillisecond);
+  deadline->extend(clock.now + 2 * kOneMillisecond);
   clock.advance(kOneMillisecond);
   EXPECT_TRUE(publisher.captureEncoded(makeEncodedFrame(false, 64, 48), unexpected_request));
   clock.advance(kOneMillisecond);

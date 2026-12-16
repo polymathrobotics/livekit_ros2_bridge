@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
+#include <functional>
 #include <future>
 #include <memory>
 #include <optional>
@@ -185,7 +186,10 @@ struct RuntimeHarness
 };
 
 template <typename ConfigureConnectionT>
-RuntimeHarness makeRuntimeHarness(const rclcpp::NodeOptions & options, ConfigureConnectionT configure_room_connection)
+RuntimeHarness makeRuntimeHarness(
+  const rclcpp::NodeOptions & options,
+  ConfigureConnectionT configure_room_connection,
+  std::function<std::chrono::steady_clock::time_point()> now = std::chrono::steady_clock::now)
 {
   RuntimeHarness harness;
   harness.node = std::make_shared<rclcpp::Node>(nextNodeName("runtime_test_node"), options);
@@ -196,7 +200,8 @@ RuntimeHarness makeRuntimeHarness(const rclcpp::NodeOptions & options, Configure
   configure_room_connection(*room_connection);
 
   RuntimeConfig config = loadRuntimeConfig(harness.node->get_node_parameters_interface());
-  harness.runtime = std::make_unique<Runtime>(*harness.node, std::move(room_connection), std::move(config));
+  harness.runtime =
+    std::make_unique<Runtime>(*harness.node, std::move(room_connection), std::move(config), std::move(now));
   return harness;
 }
 
@@ -558,7 +563,7 @@ TEST_F(RuntimeTest, VideoTrackTeardownHappensBeforeRoomStop)
   EXPECT_EQ(harness.state->unpublished_video_track_names, (std::vector<std::string>{track_name}));
 }
 
-TEST_F(RuntimeTest, UserPacketPublishesDirectly)
+TEST_F(RuntimeTest, UserPacketPublishesWithoutSpinningBridgeExecutor)
 {
   auto options = makeStaticTokenOptions();
   options.append_parameter_override("access.rules.publish.allow", std::vector<std::string>{"/battery/cmd"});
@@ -782,6 +787,93 @@ TEST_F(RuntimeTest, StopTimeCallbacksDoNotSubmitNewIngressAfterShutdownStarts)
   EXPECT_EQ(logs.countLines({"event=connection_state_changed"}), 0U);
   EXPECT_TRUE(harness->state->published_data_calls.empty());
   EXPECT_TRUE(harness->state->published_data_track_names.empty());
+}
+
+TEST_F(RuntimeTest, LeaseExpiryAndTimelyRenewalDoNotWaitForUnrelatedPublication)
+{
+  auto options = makeStaticTokenOptions();
+  options.append_parameter_override("access.rules.subscribe.allow", std::vector<std::string>{"*"});
+  std::atomic<int> seconds{0};
+  std::promise<void> blocked;
+  std::promise<void> release;
+  auto harness = makeRuntimeHarness(
+    options,
+    [&](FakeRoomConnection & room) {
+      room.state->publish_data_track_handler =
+        [&room, &blocked, resume = release.get_future().share()](const std::string & name) {
+          if (name == "lkros.data.slow") {
+            blocked.set_value();
+            resume.wait();
+          }
+          return room.makeSyntheticDataTrack();
+        };
+    },
+    [start = std::chrono::steady_clock::now(), &seconds]() { return start + std::chrono::seconds(seconds.load()); });
+  bool released = false;
+  const ScopeExit unblock([&]() {
+    if (!released) {
+      release.set_value();
+    }
+  });
+
+  using Battery = sensor_msgs::msg::BatteryState;
+  const auto qos = rclcpp::QoS(1).transient_local();
+  auto expired = harness.node->create_publisher<Battery>("/expired", qos);
+  auto renewed = harness.node->create_publisher<Battery>("/renewed", qos);
+  [[maybe_unused]] auto slow = harness.node->create_publisher<Battery>("/slow", qos);
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(harness.node);
+  for (const auto & name : {"/expired", "/renewed", "/slow"}) {
+    ASSERT_TRUE(waitForTopicType(executor, harness.node, name, "sensor_msgs/msg/BatteryState"));
+  }
+
+  auto & room = *harness.fake_room_connection;
+  room.emitUserPacket(
+    R"({"session_id":"tab","subscriptions":[{"kind":"topic","name":"/expired"},{"kind":"topic","name":"/renewed"}]})",
+    protocol::kHeartbeatTopic,
+    "viewer");
+  ASSERT_TRUE(room.waitForDataCalls(1));
+  auto & frames = harness.state->pushed_data_track_frames;
+  ASSERT_TRUE(publishUntil(executor, expired, Battery{}, [&]() { return !frames.empty(); }));
+  const auto echo = [&](const std::string & name) {
+    livekit::RpcInvocationData invocation;
+    invocation.caller_identity = "viewer";
+    invocation.payload = nlohmann::json{{"kind", "topic"}, {"name", name}}.dump();
+    const auto response = harness.state->rpc_handlers.at(protocol::kTopicEchoOnceMethod)(invocation);
+    return nlohmann::json::parse(response.value()).at("result").get<std::string>();
+  };
+  ASSERT_EQ(echo("/expired"), "sent");
+
+  seconds = 40;
+  room.emitUserPacket(R"({"subscriptions":[{"kind":"topic","name":"/slow"}]})", protocol::kHeartbeatTopic, "other");
+  ASSERT_EQ(blocked.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  seconds = 44;
+  room.emitUserPacket(
+    R"({"session_id":"tab","subscriptions":[{"kind":"topic","name":"/renewed"}]})", protocol::kHeartbeatTopic, "");
+
+  seconds = 45;
+  EXPECT_EQ(echo("/expired"), "none");
+  frames.clear();
+  ASSERT_TRUE(spinUntil(executor, [&]() {
+    expired->publish(Battery{});
+    renewed->publish(Battery{});
+    return std::any_of(
+      frames.begin(), frames.end(), [](const auto & frame) { return frame.track_name == "lkros.data.renewed"; });
+  }));
+  EXPECT_TRUE(std::all_of(
+    frames.begin(), frames.end(), [](const auto & frame) { return frame.track_name == "lkros.data.renewed"; }));
+  EXPECT_EQ(echo("/renewed"), "sent");
+  EXPECT_EQ(echo("/expired"), "none");
+
+  // Resubscribing after a gap must not expose the old cache, even before the next prune.
+  seconds = 46;
+  room.emitUserPacket(R"({"subscriptions":[{"kind":"topic","name":"/expired"}]})", protocol::kHeartbeatTopic, "viewer");
+  EXPECT_EQ(echo("/expired"), "none");
+  release.set_value();
+  released = true;
+  ASSERT_TRUE(room.waitForDataCalls(4));
+  EXPECT_EQ(echo("/expired"), "none");
+  EXPECT_EQ(echo("/renewed"), "sent");
 }
 
 TEST_F(RuntimeTest, HeartbeatReturnsBeforeTrackPublicationButShutdownWaitsForIt)

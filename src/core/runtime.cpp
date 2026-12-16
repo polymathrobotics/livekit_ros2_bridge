@@ -81,10 +81,15 @@ uint8_t diagnosticLevel(livekit::ConnectionState state)
 
 }  // namespace
 
-Runtime::Runtime(Runtime::NodeInterfaces interfaces, std::unique_ptr<RoomConnection> connection, RuntimeConfig config)
+Runtime::Runtime(
+  Runtime::NodeInterfaces interfaces,
+  std::unique_ptr<RoomConnection> connection,
+  RuntimeConfig config,
+  SubscriptionLeaseManager::NowProvider now)
 : clock_(interfaces.get_node_clock_interface()->get_clock())
 , logger_(interfaces.get_node_logging_interface()->get_logger())
 , config_(std::move(config))
+, now_(std::move(now))
 , room_connection_(std::move(connection))
 , ros_topic_publisher_(
     interfaces.get_node_topics_interface(), interfaces.get_node_graph_interface(), config_.access_policy)
@@ -101,7 +106,8 @@ Runtime::Runtime(Runtime::NodeInterfaces interfaces, std::unique_ptr<RoomConnect
     config_.access_policy,
     &config_.subscription_qos,
     &config_.video_stream,
-    &config_.audio_stream)
+    &config_.audio_stream,
+    now_)
 , rpc_router_(
     interfaces.get_node_graph_interface(),
     config_.access_policy,
@@ -154,6 +160,7 @@ Runtime::~Runtime()
 void Runtime::shutdown()
 {
   callback_gate_->close();
+  ros_topic_publisher_.beginShutdown();
   {
     std::lock_guard<std::mutex> lock(heartbeat_mutex_);
     stopping_heartbeats_ = true;
@@ -271,8 +278,11 @@ void Runtime::onUserPacketReceived(const livekit::UserDataPacketEvent & event)
       return;
     }
     if (pending_heartbeats_.size() < kMaxPendingHeartbeats) {
-      pending_heartbeats_.push_back({SubscriptionLeaseManager::Clock::now(), std::move(requester), event.data});
-      heartbeat_ready_.notify_one();
+      // Refresh delivery before queuing SDK work. A full queue must not renew anything.
+      if (auto admitted = subscription_lease_manager_.admitHeartbeat(requester, event.data, now_())) {
+        pending_heartbeats_.push_back(std::move(*admitted));
+        heartbeat_ready_.notify_one();
+      }
       return;
     }
   }
@@ -305,7 +315,7 @@ void Runtime::processHeartbeats()
     const auto now = Clock::now();
     if (now >= next_prune) {
       // Pruning must not overtake a timely renewal still waiting behind a slow publication.
-      const auto cutoff = pending_heartbeats_.empty() ? now : pending_heartbeats_.front().received_at;
+      const auto cutoff = pending_heartbeats_.empty() ? now_() : pending_heartbeats_.front().received_at;
       lock.unlock();
       runGuardedCallback(prune_failed_throttle_, "subscription_prune_failed", [this, cutoff]() {
         subscription_lease_manager_.pruneExpiredLeases(cutoff);
@@ -318,11 +328,8 @@ void Runtime::processHeartbeats()
     pending_heartbeats_.pop_front();
     lock.unlock();
 
-    if (now - heartbeat.received_at >= SubscriptionLeaseManager::kHeartbeatLeaseDuration) {
-      continue;
-    }
     runGuardedCallback(packet_handler_failed_throttle_, "livekit_packet_handler_failed", [this, &heartbeat]() {
-      subscription_lease_manager_.handleHeartbeatPayload(heartbeat.requester, heartbeat.data, heartbeat.received_at);
+      subscription_lease_manager_.processHeartbeat(std::move(heartbeat));
     });
   }
 }

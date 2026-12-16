@@ -459,7 +459,7 @@ TEST(DataTrackPublisherTest, RenewalExtendsForwardingAndExpiryStopsBothDeliveryA
   auto message = makeBatteryState();
   ASSERT_TRUE(publishUntilFrameCount(executor, publisher, message, connection, 1U));
 
-  deadline->set(now + 2 * interval);
+  deadline->extend(now + 2 * interval);
   now += interval;
   message.voltage = 24.0F;
   ASSERT_TRUE(publishUntilFrameCount(executor, publisher, message, connection, 2U));
@@ -475,7 +475,7 @@ TEST(DataTrackPublisherTest, RenewalExtendsForwardingAndExpiryStopsBothDeliveryA
   EXPECT_FALSE(track->cachedMessage().has_value());
 
   // Make the cache visible again solely to check that the expired callback left it untouched.
-  deadline->set(now + interval);
+  deadline->extend(now + interval);
   const auto cached = track->cachedMessage();
   ASSERT_TRUE(cached.has_value());
   EXPECT_EQ(*cached->cdr, *last_live->cdr);
