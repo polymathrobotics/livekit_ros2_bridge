@@ -313,11 +313,10 @@ void Runtime::processHeartbeats()
 
     const auto now = now_();
     if (now >= next_prune) {
-      // Pruning must not overtake a timely renewal still waiting behind a slow publication.
-      const auto cutoff = pending_heartbeats_.empty() ? now : pending_heartbeats_.front().received_at;
+      // Admission has already renewed the shared deadlines of queued heartbeats.
       lock.unlock();
-      runGuardedCallback(prune_failed_throttle_, "subscription_prune_failed", [this, cutoff]() {
-        subscription_lease_manager_.pruneExpiredLeases(cutoff);
+      runGuardedCallback(prune_failed_throttle_, "subscription_prune_failed", [this, now]() {
+        subscription_lease_manager_.pruneExpiredLeases(now);
       });
       next_prune = now_() + kPruneInterval;
       continue;

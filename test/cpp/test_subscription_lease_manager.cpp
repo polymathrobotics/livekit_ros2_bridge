@@ -597,6 +597,44 @@ TEST_F(SubscriptionLeaseManagerHeartbeatTest, PruningHonorsQueuedRenewalUntilThe
   EXPECT_EQ(state_->unpublished_data_track_names, std::vector<std::string>{"lkros.data.battery"});
 }
 
+TEST_F(SubscriptionLeaseManagerHeartbeatTest, SlowProcessingCannotCarryAnExpiredIntervalIntoALiveStatus)
+{
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node_);
+  auto battery = advertiseTopic<sensor_msgs::msg::BatteryState>(executor, node_, "/battery");
+  const auto alice = makeHeartbeat({makeTopicDemand("/battery", 10)});
+  const auto bob = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand("/battery", 500)}));
+
+  for (bool retry : {false, true}) {
+    SCOPED_TRACE(retry ? "expired during retry" : "expired in queue");
+    state_->published_data_track_names.clear();
+    const auto received = Clock::now();
+    auto now = received;
+    auto manager = makeLeaseManager(*node_, *fake_room_connection_, now);
+    if (retry) {
+      state_->publish_data_track_handler = [](const std::string &) { return nullptr; };
+    }
+    sendHeartbeat(manager, *state_, "alice", alice, received);
+    state_->published_data_calls.clear();
+    now += std::chrono::seconds(40);
+    auto queued = manager.admitHeartbeat("bob", bob, now);
+    ASSERT_TRUE(queued);
+
+    // Alice expires before Bob's delivery is reported, without a periodic prune in between.
+    const auto completion = received + std::chrono::seconds(50);
+    if (retry) {
+      finishPublicationAt(now, completion);
+    } else {
+      now = completion;
+    }
+    manager.processHeartbeat(std::move(*queued));
+    const auto status = extractPublishedStatusEntry(*state_, "bob");
+    EXPECT_EQ(status["delivery"]["interval_ms"], 500);
+    EXPECT_EQ(state_->published_data_track_names.size(), retry ? 2U : 1U);
+    state_->publish_data_track_handler = nullptr;
+  }
+}
+
 TEST_F(SubscriptionLeaseManagerHeartbeatTest, ExpiryDuringRetryKeepsOnlyTheLiveRequestersInterval)
 {
   rclcpp::executors::SingleThreadedExecutor executor;
@@ -2096,10 +2134,13 @@ TEST_F(SubscriptionLeaseManagerEchoOnceTest, TimelyQueuedRenewalKeepsCacheUntilR
   const auto message = makeBatteryState();
   ASSERT_TRUE(publishUntil(executor_, publisher, message, [&]() { return !state_->pushed_data_track_frames.empty(); }));
 
-  // The worker is late, but pruning only up to the queued receipt preserves the session and cache.
+  // Admission protects both the session and the cache while the worker is busy.
+  now = renewal;
+  auto queued = manager.admitHeartbeat("", heartbeat, now);
+  ASSERT_TRUE(queued);
   now = first + std::chrono::seconds(47);
-  manager.pruneExpiredLeases(renewal);
-  manager.handleHeartbeatPayload("", heartbeat, renewal);
+  manager.pruneExpiredLeases(now);
+  manager.processHeartbeat(std::move(*queued));
   const auto envelope = extractPublishedStatusEnvelope(*state_, "requester-1");
   EXPECT_EQ(envelope.at("lease_expires_in_ms"), 42000);
   const auto expiry = renewal + std::chrono::seconds(45);

@@ -581,7 +581,8 @@ std::optional<SubscriptionStatus> SubscriptionLeaseManager::ensure(
     const auto it = subscriptions_.find(demand.key);
     return shutdown_started_ || it == subscriptions_.end() || it->second != nullptr;
   });
-  if (!ready || now_() >= expiry) {
+  const auto ready_at = now_();
+  if (!ready || ready_at >= expiry) {
     return std::nullopt;
   }
   if (shutdown_started_) {
@@ -591,6 +592,8 @@ std::optional<SubscriptionStatus> SubscriptionLeaseManager::ensure(
   auto & slot = subscriptions_[demand.key];
   if (slot && slot->deadline == demand.deadline) {
     try {
+      // A previous target can take long enough for other requesters to expire between prunes.
+      removeExpiredLeases(slot->leases, ready_at);
       // A heartbeat delayed by an earlier target must not undo a newer renewal.
       auto [it, inserted] = slot->leases.try_emplace(requester_identity, lease);
       if (!inserted && it->second.expiry <= expiry) {
@@ -640,14 +643,15 @@ std::optional<SubscriptionStatus> SubscriptionLeaseManager::ensure(
     const auto & publisher = std::get<DataPublisher>(pending->runtime);
     publisher->publish();
     const auto now = now_();
+    // A queued renewal can keep the track live even before it adds a requester.
+    if (!pending->deadline->active(now)) {
+      pending.reset();
+      return std::nullopt;
+    }
+    if (removeExpiredLeases(pending->leases, now) && !pending->leases.empty()) {
+      publisher->setIntervalMs(minimumIntervalMs(pending->leases));
+    }
     if (now >= expiry) {
-      // A queued renewal can keep the track live even before it adds a requester.
-      removeExpiredLeases(pending->leases, now);
-      if (!pending->deadline->active(now)) {
-        pending.reset();
-      } else if (!pending->leases.empty()) {
-        publisher->setIntervalMs(minimumIntervalMs(pending->leases));
-      }
       return std::nullopt;
     }
     return status(*pending);
