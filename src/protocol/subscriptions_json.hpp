@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -28,6 +29,8 @@ namespace livekit_ros2_bridge::protocol::subscriptions
 /// Duplicate canonical targets keep first-seen order and the smallest non-zero interval.
 SubscriptionHeartbeat parse(const std::vector<std::uint8_t> & payload);
 
-std::string serialize(const SubscriptionStatusReport & report);
+std::string serialize(
+  const SubscriptionStatusReport & report,
+  std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
 
 }  // namespace livekit_ros2_bridge::protocol::subscriptions

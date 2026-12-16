@@ -17,6 +17,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -59,6 +60,7 @@ class SubscriptionLeaseManager final
 {
 public:
   using Clock = std::chrono::steady_clock;
+  using NowProvider = std::function<Clock::time_point()>;
   static constexpr auto kHeartbeatLeaseDuration = std::chrono::seconds(45);
 
   SubscriptionLeaseManager(
@@ -69,7 +71,8 @@ public:
     AccessPolicy access_policy,
     const SubscriptionQosConfig * qos_config = nullptr,
     const video::StreamConfig * video_stream_config = nullptr,
-    const audio::StreamConfig * audio_stream_config = nullptr);
+    const audio::StreamConfig * audio_stream_config = nullptr,
+    NowProvider now = Clock::now);
   ~SubscriptionLeaseManager();
 
   void handleHeartbeatPayload(
@@ -138,6 +141,7 @@ private:
   const SubscriptionQosConfig * qos_config_;
   const video::StreamConfig * video_stream_config_;
   const audio::StreamConfig * audio_stream_config_;
+  NowProvider now_;
 
   // Guards the maps, active calls, and shutdown flags.
   mutable std::mutex mutex_;
@@ -181,7 +185,8 @@ private:
   void resolveDemandDelivery(ResolvedDemand & demand) const;
   Subscription createSubscription(
     const ResolvedDemand & demand, const std::string & requester_identity, const Lease & lease);
-  SubscriptionStatus ensure(const std::string & requester_identity, ResolvedDemand demand, Clock::time_point expiry);
+  std::optional<SubscriptionStatus> ensure(
+    const std::string & requester_identity, ResolvedDemand demand, Clock::time_point expiry);
   SubscriptionStatus status(const Subscription & subscription) const;
   SubscriptionStatusReport createStatusReport(
     const SubscriptionHeartbeat & heartbeat, const std::string & requester_identity, Clock::time_point expiry);

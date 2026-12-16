@@ -341,7 +341,7 @@ SubscriptionHeartbeat parse(const std::vector<std::uint8_t> & payload)
   }
 }
 
-std::string serialize(const SubscriptionStatusReport & report)
+std::string serialize(const SubscriptionStatusReport & report, std::chrono::steady_clock::time_point now)
 {
   nlohmann::json entries = nlohmann::json::array();
   for (const auto & status : report.statuses) {
@@ -358,7 +358,6 @@ std::string serialize(const SubscriptionStatusReport & report)
     body["session_id"] = *report.session_id;
   }
   if (report.lease_expiry.has_value()) {
-    const auto now = std::chrono::steady_clock::now();
     body["lease_expires_in_ms"] =
       std::chrono::duration_cast<std::chrono::milliseconds>(*report.lease_expiry - now).count();
   }

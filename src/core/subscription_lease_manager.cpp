@@ -126,13 +126,15 @@ SubscriptionLeaseManager::SubscriptionLeaseManager(
   AccessPolicy access_policy,
   const SubscriptionQosConfig * qos_config,
   const video::StreamConfig * video_stream_config,
-  const audio::StreamConfig * audio_stream_config)
+  const audio::StreamConfig * audio_stream_config,
+  NowProvider now)
 : node_interfaces_(std::move(parameters), std::move(topics), std::move(graph))
 , room_connection_(room_connection)
 , access_policy_(std::move(access_policy))
 , qos_config_(qos_config)
 , video_stream_config_(video_stream_config)
 , audio_stream_config_(audio_stream_config)
+, now_(std::move(now))
 {}
 
 SubscriptionLeaseManager::~SubscriptionLeaseManager()
@@ -208,6 +210,9 @@ std::optional<std::string> SubscriptionLeaseManager::resolveAndRenewSession(
   Clock::time_point expiry)
 {
   std::lock_guard<std::mutex> lock(mutex_);
+  if (now_() >= expiry) {
+    return std::nullopt;
+  }
   auto it = session_id.has_value() ? session_leases_.find(*session_id) : session_leases_.end();
   if (it != session_leases_.end() && it->second.expiry <= received_at) {
     session_leases_.erase(it);
@@ -335,9 +340,15 @@ SubscriptionStatusReport SubscriptionLeaseManager::createStatusReport(
   report.statuses.reserve(heartbeat.demands.size() + heartbeat.unsupported.size());
 
   for (const auto & demand : heartbeat.demands) {
+    if (now_() >= expiry) {
+      return {};
+    }
     appendDemandStatus(report, requester_identity, demand, expiry);
   }
   for (const auto & unsupported : heartbeat.unsupported) {
+    if (now_() >= expiry) {
+      return {};
+    }
     appendUnsupportedStatus(report, requester_identity, unsupported);
   }
 
@@ -397,7 +408,9 @@ void SubscriptionLeaseManager::appendDemandStatus(
         throw std::runtime_error(kShutdownError);
       }
     }
-    report.statuses.emplace_back(ensure(requester_identity, resolveDemand(demand), expiry));
+    if (auto status = ensure(requester_identity, resolveDemand(demand), expiry)) {
+      report.statuses.emplace_back(std::move(*status));
+    }
   } catch (const std::exception & exc) {
     report.statuses.emplace_back(SubscriptionErrorStatus{
       demand.kind,
@@ -476,14 +489,18 @@ void SubscriptionLeaseManager::publishStatusReport(
   const std::optional<std::string> & session_id,
   const SubscriptionStatusReport & report)
 {
-  // Session-only heartbeats skip status envelopes.
-  if (report.statuses.empty()) {
+  // Use the same instant to check the deadline and report the remaining lease.
+  const auto now = now_();
+  if (report.statuses.empty() || (report.lease_expiry && now >= *report.lease_expiry)) {
     return;
   }
 
-  const std::string body = protocol::subscriptions::serialize(report);
+  const std::string body = protocol::subscriptions::serialize(report, now);
   const std::vector<std::uint8_t> payload(body.begin(), body.end());
   const std::vector<std::string> destinations{requester_identity};
+  if (report.lease_expiry && now_() >= *report.lease_expiry) {
+    return;
+  }
 
   try {
     room_connection_.publishData(payload, true, destinations, protocol::kStatusTopic);
@@ -538,15 +555,18 @@ SubscriptionLeaseManager::Subscription SubscriptionLeaseManager::createSubscript
   };
 }
 
-SubscriptionStatus SubscriptionLeaseManager::ensure(
+std::optional<SubscriptionStatus> SubscriptionLeaseManager::ensure(
   const std::string & requester_identity, ResolvedDemand demand, Clock::time_point expiry)
 {
   const Lease lease{demand.preferred_interval_ms, expiry};
   std::unique_lock<std::mutex> lock(mutex_);
-  state_changed_.wait(lock, [&]() {
+  const bool ready = state_changed_.wait_for(lock, expiry - now_(), [&]() {
     const auto it = subscriptions_.find(demand.key);
     return shutdown_started_ || it == subscriptions_.end() || it->second != nullptr;
   });
+  if (!ready || now_() >= expiry) {
+    return std::nullopt;
+  }
   if (shutdown_started_) {
     throw std::runtime_error(kShutdownError);
   }
@@ -593,11 +613,26 @@ SubscriptionStatus SubscriptionLeaseManager::ensure(
   });
 
   if (pending) {
-    std::get<DataPublisher>(pending->runtime)->publish();
+    const auto & publisher = std::get<DataPublisher>(pending->runtime);
+    publisher->publish();
+    const auto now = now_();
+    if (now >= expiry) {
+      // A retry can still serve other requesters after this heartbeat expires.
+      removeExpiredLeases(pending->leases, now);
+      if (pending->leases.empty()) {
+        pending.reset();
+      } else {
+        publisher->setIntervalMs(minimumIntervalMs(pending->leases));
+      }
+      return std::nullopt;
+    }
     return status(*pending);
   }
 
   resolveDemandDelivery(demand);
+  if (now_() >= expiry) {
+    return std::nullopt;
+  }
   std::unique_ptr<Subscription> created;
   try {
     created = std::make_unique<Subscription>(createSubscription(demand, requester_identity, lease));
@@ -614,6 +649,10 @@ SubscriptionStatus SubscriptionLeaseManager::ensure(
     std::lock_guard<std::mutex> guard(mutex_);
     if (shutdown_started_) {
       throw std::runtime_error(kShutdownError);
+    }
+    if (now_() >= expiry) {
+      // Discard the new publisher outside the lock, before releasing its reserved key.
+      return std::nullopt;
     }
   }
   pending = std::move(created);

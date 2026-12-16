@@ -204,7 +204,8 @@ SubscriptionLeaseManager makeLeaseManager(
   FakeRoomConnection & session,
   AccessPolicy access_policy,
   const video::StreamConfig * video_config = nullptr,
-  const audio::StreamConfig * audio_config = nullptr)
+  const audio::StreamConfig * audio_config = nullptr,
+  SubscriptionLeaseManager::NowProvider now = Clock::now)
 {
   return SubscriptionLeaseManager(
     node.get_node_parameters_interface(),
@@ -214,7 +215,8 @@ SubscriptionLeaseManager makeLeaseManager(
     std::move(access_policy),
     nullptr,
     video_config,
-    audio_config);
+    audio_config,
+    std::move(now));
 }
 
 SubscriptionLeaseManager makeLeaseManager(
@@ -324,6 +326,11 @@ AccessPolicy makeSubscribePolicy(std::vector<std::string> allow = {}, std::vecto
   config.subscribe.allow = std::move(allow);
   config.subscribe.deny = std::move(deny);
   return AccessPolicy(config);
+}
+
+SubscriptionLeaseManager makeLeaseManager(rclcpp::Node & node, FakeRoomConnection & session, Clock::time_point & now)
+{
+  return makeLeaseManager(node, session, makeSubscribePolicy({"*"}), nullptr, nullptr, [&now]() { return now; });
 }
 
 template <typename MessageT>
@@ -461,6 +468,14 @@ protected:
     return makeLeaseManager(*node_, *fake_room_connection_, std::move(access_policy), video_config, audio_config);
   }
 
+  void finishPublicationAt(Clock::time_point & now, Clock::time_point completion)
+  {
+    state_->publish_data_track_handler = [this, &now, completion](const std::string &) {
+      now = completion;
+      return fake_room_connection_->makeSyntheticDataTrack();
+    };
+  }
+
   std::shared_ptr<rclcpp::Node> node_;
   std::unique_ptr<FakeRoomConnection> fake_room_connection_;
   std::shared_ptr<FakeRoomConnectionState> state_;
@@ -497,6 +512,49 @@ TEST_F(SubscriptionLeaseManagerHeartbeatTest, InvalidHeartbeatPayloadIsDroppedWi
 
   EXPECT_EQ(state_->publish_data_call_count, 0);
   EXPECT_TRUE(state_->published_data_track_names.empty());
+}
+
+TEST_F(SubscriptionLeaseManagerHeartbeatTest, ExpiryDuringPublicationReleasesTheTrackAndSkipsRemainingTargets)
+{
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node_);
+  auto slow = advertiseTopic<sensor_msgs::msg::BatteryState>(executor, node_, "/slow");
+  auto next = advertiseTopic<sensor_msgs::msg::BatteryState>(executor, node_, "/next");
+
+  const auto received = Clock::now();
+  auto now = received + kLeaseDuration - std::chrono::milliseconds(100);
+  auto manager = makeLeaseManager(*node_, *fake_room_connection_, now);
+  finishPublicationAt(now, received + kLeaseDuration);
+
+  const auto heartbeat = makeHeartbeat({makeTopicDemand("/slow"), makeTopicDemand("/next")});
+  sendHeartbeat(manager, *state_, "alice", heartbeat, received);
+
+  EXPECT_EQ(state_->published_data_track_names, std::vector<std::string>{"lkros.data.slow"});
+  EXPECT_EQ(state_->unpublished_data_track_names, state_->published_data_track_names);
+  EXPECT_TRUE(state_->published_data_calls.empty());
+}
+
+TEST_F(SubscriptionLeaseManagerHeartbeatTest, ExpiryDuringRetryKeepsOnlyTheLiveRequestersInterval)
+{
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node_);
+  auto battery = advertiseTopic<sensor_msgs::msg::BatteryState>(executor, node_, "/battery");
+  auto now = Clock::now();
+  auto manager = makeLeaseManager(*node_, *fake_room_connection_, now);
+  const auto bob = makeHeartbeat({makeTopicDemand("/battery", 500)});
+
+  state_->publish_data_track_handler = [](const std::string &) { return nullptr; };
+  sendHeartbeat(manager, *state_, "bob", bob, now);
+
+  // Alice's delayed request retries the failed publication. Only Bob's lease survives the retry.
+  const auto received = now - kLeaseDuration + std::chrono::milliseconds(100);
+  finishPublicationAt(now, received + kLeaseDuration);
+  sendHeartbeat(manager, *state_, "alice", makeHeartbeat({makeTopicDemand("/battery", 10)}), received);
+  EXPECT_TRUE(state_->published_data_calls.empty());
+
+  const auto status = sendHeartbeatAndExtractStatus(manager, *state_, "bob", bob, now);
+  EXPECT_EQ(status["delivery"]["interval_ms"], 500);
+  EXPECT_TRUE(state_->unpublished_data_track_names.empty());
 }
 
 TEST_F(SubscriptionLeaseManagerHeartbeatTest, LogsHostileSessionIdAsQuotedEscapedValue)
@@ -1692,6 +1750,19 @@ TEST_F(SubscriptionLeaseManagerHeartbeatTest, ExpiredSessionRejectsAnonymousRene
   EXPECT_TRUE(state_->published_data_calls.empty());
 }
 
+TEST_F(SubscriptionLeaseManagerHeartbeatTest, ExpiredQueuedHeartbeatCannotBindAnAnonymousFollowUp)
+{
+  auto manager = makeManager(access_policy_);
+  const auto now = Clock::now();
+  const auto bind = makeHeartbeat({}, std::string("tab"));
+  const auto request = makeHeartbeat({makeTopicDemand("/battery_state")}, std::string("tab"));
+
+  // Both packets were queued before the first deadline. Only the second is still timely.
+  sendHeartbeat(manager, *state_, "alice", bind, now - kLeaseDuration);
+  sendHeartbeat(manager, *state_, "", request, now - std::chrono::seconds(1));
+  EXPECT_TRUE(state_->published_data_calls.empty());
+}
+
 TEST_F(SubscriptionLeaseManagerHeartbeatTest, AnonymousHeartbeatWithoutResolvableClientSessionIsDropped)
 {
   auto manager = makeManager(access_policy_);
@@ -2004,9 +2075,10 @@ TEST_F(SubscriptionLeaseManagerEchoOnceTest, TimelyQueuedRenewalKeepsCacheUntilR
   auto publisher = node_->create_publisher<sensor_msgs::msg::BatteryState>(topic, transient_local_qos);
   ASSERT_TRUE(waitForTopic<sensor_msgs::msg::BatteryState>(executor_, node_, topic));
 
-  auto manager = makeManager();
+  const auto first = Clock::now();
+  auto now = first;
+  auto manager = makeLeaseManager(*node_, *fake_room_connection_, now);
   const auto heartbeat = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand(topic)}, std::string("tab")));
-  const auto first = Clock::now() - std::chrono::seconds(47);
   const auto renewal = first + std::chrono::seconds(44);
   manager.handleHeartbeatPayload("requester-1", heartbeat, first);
   state_->published_data_calls.clear();
@@ -2015,14 +2087,12 @@ TEST_F(SubscriptionLeaseManagerEchoOnceTest, TimelyQueuedRenewalKeepsCacheUntilR
   ASSERT_TRUE(publishUntil(executor_, publisher, message, [&]() { return !state_->pushed_data_track_frames.empty(); }));
 
   // The worker is late, but pruning only up to the queued receipt preserves the session and cache.
+  now = first + std::chrono::seconds(47);
   manager.pruneExpiredLeases(renewal);
   manager.handleHeartbeatPayload("", heartbeat, renewal);
   const auto envelope = extractPublishedStatusEnvelope(*state_, "requester-1");
-  const auto reported_ms = envelope.at("lease_expires_in_ms").get<std::int64_t>();
+  EXPECT_EQ(envelope.at("lease_expires_in_ms"), 42000);
   const auto expiry = renewal + std::chrono::seconds(45);
-  const auto remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(expiry - Clock::now()).count();
-  EXPECT_GE(reported_ms, remaining_ms);
-  EXPECT_LE(reported_ms, 42000);
 
   manager.pruneExpiredLeases(expiry - std::chrono::milliseconds(1));
   EXPECT_EQ(manager.dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "requester-1"), EchoOnceResult::Sent);
