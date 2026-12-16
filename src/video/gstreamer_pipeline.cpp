@@ -512,19 +512,14 @@ void GStreamerPipeline::stop()
 void GStreamerPipeline::requestKeyFrame()
 {
   std::shared_ptr<KeyFrameTarget> target;
-  std::shared_ptr<std::atomic<std::size_t>> active_requests;
   {
     const std::lock_guard<std::mutex> lock(key_frame_mutex_);
     target = key_frame_target_;
-    active_requests = key_frame_requests_active_;
   }
   if (target == nullptr) {
     return;
   }
 
-  (void)active_requests->fetch_add(1U, std::memory_order_acq_rel);
-  const ScopeExit request_exit(
-    [active_requests]() { (void)active_requests->fetch_sub(1U, std::memory_order_acq_rel); });
   // Push from the sink pad rather than gst_element_send_event(), which takes the appsink's
   // state lock that a concurrent stop() can hold during its state change.
   (void)gst_pad_push_event(

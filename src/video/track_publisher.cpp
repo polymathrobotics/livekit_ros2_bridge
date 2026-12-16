@@ -204,16 +204,6 @@ private:
     bool key_frame_needed = false;
   };
 
-  // Keeps a track being replaced reachable until its unpublish finishes. Only the first caller,
-  // the worker or close's Required retry, invokes the SDK unpublish; the other is a no-op.
-  struct RetiringTrack
-  {
-    std::shared_ptr<livekit::LocalVideoTrack> track;
-    std::shared_ptr<livekit::VideoSource> source;
-    std::atomic<bool> unpublish_claimed{false};
-    std::atomic<bool> unpublish_finished{false};
-  };
-
   static constexpr auto kKeyFrameRequestInterval = std::chrono::milliseconds(500);
   // How long a published track may wait for a keyframe before the pipeline restarts.
   static constexpr auto kKeyFrameStallTimeout = std::chrono::seconds(5);
@@ -229,7 +219,6 @@ private:
   // Worker side. Only the worker, or a test calling the synchronous API, runs these.
   void captureOnWorker(const livekit::VideoFrame & frame, std::int64_t timestamp_us);
   std::shared_ptr<livekit::VideoSource> republishOnWorker(int width, int height);
-  static void unpublishRetiringTrack(RoomConnection & connection, const std::shared_ptr<RetiringTrack> & retiring);
   EncodedOutcome captureEncodedOnWorker(EncodedVideoFrame encoded, bool discontinuous);
   bool captureEncodedFrameOnWorker(
     EncodedVideoFrame encoded, bool discontinuous, std::shared_ptr<livekit::EncodedVideoSource> & source);
@@ -258,7 +247,7 @@ private:
 
   void rethrowStoredFailure();
   void storeFailure(std::exception_ptr failure, std::uint64_t failure_generation);
-  // A restart makes a failure that an earlier pipeline's frame left behind stale.
+  // Called on a reported pipeline failure, a failed restart and a passthrough restart's key-frame wait.
   void discardStoredFailure();
 
   RoomConnection & connection_;
@@ -278,13 +267,12 @@ private:
   std::shared_ptr<GStreamerStream> gstreamer_stream_;
   std::shared_ptr<livekit::VideoSource> source_;
   std::shared_ptr<livekit::LocalVideoTrack> track_;
-  std::shared_ptr<RetiringTrack> retiring_track_;
   std::shared_ptr<livekit::EncodedVideoSource> encoded_source_;
   // A source that stays broken fails every restart; log it once per interval.
   EventThrottle restart_failed_log_throttle_{kLogThrottle};
 
   // Set by the worker, thrown by the next submit on a pipeline thread so the pipeline restarts. The
-  // generation advances at every restart, and a failure from a task posted before it is discarded.
+  // generation advances in discardStoredFailure(), so a failure from an earlier task is then dropped.
   std::mutex failure_mutex_;
   std::exception_ptr stored_failure_;
   std::atomic<bool> has_stored_failure_{false};
@@ -671,7 +659,6 @@ std::shared_ptr<livekit::VideoSource> TrackPublisher::Core::republishOnWorker(in
 
   std::shared_ptr<livekit::VideoSource> old_source;
   std::shared_ptr<livekit::LocalVideoTrack> old_track;
-  std::shared_ptr<RetiringTrack> retiring;
   {
     const std::lock_guard<std::mutex> lock(mutex_);
     if (closed_) {
@@ -679,20 +666,8 @@ std::shared_ptr<livekit::VideoSource> TrackPublisher::Core::republishOnWorker(in
     }
     old_source = std::move(source_);
     old_track = std::move(track_);
-    if (old_track != nullptr) {
-      retiring = std::make_shared<RetiringTrack>();
-      retiring->track = old_track;
-      retiring->source = old_source;
-      retiring_track_ = retiring;
-    }
   }
-  if (old_track != nullptr) {
-    unpublishRetiringTrack(connection_, retiring);
-    const std::lock_guard<std::mutex> lock(mutex_);
-    if (retiring_track_ == retiring) {
-      retiring_track_.reset();
-    }
-  }
+  tryUnpublish(connection_, old_track);
   old_track.reset();
   old_source.reset();
   {
@@ -729,16 +704,6 @@ std::shared_ptr<livekit::VideoSource> TrackPublisher::Core::republishOnWorker(in
       .info();
   }
   return source;
-}
-
-void TrackPublisher::Core::unpublishRetiringTrack(
-  RoomConnection & connection, const std::shared_ptr<RetiringTrack> & retiring)
-{
-  if (retiring->unpublish_claimed.exchange(true, std::memory_order_acq_rel)) {
-    return;
-  }
-  tryUnpublish(connection, retiring->track);
-  retiring->unpublish_finished.store(true, std::memory_order_release);
 }
 
 bool TrackPublisher::Core::captureEncoded(
@@ -993,7 +958,8 @@ bool TrackPublisher::Core::sendEncodedFrameOnWorker(
 
 void TrackPublisher::Core::awaitKeyFrame()
 {
-  // A restart: a failure stored by a frame of the old pipeline must not be thrown into the new one.
+  // Only a passthrough restart calls this. A raw restart advances the generation when the pipeline
+  // reports its failure, so a failure stored by an old frame is not thrown into the new pipeline.
   discardStoredFailure();
   // A control task, so it runs after the frames already queued. If it cannot be posted, the next
   // encoded task acts on the flag instead.
@@ -1096,7 +1062,6 @@ void TrackPublisher::Core::close()
   std::shared_ptr<livekit::VideoSource> source;
   std::shared_ptr<livekit::EncodedVideoSource> encoded_source;
   std::shared_ptr<livekit::LocalVideoTrack> track;
-  std::shared_ptr<RetiringTrack> retiring_track;
   {
     const std::lock_guard<std::mutex> lock(mutex_);
     if (closed_) {
@@ -1109,7 +1074,6 @@ void TrackPublisher::Core::close()
     source = std::move(source_);
     encoded_source = std::move(encoded_source_);
     track = std::move(track_);
-    retiring_track = std::move(retiring_track_);
   }
 
   worker_->close();
@@ -1120,27 +1084,18 @@ void TrackPublisher::Core::close()
     gstreamer_stream->close();
   }
 
-  // The SDK call and the handles' release move to a runner thread, so this never waits on them.
+  if (track == nullptr) {
+    return;
+  }
+
+  // The SDK call and the handles' release move to a runner thread. If run() refuses, the job and
+  // the handles are destroyed here on the caller instead.
   RoomConnection * connection = &connection_;
-  if (track != nullptr) {
-    (void)runner_->run(
-      "video_unpublish:" + spec_.track_name,
-      [connection, track, source, encoded_source](utils::BlockingCallRunner::Lease &) {
-        tryUnpublish(*connection, track);
-      },
-      utils::BlockingCallRunner::Priority::Required);
-  }
-  if (retiring_track != nullptr && !retiring_track->unpublish_finished.load(std::memory_order_acquire)) {
-    (void)runner_->run(
-      "video_unpublish:" + spec_.track_name,
-      [connection, retiring = std::move(retiring_track)](utils::BlockingCallRunner::Lease &) {
-        if (retiring->unpublish_finished.load(std::memory_order_acquire)) {
-          return;
-        }
-        unpublishRetiringTrack(*connection, retiring);
-      },
-      utils::BlockingCallRunner::Priority::Required);
-  }
+  (void)runner_->run(
+    "video_unpublish:" + spec_.track_name,
+    [connection, track = std::move(track), source = std::move(source), encoded_source = std::move(encoded_source)](
+      utils::BlockingCallRunner::Lease &) { tryUnpublish(*connection, track); },
+    utils::BlockingCallRunner::Priority::Required);
 }
 
 void TrackPublisher::Core::onSampleUnpackFailed(const std::string & error)

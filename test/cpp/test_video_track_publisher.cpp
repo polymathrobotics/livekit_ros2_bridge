@@ -1278,50 +1278,30 @@ TEST_F(StuckSdkTrackPublisherTest, ARepublishUnpublishesTheOldTrackBeforePublish
     }));
 }
 
-// Destroying the publisher does not wait for the held unpublish. Close still queues one Required
-// unpublish for the old track (using the headroom above the Droppable cap), and the worker, back
-// from its own unpublish, must not publish a track nobody owns or unpublish the old one twice.
-TEST_F(
-  StuckSdkTrackPublisherTest, DestroyingThePublisherDuringARepublishUnpublishQueuesOneRequiredUnpublishAndNoNewTrack)
+// Destroying the publisher does not wait for the held unpublish, and the worker, back from it, must
+// notice and not publish a track nobody owns. The old track is unpublished once, by the worker.
+TEST_F(StuckSdkTrackPublisherTest, DestroyingThePublisherDuringARepublishUnpublishPublishesNoNewTrack)
 {
-  utils::BlockingCallRunner::Options options;
-  options.max_alive = 1U;
-  options.required_headroom = 1U;
-  const auto connection = makeConnection(FakeSpawnMode::Manual, options);
+  const auto connection = makeConnection();
   const test_support::Gate unpublish_gate = makeGate();
   connection->state->unpublish_video_track_hook = [unpublish_gate](const std::string &) { unpublish_gate.pass(); };
   auto publisher = makePublisher(connection, makeSpec("stream:close_republish", "lkros.video.close_republish"));
-  const PipelineCallbacks callbacks = TrackPublisherTestAccess::rawCallbacks(*publisher);
+  ASSERT_TRUE(postsWithoutWaiting(
+    publisher, [](const PipelineCallbacks & callbacks) { callbacks.on_frame(makeFrame(2, 2), 1); }));
+  ASSERT_TRUE(connection->blockingCalls()->waitIdle(kIdleTimeout));
+  ASSERT_TRUE(postsWithoutWaiting(
+    publisher, [](const PipelineCallbacks & callbacks) { callbacks.on_frame(makeFrame(4, 4), 2); }));
+  ASSERT_TRUE(unpublish_gate.waitEntered());
 
-  callbacks.on_frame(makeFrame(2, 2), 1);
-  ASSERT_EQ(connection->runAll(), 1U);
-  ASSERT_EQ(connection->state->publishedVideoTrackCount(), 1U);
-
-  callbacks.on_frame(makeFrame(4, 4), 2);
-  std::thread worker_thread([connection]() { (void)connection->runNext(); });
-  const bool republish_blocked = unpublish_gate.waitEntered(1U, kPostTimeout);
   // The abandoned task owns the connection the publisher borrows, and frees the publisher first.
-  const bool close_returned = test_support::finishesWithin(
-    kPostTimeout, [connection = connection, publisher = std::move(publisher)]() mutable { publisher.reset(); });
-  const std::size_t queued_unpublishes = connection->pendingJobCount();
+  EXPECT_TRUE(test_support::finishesWithin(
+    kPostTimeout, [connection = connection, publisher = std::move(publisher)]() mutable { publisher.reset(); }));
   unpublish_gate.open();
-  worker_thread.join();
-  const std::size_t jobs_run = connection->runAll();
+  ASSERT_TRUE(connection->blockingCalls()->waitIdle(kIdleTimeout));
 
-  EXPECT_TRUE(republish_blocked) << "the republish unpublish never blocked";
-  EXPECT_TRUE(close_returned) << "close waited for the held unpublish";
-  // With max_alive=1, only a Required job is accepted while the worker holds the single slot.
-  EXPECT_EQ(queued_unpublishes, 1U);
-  EXPECT_EQ(jobs_run, 1U);
   EXPECT_EQ(connection->state->publishedVideoTrackCount(), 1U);
   EXPECT_EQ(
     connection->state->unpublished_video_track_names, (std::vector<std::string>{"lkros.video.close_republish"}));
-  EXPECT_EQ(
-    connection->state->event_log,
-    (std::vector<std::string>{
-      "publish_video_track:lkros.video.close_republish",
-      "unpublish_video_track:lkros.video.close_republish",
-    }));
 }
 
 // A restart ends the pipeline whose frame failed, so the failure it left behind must not be thrown

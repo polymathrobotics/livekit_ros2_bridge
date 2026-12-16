@@ -58,7 +58,7 @@
 namespace livekit_ros2_bridge::video
 {
 
-// Reaches the pipeline's callback and key-frame request counters, which a real start can't race.
+// Reaches the pipeline's callback counter, which a real start can't race.
 struct GStreamerPipelineTestAccess
 {
   static bool beginCallback(GStreamerPipeline & pipeline)
@@ -78,8 +78,20 @@ struct GStreamerPipelineTestAccess
 
   static std::size_t callbackState(const GStreamerPipeline & pipeline)
   {
-    return (pipeline.callback_state_.load() & GStreamerPipeline::kCallbackCountMask) +
-           pipeline.key_frame_requests_active_->load();
+    return pipeline.callback_state_.load() & GStreamerPipeline::kCallbackCountMask;
+  }
+};
+
+// Posts frames to the publisher's worker the way a pipeline does, so a test thread never runs worker code.
+struct TrackPublisherTestAccess
+{
+  static PipelineCallbacks encodedCallbacks(TrackPublisher & publisher, std::function<void()> request_key_frame)
+  {
+    return publisher.makeEncodedPipelineCallbacks(
+      []() { return false; },
+      [](const std::string &) {},
+      [](const std::string &, const std::string &) {},
+      std::move(request_key_frame));
   }
 };
 
@@ -325,8 +337,8 @@ TEST_F(StreamTest, PipelineCanRestartWithoutFrames)
   }
 }
 
-// A callback such as requestKeyFrame() can be running when a restart resumes the callbacks. Resuming
-// must leave its count alone, or its end underflows the counter and every later sample is refused.
+// A callback can be running when a restart resumes the callbacks. Resuming must leave its count
+// alone, or its end underflows the counter and every later sample is refused.
 TEST_F(StreamTest, ResumingCallbacksKeepsTheCountOfACallbackThatIsStillRunning)
 {
   GStreamerPipeline pipeline(test_support::makeNoOpVideoPipelineCallbacks());
@@ -407,9 +419,6 @@ struct ForceKeyUnitCounts
 {
   std::atomic<int> received{0};
   std::atomic<int> without_all_headers{0};
-  // Set to make the probe record whether a callback was registered while the event passed.
-  const GStreamerPipeline * observed_pipeline = nullptr;
-  std::atomic<int> received_with_callback_registered{0};
 };
 
 GstPadProbeReturn countForceKeyUnitEvent(GstPad *, GstPadProbeInfo * info, gpointer user_data)
@@ -424,12 +433,6 @@ GstPadProbeReturn countForceKeyUnitEvent(GstPad *, GstPadProbeInfo * info, gpoin
   gst_video_event_parse_upstream_force_key_unit(event, nullptr, &all_headers, nullptr);
   ++counts->received;
   counts->without_all_headers += all_headers == TRUE ? 0 : 1;
-  if (
-    counts->observed_pipeline != nullptr &&
-    GStreamerPipelineTestAccess::callbackState(*counts->observed_pipeline) != 0U)
-  {
-    ++counts->received_with_callback_registered;
-  }
   return GST_PAD_PROBE_OK;
 }
 
@@ -956,20 +959,24 @@ TEST_F(StreamTest, PassthroughStreamWaitsForKeyFrameAfterRestart)
   const auto attempts_before = ControlledStartElement::startAttempts();
   const auto attempts = [attempts_before]() { return ControlledStartElement::startAttempts() - attempts_before; };
   const auto key_frame_requests = std::make_shared<std::atomic<int>>(0);
-  const std::function<void()> request_key_frame = [key_frame_requests]() { ++*key_frame_requests; };
+  const PipelineCallbacks callbacks = TrackPublisherTestAccess::encodedCallbacks(
+    harness->track_publisher, [key_frame_requests]() { ++*key_frame_requests; });
   const auto start_stream = [harness]() { harness->stream.start(); };
   const auto close_stream = [harness]() { harness->stream.close(); };
 
   ASSERT_TRUE(test_support::finishesWithin(kHangTimeout, start_stream)) << "start() did not return.";
-  harness->track_publisher.captureEncoded(makeEncodedFrame(true), request_key_frame);
+  // Frames go through the worker queue, in order with the restarts' key-frame waits.
+  callbacks.on_encoded_frame(makeEncodedFrame(true), false);
   // A restart already under way may have waited before the keyframe; the second did not.
   const std::size_t attempts_after_key_frame = attempts();
   const bool restarted =
-    test_support::waitUntil([&]() { return attempts() >= attempts_after_key_frame + 2U; }, std::chrono::seconds(5));
-  harness->track_publisher.captureEncoded(makeEncodedFrame(false), request_key_frame);
+    test_support::waitUntil([&]() { return attempts() >= attempts_after_key_frame + 2U; }, kHangTimeout);
+  callbacks.on_encoded_frame(makeEncodedFrame(false), false);
+  const bool requested = test_support::waitUntil([&]() { return key_frame_requests->load() >= 1; }, kHangTimeout);
   EXPECT_TRUE(test_support::finishesWithin(kHangTimeout, close_stream)) << "close() did not return.";
 
   ASSERT_TRUE(restarted) << "start attempts: " << attempts();
+  EXPECT_TRUE(requested) << "the delta frame after the restart never asked for a key frame";
   EXPECT_EQ(key_frame_requests->load(), 1);
 }
 
@@ -1108,22 +1115,19 @@ TEST_F(StreamTest, RosImageWithFailingTransformThrottlesItsWarning)
     std::vector<std::string>{"1"});
 }
 
-// A request from outside a pipeline callback must reach the source while the pipeline runs, and only
-// inside an active request; once the pipeline has stopped it must do nothing.
+// A request from outside a pipeline callback must reach the source while the pipeline runs; once
+// the pipeline has stopped it must do nothing.
 TEST_F(StreamTest, KeyFrameRequestFromAnyThreadReachesTheSourceOnlyWhileRunning)
 {
   GStreamerPipeline pipeline(test_support::makeNoOpVideoPipelineCallbacks(), PipelineOutput::EncodedVideo);
   pipeline.start(buildPassthroughPipelineDescription(kH264AppSrc), true);
   ForceKeyUnitCounts force_key_units;
-  force_key_units.observed_pipeline = &pipeline;
   const GstObjectPtr<GstPad> source_pad(gst_element_get_static_pad(GST_ELEMENT(pipeline.appsrc()), "src"));
   gst_pad_add_probe(
     source_pad.get(), GST_PAD_PROBE_TYPE_EVENT_UPSTREAM, &countForceKeyUnitEvent, &force_key_units, nullptr);
 
   pipeline.requestKeyFrame();
   EXPECT_EQ(force_key_units.received.load(), 1);
-  EXPECT_EQ(force_key_units.received_with_callback_registered.load(), 1);
-  EXPECT_EQ(GStreamerPipelineTestAccess::callbackState(pipeline), 0U);
   pipeline.stop();
   pipeline.requestKeyFrame();
   EXPECT_EQ(force_key_units.received.load(), 1);

@@ -119,8 +119,6 @@ private:
   GstAppSrcPtr appsrc_;
   std::mutex key_frame_mutex_;
   std::shared_ptr<KeyFrameTarget> key_frame_target_;
-  // Shared so an in-flight request can decrement it after this object is gone.
-  std::shared_ptr<std::atomic<std::size_t>> key_frame_requests_active_ = std::make_shared<std::atomic<std::size_t>>(0U);
 };
 
 }  // namespace livekit_ros2_bridge::video
