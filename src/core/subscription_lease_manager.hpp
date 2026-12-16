@@ -79,7 +79,7 @@ public:
     Clock::duration heartbeat_lease_duration = std::chrono::seconds(45));
   ~SubscriptionLeaseManager();
 
-  // Runs lease expiry through the same runner as other callbacks; safe to call from any thread.
+  // Creates the prune timer and invokes run_work to run lease expiry.
   void startPruneTimer(
     rclcpp::node_interfaces::NodeBaseInterface::SharedPtr base,
     rclcpp::node_interfaces::NodeTimersInterface::SharedPtr timers,
@@ -88,11 +88,9 @@ public:
   void pruneExpiredLeases();
   void shutdown();
 
-  // Answers a client's "request a topic's last message" by dispatching the cached last
-  // message to that one requester via a targeted byte stream. Returns Sent when a cached value
-  // existed and was handed to the (non-blocking) sender, None otherwise (no subscription, no cache,
-  // or a non-data delivery such as video). The requester's own access is the RPC handler's
-  // responsibility, not this method's — see RpcRouter::requestEchoOnce.
+  // Dispatches the cached last message to one requester via a targeted byte stream.
+  // Returns Sent when a cached value existed and was handed to the non-blocking sender, None otherwise.
+  // Requester access is the RPC handler's responsibility, not this method's.
   EchoOnceResult dispatchEchoOnce(
     SubscriptionTargetKind kind, const std::string & name, const std::string & requester_identity);
 
@@ -142,7 +140,6 @@ private:
   {
     std::string key;
     std::shared_ptr<SubscriptionSlot> slot;
-    Subscription subscription;
   };
 
   struct ResolvedDemand
@@ -197,7 +194,7 @@ private:
   EventThrottle echo_once_send_failed_throttle_{kLogThrottle};
   EventThrottle status_publish_failed_throttle_{kLogThrottle};
 
-  void beginActiveCall();
+  bool beginActiveCall();
   void endActiveCall();
   void handleHeartbeat(const std::string & requester_identity, const SubscriptionHeartbeat & heartbeat);
   std::optional<std::string> resolveIdentity(

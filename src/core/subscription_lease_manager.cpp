@@ -130,11 +130,14 @@ SubscriptionLeaseManager::~SubscriptionLeaseManager()
   shutdown();
 }
 
-void SubscriptionLeaseManager::beginActiveCall()
+bool SubscriptionLeaseManager::beginActiveCall()
 {
-  std::unique_lock<std::mutex> lock(mutex_);
-  shutdown_changed_.wait(lock, [this]() { return !shutdown_started_ || shutdown_complete_; });
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (shutdown_started_ && !shutdown_complete_) {
+    return false;
+  }
   ++active_calls_;
+  return true;
 }
 
 void SubscriptionLeaseManager::endActiveCall()
@@ -149,7 +152,9 @@ void SubscriptionLeaseManager::endActiveCall()
 void SubscriptionLeaseManager::handleHeartbeatPayload(
   const std::string & requester_identity, const std::vector<std::uint8_t> & payload)
 {
-  beginActiveCall();
+  if (!beginActiveCall()) {
+    return;
+  }
   ScopeExit finish([this]() { endActiveCall(); });
 
   std::optional<SubscriptionHeartbeat> heartbeat;
@@ -448,7 +453,9 @@ void SubscriptionLeaseManager::appendDemandStatus(
 EchoOnceResult SubscriptionLeaseManager::dispatchEchoOnce(
   SubscriptionTargetKind kind, const std::string & name, const std::string & requester_identity)
 {
-  beginActiveCall();
+  if (!beginActiveCall()) {
+    return EchoOnceResult::None;
+  }
   ScopeExit finish([this]() { endActiveCall(); });
 
   // Key off the canonically resolved name, exactly as subscriptions are keyed, so a request finds
@@ -720,7 +727,9 @@ SubscriptionStatus SubscriptionLeaseManager::ensure(
 
 void SubscriptionLeaseManager::pruneExpiredLeases()
 {
-  beginActiveCall();
+  if (!beginActiveCall()) {
+    return;
+  }
   ScopeExit finish([this]() { endActiveCall(); });
 
   std::vector<RetiredSubscription> retired;
@@ -737,26 +746,29 @@ void SubscriptionLeaseManager::pruneExpiredLeases()
     return;
   }
 
-  std::vector<std::pair<std::string, std::shared_ptr<SubscriptionSlot>>> tombstones;
-  tombstones.reserve(retired.size());
-  for (auto & entry : retired) {
+  for (const auto & entry : retired) {
+    const auto & subscription = *entry.slot->subscription;
     LogEvent(kLogger, "subscription_pruned")
-      .field("resource", entry.subscription.name)
-      .fieldEnum("kind", entry.subscription.kind)
+      .field("resource", subscription.name)
+      .fieldEnum("kind", subscription.kind)
       .field("reason", kLeaseExpiredReason)
       .info();
-    tombstones.emplace_back(entry.key, std::move(entry.slot));
   }
-  retired.clear();
 
-  std::lock_guard<std::mutex> lock(mutex_);
-  for (const auto & [key, slot] : tombstones) {
-    const auto it = subscriptions_.find(key);
-    if (it != subscriptions_.end() && it->second == slot) {
-      subscriptions_.erase(it);
-    }
+  for (auto & entry : retired) {
+    entry.slot->subscription.reset();
   }
-  state_changed_.notify_all();
+
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto & entry : retired) {
+      const auto it = subscriptions_.find(entry.key);
+      if (it != subscriptions_.end() && it->second == entry.slot) {
+        subscriptions_.erase(it);
+      }
+    }
+    state_changed_.notify_all();
+  }
 }
 
 SubscriptionStatus SubscriptionLeaseManager::status(const Subscription & subscription) const
@@ -823,31 +835,40 @@ std::vector<SubscriptionLeaseManager::RetiredSubscription> SubscriptionLeaseMana
 
     auto & subscription = *slot.subscription;
     bool removed_any = false;
+    bool all_expired = true;
+    for (const auto & [id, lease] : subscription.leases) {
+      (void)id;
+      if (now < lease.expiry) {
+        all_expired = false;
+        continue;
+      }
+
+      removed_any = true;
+    }
+    if (!removed_any) {
+      continue;
+    }
+
+    if (all_expired) {
+      RetiredSubscription retired_entry{it->first, it->second};
+      retired.push_back(std::move(retired_entry));
+      continue;
+    }
+
     for (auto lease_it = subscription.leases.begin(); lease_it != subscription.leases.end();) {
       if (now < lease_it->second.expiry) {
         ++lease_it;
         continue;
       }
 
-      removed_any = true;
       lease_it = subscription.leases.erase(lease_it);
     }
-
-    if (!removed_any) {
-      continue;
+    if (const auto * publisher = std::get_if<DataPublisher>(&subscription.runtime); publisher != nullptr) {
+      (*publisher)->setIntervalMs(minimumIntervalMs(subscription.leases));
     }
-
-    if (!subscription.leases.empty()) {
-      if (const auto * publisher = std::get_if<DataPublisher>(&subscription.runtime); publisher != nullptr) {
-        (*publisher)->setIntervalMs(minimumIntervalMs(subscription.leases));
-      }
-      continue;
-    }
-
-    slot.phase = SlotPhase::Retiring;
-    RetiredSubscription retired_entry{it->first, it->second, std::move(*slot.subscription)};
-    slot.subscription.reset();
-    retired.push_back(std::move(retired_entry));
+  }
+  for (auto & entry : retired) {
+    entry.slot->phase = SlotPhase::Retiring;
   }
   return retired;
 }

@@ -655,15 +655,11 @@ TEST(SubscriptionLeaseManagerTest, ConcurrentHeartbeatsForOneNewTopicCreateOneSu
     FAIL() << "First heartbeat never entered publishDataTrack";
   }
 
-  std::promise<void> bob_started;
-  auto bob_started_future = bob_started.get_future();
   std::atomic<bool> bob_finished{false};
   std::thread bob([&]() {
-    bob_started.set_value();
     registry.handleHeartbeatPayload("bob", bob_payload);
     bob_finished.store(true);
   });
-  ASSERT_EQ(bob_started_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
 
   {
     std::unique_lock<std::mutex> lock(handler_mutex);
@@ -766,17 +762,13 @@ TEST(SubscriptionLeaseManagerTest, PruneDestroysOutsideLockAndBlocksOnlySameKeyR
   });
   EXPECT_EQ(other_finished_future.wait_for(std::chrono::seconds(1)), std::future_status::ready);
 
-  std::promise<void> recreate_started;
-  auto recreate_started_future = recreate_started.get_future();
   std::promise<void> recreate_finished;
   auto recreate_finished_future = recreate_finished.get_future();
   const auto recreate_payload = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand(topic, 0)}));
   std::thread recreate_thread([&]() {
-    recreate_started.set_value();
     registry.handleHeartbeatPayload("alice", recreate_payload);
     recreate_finished.set_value();
   });
-  ASSERT_EQ(recreate_started_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
   {
     std::unique_lock<std::mutex> lock(handler_mutex);
     const bool published_while_old_alive =
@@ -1321,6 +1313,120 @@ TEST(SubscriptionLeaseManagerTest, ShutdownWaitsForActiveSerializedMessageCallba
 
   executor.cancel();
   spin_thread.join();
+}
+
+TEST(SubscriptionLeaseManagerTest, ShutdownRefusesConcurrentCallsAndWaitsForActiveHeartbeat)
+{
+  ScopedRclcppInit init;
+  auto node = std::make_shared<rclcpp::Node>("subscription_registry_shutdown_concurrent_calls_test");
+  FakeRoomConnection session;
+  const std::string topic = "/battery/shutdown_concurrent_calls";
+  auto publisher = node->create_publisher<sensor_msgs::msg::BatteryState>(topic, rclcpp::QoS(10));
+  (void)publisher;
+
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node);
+  ASSERT_TRUE(waitForTopic<sensor_msgs::msg::BatteryState>(executor, node, topic));
+
+  std::atomic<int> publish_calls{0};
+  std::promise<void> creator_entered;
+  auto creator_entered_future = creator_entered.get_future();
+  std::promise<void> release_creator;
+  auto release_creator_future = release_creator.get_future().share();
+  session.state->publish_data_track_handler = [&](const std::string &) -> std::shared_ptr<livekit::LocalDataTrack> {
+    if (publish_calls.fetch_add(1) == 0) {
+      creator_entered.set_value();
+    }
+    release_creator_future.wait();
+    return session.makeSyntheticDataTrack();
+  };
+
+  auto registry = makeLeaseManager(*node, session);
+  const auto creator_payload = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand(topic, 0)}));
+  std::atomic<bool> creator_finished{false};
+  std::thread creator([&]() {
+    registry.handleHeartbeatPayload("alice", creator_payload);
+    creator_finished.store(true);
+  });
+
+  if (creator_entered_future.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+    release_creator.set_value();
+    creator.join();
+    FAIL() << "Heartbeat creator never entered publishDataTrack";
+  }
+
+  std::promise<void> first_shutdown_finished;
+  auto first_shutdown_future = first_shutdown_finished.get_future();
+  std::thread first_shutdown([&]() {
+    registry.shutdown();
+    first_shutdown_finished.set_value();
+  });
+
+  const auto probe_payload =
+    heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand("/battery/shutdown_missing_probe", 0)}));
+  const bool shutdown_started = waitUntil([&]() {
+    session.state->published_data_calls.clear();
+    registry.handleHeartbeatPayload("probe", probe_payload);
+    return session.state->published_data_calls.empty();
+  });
+  if (!shutdown_started) {
+    release_creator.set_value();
+    creator.join();
+    first_shutdown.join();
+    FAIL() << "Shutdown never started refusing lifecycle calls";
+  }
+  const int publish_calls_before_concurrent = session.state->publish_data_call_count;
+  session.state->published_data_calls.clear();
+  session.state->sent_byte_streams.clear();
+
+  std::promise<void> second_heartbeat_finished;
+  auto second_heartbeat_future = second_heartbeat_finished.get_future();
+  const auto second_payload =
+    heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand("/battery/shutdown_second_call", 0)}));
+  std::thread second_heartbeat([&]() {
+    registry.handleHeartbeatPayload("bob", second_payload);
+    second_heartbeat_finished.set_value();
+  });
+  std::promise<EchoOnceResult> echo_finished;
+  auto echo_future = echo_finished.get_future();
+  std::thread echo_call([&]() {
+    const auto result = registry.dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "bob");
+    echo_finished.set_value(result);
+  });
+  const bool second_heartbeat_returned =
+    second_heartbeat_future.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+  const bool echo_returned = echo_future.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+  if (second_heartbeat_returned && echo_returned) {
+    EXPECT_EQ(session.state->publish_data_call_count, publish_calls_before_concurrent);
+    EXPECT_TRUE(session.state->published_data_calls.empty());
+    EXPECT_TRUE(session.state->sent_byte_streams.empty());
+  }
+
+  std::promise<void> second_shutdown_finished;
+  auto second_shutdown_future = second_shutdown_finished.get_future();
+  std::thread second_shutdown([&]() {
+    registry.shutdown();
+    second_shutdown_finished.set_value();
+  });
+  EXPECT_EQ(first_shutdown_future.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout);
+  EXPECT_EQ(second_shutdown_future.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout);
+
+  release_creator.set_value();
+  creator.join();
+  first_shutdown.join();
+  second_shutdown.join();
+  second_heartbeat.join();
+  echo_call.join();
+
+  EXPECT_TRUE(creator_finished.load());
+  EXPECT_TRUE(second_heartbeat_returned);
+  EXPECT_TRUE(echo_returned);
+  EXPECT_EQ(echo_future.get(), EchoOnceResult::None);
+  EXPECT_EQ(first_shutdown_future.wait_for(std::chrono::seconds(0)), std::future_status::ready);
+  EXPECT_EQ(second_shutdown_future.wait_for(std::chrono::seconds(0)), std::future_status::ready);
+  EXPECT_EQ(publish_calls.load(), 1);
+  EXPECT_EQ(session.state->published_data_track_names.size(), 1U);
+  EXPECT_EQ(session.state->unpublished_data_track_names, session.state->published_data_track_names);
 }
 
 TEST(SubscriptionLeaseManagerTest, ShutdownAllowsFreshManagerToRecreateSameDataTrack)
