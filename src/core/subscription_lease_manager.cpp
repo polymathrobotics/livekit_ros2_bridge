@@ -641,11 +641,11 @@ std::optional<SubscriptionStatus> SubscriptionLeaseManager::ensure(
     publisher->publish();
     const auto now = now_();
     if (now >= expiry) {
-      // A retry can still serve other requesters after this heartbeat expires.
+      // A queued renewal can keep the track live even before it adds a requester.
       removeExpiredLeases(pending->leases, now);
-      if (pending->leases.empty()) {
+      if (!pending->deadline->active(now)) {
         pending.reset();
-      } else {
+      } else if (!pending->leases.empty()) {
         publisher->setIntervalMs(minimumIntervalMs(pending->leases));
       }
       return std::nullopt;
@@ -674,8 +674,13 @@ std::optional<SubscriptionStatus> SubscriptionLeaseManager::ensure(
     if (shutdown_started_) {
       throw std::runtime_error(kShutdownError);
     }
-    if (now_() >= expiry) {
-      // Discard the new publisher outside the lock, before releasing its reserved key.
+    const auto now = now_();
+    if (now >= expiry) {
+      // Keep the publisher for a renewal admitted while creation was in flight.
+      if (created->deadline->active(now)) {
+        created->leases.clear();
+        pending = std::move(created);
+      }
       return std::nullopt;
     }
   }
@@ -725,9 +730,11 @@ void SubscriptionLeaseManager::pruneExpiredLeases(Clock::time_point now)
         continue;
       }
       const bool removed = removeExpiredLeases(subscription->leases, now);
-      if (subscription->leases.empty()) {
+      if (!subscription->deadline->active(now)) {
         retired.emplace_back(key, std::move(subscription));
-      } else if (const auto * publisher = std::get_if<DataPublisher>(&subscription->runtime); removed && publisher) {
+      } else if (const auto * publisher = std::get_if<DataPublisher>(&subscription->runtime);
+                 removed && !subscription->leases.empty() && publisher)
+      {
         (*publisher)->setIntervalMs(minimumIntervalMs(subscription->leases));
       }
     }

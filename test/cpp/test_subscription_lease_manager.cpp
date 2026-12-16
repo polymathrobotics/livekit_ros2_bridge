@@ -525,6 +525,73 @@ TEST_F(SubscriptionLeaseManagerHeartbeatTest, ExpiryDuringPublicationReleasesThe
   EXPECT_TRUE(state_->published_data_calls.empty());
 }
 
+TEST_F(SubscriptionLeaseManagerHeartbeatTest, QueuedRenewalPreservesTrackAcrossSlowPublicationAndRetry)
+{
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node_);
+  auto battery = advertiseTopic<sensor_msgs::msg::BatteryState>(executor, node_, "/battery");
+  const auto alice = makeHeartbeat({makeTopicDemand("/battery", 10)});
+  const auto bob = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand("/battery", 500)}));
+
+  for (bool retry : {false, true}) {
+    SCOPED_TRACE(retry ? "retry" : "creation");
+    FakeRoomConnection session;
+    const auto received = Clock::now();
+    auto now = received;
+    auto manager = makeLeaseManager(*node_, session, now);
+    if (retry) {
+      session.state->publish_data_track_handler = [](const std::string &) { return nullptr; };
+      sendHeartbeat(manager, *session.state, "alice", alice, received);
+    }
+
+    std::optional<SubscriptionLeaseManager::Heartbeat> queued;
+    session.state->publish_data_track_handler = [&](const std::string &) {
+      now = received + std::chrono::seconds(40);
+      queued = manager.admitHeartbeat("bob", bob, now);
+      now = received + std::chrono::seconds(46);
+      return session.makeSyntheticDataTrack();
+    };
+    sendHeartbeat(manager, *session.state, "alice", alice, received);
+    session.state->publish_data_track_handler = nullptr;
+    ASSERT_TRUE(queued);
+    EXPECT_TRUE(session.state->published_data_calls.empty());
+    EXPECT_TRUE(session.state->unpublished_data_track_names.empty());
+
+    manager.pruneExpiredLeases(queued->received_at);
+    manager.processHeartbeat(std::move(*queued));
+    const auto status = extractPublishedStatusEntry(*session.state, "bob");
+    EXPECT_EQ(status["delivery"]["interval_ms"], 500);
+    EXPECT_EQ(status["delivery"]["track_name"], "lkros.data.battery");
+    EXPECT_EQ(session.state->published_data_track_names.size(), retry ? 2U : 1U);
+    EXPECT_TRUE(session.state->unpublished_data_track_names.empty());
+  }
+}
+
+TEST_F(SubscriptionLeaseManagerHeartbeatTest, PruningHonorsQueuedRenewalUntilTheSharedDeadline)
+{
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node_);
+  auto battery = advertiseTopic<sensor_msgs::msg::BatteryState>(executor, node_, "/battery");
+  const auto received = Clock::now();
+  auto now = received;
+  auto manager = makeLeaseManager(*node_, *fake_room_connection_, now);
+  const auto payload = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand("/battery")}));
+  manager.handleHeartbeatPayload("alice", payload, now);
+  now += std::chrono::seconds(40);
+  auto queued = manager.admitHeartbeat("alice", payload, now);
+  ASSERT_TRUE(queued);
+  now = received + kLeaseDuration;
+  manager.pruneExpiredLeases(now);
+  EXPECT_TRUE(state_->unpublished_data_track_names.empty());
+
+  // A request at the exact deadline starts a new lease and cannot protect the old track.
+  now = queued->received_at + kLeaseDuration;
+  auto next = manager.admitHeartbeat("alice", payload, now);
+  ASSERT_TRUE(next);
+  manager.pruneExpiredLeases(now);
+  EXPECT_EQ(state_->unpublished_data_track_names, std::vector<std::string>{"lkros.data.battery"});
+}
+
 TEST_F(SubscriptionLeaseManagerHeartbeatTest, ExpiryDuringRetryKeepsOnlyTheLiveRequestersInterval)
 {
   rclcpp::executors::SingleThreadedExecutor executor;
