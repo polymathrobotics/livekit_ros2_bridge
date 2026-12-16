@@ -71,6 +71,7 @@ constexpr std::size_t kMaxCachedServiceClients = 256U;
 constexpr char kAnyServiceLogValue[] = "*";
 constexpr char kInflightLimitReachedError[] = "Requester identity service call limit reached.";
 constexpr char kRequesterDisconnectedError[] = "Requester identity disconnected.";
+constexpr char kShutdownError[] = "Service caller shut down.";
 constexpr int kReadyEntityId = 0;
 const auto kLogger = rclcpp::get_logger("livekit_ros2_bridge.ros_service_caller");
 
@@ -281,14 +282,15 @@ struct RosServiceCaller::Impl
   std::chrono::milliseconds default_timeout;
   SendRequest send_request;
   rclcpp::CallbackGroup::SharedPtr callback_group;
-  // Serialize client work, waitable updates and shutdown. When both locks are
+  // Serialize client work, waitable updates and teardown. When both locks are
   // needed, take clients_mutex first. Disconnects only need state_mutex.
   std::mutex clients_mutex;
   std::shared_ptr<ServiceWaitable> waitable;
   std::unordered_map<std::string, ClientPtr> cached_clients;
   ros_interfaces::ServiceTypeSupportCache type_supports;
-  // Moving the waitable out under both locks closes admission.
+  // Close admission independently of client construction and sends.
   std::mutex state_mutex;
+  bool shutting_down = false;
   std::list<PendingCall> pending_calls;
   InflightMap inflight_calls;
   std::unordered_map<std::string, int> inflight_counts;
@@ -766,14 +768,18 @@ std::future<RosServiceCaller::Response> RosServiceCaller::call(
   try {
     std::unique_lock<std::mutex> lock(impl_->state_mutex);
     std::string interface_type = request.interface_type;
-    const auto check_shutdown = [&]() {
-      if (impl_->waitable == nullptr) {
-        const std::runtime_error exc("Service caller is shut down.");
-        logRejectedCall(request, requester, interface_type, "shutdown", exc, false);
-        throw exc;
+    const auto reject_if_shutdown = [&]() {
+      if (!impl_->shutting_down) {
+        return false;
       }
+      const std::runtime_error exc("Service caller is shut down.");
+      logRejectedCall(request, requester, interface_type, "shutdown", exc, false);
+      promise.set_exception(std::make_exception_ptr(exc));
+      return true;
     };
-    check_shutdown();
+    if (reject_if_shutdown()) {
+      return future;
+    }
     if (requester.empty()) {
       const std::invalid_argument exc("requester_identity is required");
       logRejectedCall(request, requester, interface_type, "missing_requester_identity", exc, false);
@@ -807,7 +813,9 @@ std::future<RosServiceCaller::Response> RosServiceCaller::call(
 
     clients_lock.lock();
     lock.lock();
-    check_shutdown();
+    if (reject_if_shutdown()) {
+      return future;
+    }
     if (call->disconnected) {
       throw std::runtime_error(kRequesterDisconnectedError);
     }
@@ -840,9 +848,12 @@ std::future<RosServiceCaller::Response> RosServiceCaller::call(
         throw std::runtime_error(std::string("Failed to build service request: ") + exc.what());
       }
 
-      // Commit to sending under state_mutex, then let disconnects proceed
-      // while clients_mutex keeps shutdown and response handling out.
+      // Commit to sending under state_mutex, then let shutdown and disconnects
+      // proceed while clients_mutex keeps teardown and response handling out.
       lock.lock();
+      if (reject_if_shutdown()) {
+        return future;
+      }
       if (call->disconnected) {
         promise.set_exception(std::make_exception_ptr(std::runtime_error(kRequesterDisconnectedError)));
         return future;
@@ -867,10 +878,13 @@ std::future<RosServiceCaller::Response> RosServiceCaller::call(
       throw;
     }
 
-    // A disconnect during the send can still abandon the response.
+    // Shutdown or a disconnect may have settled all other calls during the send.
     lock.lock();
     if (call->disconnected) {
       throw std::runtime_error(kRequesterDisconnectedError);
+    }
+    if (impl_->shutting_down) {
+      throw std::runtime_error(kShutdownError);
     }
     if (impl_->inflight_calls.find(key) != impl_->inflight_calls.end()) {
       throw std::runtime_error("Duplicate pending service call key.");
@@ -923,15 +937,18 @@ void RosServiceCaller::cancelForRequester(const std::string & requester)
 
 void RosServiceCaller::shutdown()
 {
+  {
+    std::lock_guard<std::mutex> lock(impl_->state_mutex);
+    impl_->shutting_down = true;
+    impl_->failMatchingCalls([](const Impl::InflightCall &) { return true; }, kShutdownError, "shutdown");
+  }
+
   std::unique_lock<std::mutex> clients_lock(impl_->clients_mutex);
-  std::unique_lock<std::mutex> lock(impl_->state_mutex);
   if (impl_->waitable == nullptr) {
     return;
   }
 
-  impl_->failMatchingCalls([](const Impl::InflightCall &) { return true; }, "Service caller shut down.", "shutdown");
   auto waitable = std::move(impl_->waitable);
-  lock.unlock();
   impl_->cached_clients.clear();
   auto node_waitables = std::move(impl_->waitables);
   auto group = std::move(impl_->callback_group);
