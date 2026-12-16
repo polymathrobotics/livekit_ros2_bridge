@@ -141,7 +141,8 @@ void RosTopicPublisher::publish(const std::string & requester_identity, const Ro
   }
 
   const auto entry = publishers_.find(topic);
-  if (entry == publishers_.end() && publishers_.size() >= max_topics_) {
+  const bool was_cached = entry != publishers_.end();
+  if (!was_cached && publishers_.size() >= max_topics_) {
     if (const std::size_t pending = cache_full_throttle_.record(); pending > 0U) {
       LogEvent(kLogger, "topic_publish_request_rejected")
         .field("reason", "publisher_cache_full")
@@ -156,7 +157,6 @@ void RosTopicPublisher::publish(const std::string & requester_identity, const Ro
 
   std::string type;
   std::shared_ptr<rclcpp::GenericPublisher> publisher;
-  const bool was_cached = entry != publishers_.end();
 
   try {
     if (was_cached) {
@@ -185,7 +185,7 @@ void RosTopicPublisher::publish(const std::string & requester_identity, const Ro
   }
 
   try {
-    if (!publisher) {
+    if (!was_cached) {
       const rclcpp::QoS qos(kPublisherDepth);
       publisher = rclcpp::create_generic_publisher(topics_, topic, type, qos);
     }

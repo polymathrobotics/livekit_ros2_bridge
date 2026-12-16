@@ -19,6 +19,8 @@
 #include <mutex>
 #include <utility>
 
+#include "utils/scope_exit.hpp"
+
 namespace livekit_ros2_bridge
 {
 
@@ -40,16 +42,7 @@ public:
       return false;
     }
 
-    struct Active
-    {
-      CallbackGate & gate;
-
-      ~Active()
-      {
-        gate.leave();
-      }
-    } active{*this};
-
+    const ScopeExit active([this]() { leave(); });
     std::forward<Fn>(fn)();
     return true;
   }
