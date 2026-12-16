@@ -257,7 +257,6 @@ struct RosServiceCaller::Impl
   void executeWaitable();
   void drainResponses();
   void syncWaitableLocked(bool wake = true);
-  void detachWaitable();
 
   template <typename ShouldFailFn>
   void failMatchingCalls(
@@ -311,6 +310,7 @@ struct RosServiceCaller::Impl
   // Deadline of a request without a positive timeout.
   std::chrono::milliseconds default_timeout;
   rclcpp::CallbackGroup::SharedPtr callback_group;
+  // Moving the waitable out under state_mutex closes admission.
   std::shared_ptr<ServiceWaitable> waitable;
   std::unordered_map<std::string, ClientPtr> cached_clients;
   ros_interfaces::ServiceTypeSupportCache type_supports;
@@ -318,8 +318,6 @@ struct RosServiceCaller::Impl
   InflightMap inflight_calls;
   std::unordered_map<std::string, int> inflight_counts;
   std::mutex state_mutex;
-  bool shutting_down = false;
-  std::mutex waitable_lifecycle_mutex;
   EventThrottle late_response_throttle{kLogThrottle};
 };
 
@@ -789,7 +787,7 @@ std::future<RosServiceCaller::Response> RosServiceCaller::call(
     std::unique_lock<std::mutex> lock(impl_->state_mutex);
     std::string interface_type = request.interface_type;
     const auto check_shutdown = [&]() {
-      if (impl_->shutting_down) {
+      if (impl_->waitable == nullptr) {
         const std::runtime_error exc("Service caller is shut down.");
         logRejectedCall(request, requester, interface_type, "shutdown", exc, false);
         throw exc;
@@ -918,16 +916,21 @@ void RosServiceCaller::cancelForRequester(const std::string & requester)
 
 void RosServiceCaller::shutdown()
 {
-  // Rejects new calls, fails inflight calls and clears clients, then detaches
-  // the waitable and waits for active waitable entry points.
-  {
-    std::lock_guard<std::mutex> lock(impl_->state_mutex);
-    impl_->shutting_down = true;
-    impl_->failMatchingCalls([](const Impl::InflightCall &) { return true; }, "Service caller shut down.", "shutdown");
-    impl_->cached_clients.clear();
+  std::unique_lock<std::mutex> lock(impl_->state_mutex);
+  if (impl_->waitable == nullptr) {
+    return;
   }
 
-  impl_->detachWaitable();
+  impl_->failMatchingCalls([](const Impl::InflightCall &) { return true; }, "Service caller shut down.", "shutdown");
+  impl_->cached_clients.clear();
+  auto waitable = std::move(impl_->waitable);
+  auto node_waitables = std::move(impl_->waitables);
+  auto group = std::move(impl_->callback_group);
+
+  // An active executeWaitable() may still need state_mutex to finish.
+  lock.unlock();
+  node_waitables->remove_waitable(waitable, group);
+  waitable->stopAndWait();
 }
 
 RosServiceCaller::Impl::ClientPtr RosServiceCaller::Impl::getClient(
@@ -973,7 +976,7 @@ void RosServiceCaller::Impl::releaseInflightSlot(const std::string & requester)
 void RosServiceCaller::Impl::executeWaitable()
 {
   std::lock_guard<std::mutex> lock(state_mutex);
-  if (shutting_down) {
+  if (waitable == nullptr) {
     return;
   }
 
@@ -987,13 +990,7 @@ void RosServiceCaller::Impl::executeWaitable()
 
 void RosServiceCaller::Impl::syncWaitableLocked(bool wake)
 {
-  std::shared_ptr<ServiceWaitable> current;
-  {
-    std::lock_guard<std::mutex> lock(waitable_lifecycle_mutex);
-    current = waitable;
-  }
-
-  if (current == nullptr) {
+  if (waitable == nullptr) {
     return;
   }
 
@@ -1004,7 +1001,7 @@ void RosServiceCaller::Impl::syncWaitableLocked(bool wake)
     clients.push_back(client);
   }
 
-  current->setClients(std::move(clients));
+  waitable->setClients(std::move(clients));
 
   std::optional<std::chrono::steady_clock::time_point> earliest_deadline;
   for (const auto & [key, call] : inflight_calls) {
@@ -1014,28 +1011,9 @@ void RosServiceCaller::Impl::syncWaitableLocked(bool wake)
     }
   }
 
-  current->setDeadline(earliest_deadline);
+  waitable->setDeadline(earliest_deadline);
   if (wake) {
-    current->wake();
-  }
-}
-
-void RosServiceCaller::Impl::detachWaitable()
-{
-  std::shared_ptr<ServiceWaitable> removed;
-  rclcpp::node_interfaces::NodeWaitablesInterface::SharedPtr node_waitables;
-  rclcpp::CallbackGroup::SharedPtr group;
-
-  {
-    std::lock_guard<std::mutex> lock(waitable_lifecycle_mutex);
-    removed = std::move(waitable);
-    node_waitables = std::move(waitables);
-    group = std::move(callback_group);
-  }
-
-  if (removed != nullptr) {
-    node_waitables->remove_waitable(removed, group);
-    removed->stopAndWait();
+    waitable->wake();
   }
 }
 
