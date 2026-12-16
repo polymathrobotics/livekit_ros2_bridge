@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -69,6 +70,7 @@ constexpr int kMaxInflightPerRequester = 4;
 constexpr std::size_t kMaxCachedServiceClients = 256U;
 constexpr char kAnyServiceLogValue[] = "*";
 constexpr char kInflightLimitReachedError[] = "Requester identity service call limit reached.";
+constexpr char kRequesterDisconnectedError[] = "Requester identity disconnected.";
 constexpr int kReadyEntityId = 0;
 const auto kLogger = rclcpp::get_logger("livekit_ros2_bridge.ros_service_caller");
 
@@ -189,6 +191,12 @@ struct InflightKeyHash
 
 struct RosServiceCaller::Impl
 {
+  struct PendingLookup
+  {
+    std::string requester;
+    bool disconnected = false;
+  };
+
   struct InflightCall
   {
     // Keep the rcl client and type support alive until settlement.
@@ -306,6 +314,7 @@ struct RosServiceCaller::Impl
   std::shared_ptr<ServiceWaitable> waitable;
   std::unordered_map<std::string, ClientPtr> cached_clients;
   ros_interfaces::ServiceTypeSupportCache type_supports;
+  std::list<PendingLookup> pending_lookups;
   InflightMap inflight_calls;
   std::unordered_map<std::string, int> inflight_counts;
   std::mutex state_mutex;
@@ -776,44 +785,41 @@ std::future<RosServiceCaller::Response> RosServiceCaller::call(
   std::promise<Response> promise;
   auto future = promise.get_future();
 
-  std::string interface_type;
-
-  bool shutting_down = false;
-  {
-    std::lock_guard<std::mutex> lock(impl_->state_mutex);
-    shutting_down = impl_->shutting_down;
-  }
-  if (shutting_down) {
-    const std::runtime_error exc("Service caller is shut down.");
-    logRejectedCall(request, requester, interface_type, "shutdown", exc, false);
-    promise.set_exception(std::make_exception_ptr(exc));
-    return future;
-  }
-
-  if (requester.empty()) {
-    const std::invalid_argument exc("requester_identity is required");
-    logRejectedCall(request, requester, interface_type, "missing_requester_identity", exc, false);
-    promise.set_exception(std::make_exception_ptr(exc));
-    return future;
-  }
-
   try {
-    try {
-      interface_type = request.interface_type;
-      if (interface_type.empty()) {
-        interface_type =
-          ros_interfaces::requireSingleType(impl_->graph->get_service_names_and_types(), request.name, "service");
+    std::unique_lock<std::mutex> lock(impl_->state_mutex);
+    std::string interface_type = request.interface_type;
+    const auto check_shutdown = [&]() {
+      if (impl_->shutting_down) {
+        const std::runtime_error exc("Service caller is shut down.");
+        logRejectedCall(request, requester, interface_type, "shutdown", exc, false);
+        throw exc;
       }
-    } catch (const std::exception & exc) {
-      logRejectedCall(request, requester, interface_type, "interface_type_resolution_failed", exc);
-      throw;
+    };
+    check_shutdown();
+    if (requester.empty()) {
+      const std::invalid_argument exc("requester_identity is required");
+      logRejectedCall(request, requester, interface_type, "missing_requester_identity", exc, false);
+      throw exc;
     }
 
-    std::lock_guard<std::mutex> lock(impl_->state_mutex);
-    if (impl_->shutting_down) {
-      const std::runtime_error exc("Service caller is shut down.");
-      logRejectedCall(request, requester, interface_type, "shutdown", exc, false);
-      throw exc;
+    if (interface_type.empty()) {
+      // Keep this call visible to disconnects while querying the graph without state_mutex.
+      auto & lookups = impl_->pending_lookups;
+      const auto lookup = lookups.insert(lookups.end(), {requester});
+      const ScopeExit remove_lookup([&]() { lookups.erase(lookup); });
+      try {
+        lock.unlock();
+        const ScopeExit relock([&lock]() { lock.lock(); });
+        interface_type =
+          ros_interfaces::requireSingleType(impl_->graph->get_service_names_and_types(), request.name, "service");
+      } catch (const std::exception & exc) {
+        logRejectedCall(request, requester, interface_type, "interface_type_resolution_failed", exc);
+        throw;
+      }
+      check_shutdown();
+      if (lookup->disconnected) {
+        throw std::runtime_error(kRequesterDisconnectedError);
+      }
     }
 
     // Hold quota until inflight_calls takes over release ownership.
@@ -896,9 +902,14 @@ void RosServiceCaller::cancelForRequester(const std::string & requester)
     return;
   }
   std::lock_guard<std::mutex> lock(impl_->state_mutex);
+  for (auto & lookup : impl_->pending_lookups) {
+    if (lookup.requester == requester) {
+      lookup.disconnected = true;
+    }
+  }
   impl_->failMatchingCalls(
     [&requester](const Impl::InflightCall & call) { return call.requester == requester; },
-    "Requester identity disconnected.",
+    kRequesterDisconnectedError,
     "requester_disconnected",
     false,
     requester.c_str());

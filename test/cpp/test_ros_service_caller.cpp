@@ -15,7 +15,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <future>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -26,9 +28,11 @@
 #include "gtest/gtest.h"
 #include "protocol/services.hpp"
 #include "rclcpp/executors/single_threaded_executor.hpp"
+#include "rclcpp/node_interfaces/node_graph.hpp"
 #include "rclcpp/serialization.hpp"
 #include "rosidl_runtime_cpp/traits.hpp"
 #include "std_srvs/srv/set_bool.hpp"
+#include "support/detached_task.hpp"
 #include "support/ros_test_support.hpp"
 #include "support/scoped_log_capture.hpp"
 #include "utils/serialized_message.hpp"
@@ -542,6 +546,52 @@ TEST_F(RosServiceCallerTest, CancelForRequesterOnlySettlesMatchingCalls)
   EXPECT_EQ(expectRuntimeErrorMessage(requester_two_overflow_future), "Requester identity service call limit reached.");
 
   caller.shutdown();
+}
+
+TEST_F(RosServiceCallerTest, DisconnectDuringTypeLookupPreventsDispatch)
+{
+  class DisconnectingGraph final : public rclcpp::node_interfaces::NodeGraph
+  {
+  public:
+    using NodeGraph::NodeGraph;
+
+    std::map<std::string, std::vector<std::string>> get_service_names_and_types() const override
+    {
+      on_lookup();
+      return NodeGraph::get_service_names_and_types();
+    }
+
+    std::function<void()> on_lookup;
+  };
+
+  // Cancel at the exact point where the graph lookup is outstanding, without racing a timer.
+  ASSERT_TRUE(test_support::finishesWithin(2 * kSpinTimeout + kShutdownCoordinationTimeout, []() {
+    auto node = std::make_shared<rclcpp::Node>("ros_service_caller_lookup_disconnect_node");
+    const std::string name = "/disconnect_during_lookup";
+    std::vector<bool> received;
+    auto service = node->create_service<std_srvs::srv::SetBool>(
+      name,
+      [&received](
+        const std_srvs::srv::SetBool::Request::SharedPtr request, std_srvs::srv::SetBool::Response::SharedPtr) {
+        received.push_back(request->data);
+      });
+    rclcpp::executors::SingleThreadedExecutor executor;
+    executor.add_node(node);
+    ASSERT_TRUE(waitForService(executor, *node, name));
+
+    auto graph = std::make_shared<DisconnectingGraph>(node->get_node_base_interface().get());
+    RosServiceCaller caller(node->get_node_base_interface(), graph, node->get_node_waitables_interface());
+    graph->on_lookup = [&caller]() { caller.cancelForRequester("requester-1"); };
+    auto cancelled =
+      caller.call("requester-1", makeSetBoolRequest(name, kStandardRequestTimeoutMs, std::nullopt, true));
+    ASSERT_EQ(cancelled.wait_for(std::chrono::milliseconds(0)), std::future_status::ready);
+    EXPECT_EQ(expectRuntimeErrorMessage(cancelled), "Requester identity disconnected.");
+
+    auto other = caller.call("requester-2", makeSetBoolRequest(name, kStandardRequestTimeoutMs, std::nullopt, false));
+    ASSERT_TRUE(waitForFutureReady(executor, other));
+    EXPECT_NO_THROW(other.get());
+    EXPECT_EQ(received, std::vector<bool>{false});
+  }));
 }
 
 TEST_F(RosServiceCallerTest, RejectsEmptyRequesterIdentity)
