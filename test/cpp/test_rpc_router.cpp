@@ -15,7 +15,6 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <exception>
 #include <functional>
 #include <future>
 #include <memory>
@@ -504,25 +503,18 @@ TEST_F(RpcRouterTest, WaitForHandlersBlocksUntilActiveHandlerCompletes)
 
   const auto invocation =
     makeRpcInvocation("participant-1", makeSetBoolRequestPayload(service_name, true, 10000), "wait-for-handlers");
-  auto response_promise = std::make_shared<std::promise<std::optional<std::string>>>();
-  auto response_future = response_promise->get_future();
-  auto wait_done_promise = std::make_shared<std::promise<void>>();
-  auto wait_done_future = wait_done_promise->get_future();
+  const auto response = std::make_shared<std::optional<std::string>>();
 
   test_support::DetachedTask executor_task([executor, harness, server_node]() {
     (void)harness;
     (void)server_node;
     executor->spin();
   });
-  test_support::DetachedTask handler_task([harness, call_service, invocation, response_promise]() {
+  test_support::DetachedTask handler_task([harness, call_service, invocation, response]() {
     (void)harness;
-    try {
-      response_promise->set_value(call_service(invocation));
-    } catch (...) {
-      response_promise->set_exception(std::current_exception());
-    }
+    *response = call_service(invocation);
   });
-  std::unique_ptr<test_support::DetachedTask> wait_task;
+  std::optional<test_support::DetachedTask> wait_task;
 
   bool server_released = false;
   auto release_server_callback = [&]() {
@@ -545,28 +537,24 @@ TEST_F(RpcRouterTest, WaitForHandlersBlocksUntilActiveHandlerCompletes)
   ASSERT_EQ(request_received.wait_for(std::chrono::seconds(2)), std::future_status::ready)
     << "ROS service request was not received.";
 
-  harness->router.beginShutdown();
+  ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(2), [harness]() { harness->router.beginShutdown(); }))
+    << "beginShutdown blocked on the active handler.";
   EXPECT_TRUE(harness->connection.state->rpc_handlers.empty());
 
-  wait_task = std::make_unique<test_support::DetachedTask>([harness, wait_done_promise]() {
-    harness->router.waitForHandlers();
-    wait_done_promise->set_value();
-  });
+  wait_task.emplace([harness]() { harness->router.waitForHandlers(); });
   ASSERT_TRUE(wait_task->waitForStart(std::chrono::seconds(2))) << "waitForHandlers task did not start.";
-  EXPECT_EQ(wait_done_future.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout)
+  EXPECT_FALSE(wait_task->waitFor(std::chrono::milliseconds(100)))
     << "waitForHandlers returned while the active handler was still blocked.";
-  EXPECT_EQ(response_future.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout)
-    << "Active handler returned before the service response was released.";
+  EXPECT_FALSE(handler_task.ready()) << "Active handler returned before the service response was released.";
 
   release_server_callback();
   ASSERT_TRUE(handler_task.waitFor(std::chrono::seconds(2))) << "Active handler did not finish after release.";
   ASSERT_TRUE(wait_task->waitFor(std::chrono::seconds(2))) << "waitForHandlers did not finish after handler did.";
-  ASSERT_EQ(response_future.wait_for(std::chrono::seconds(1)), std::future_status::ready);
-  EXPECT_EQ(wait_done_future.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+  handler_task.get();
+  wait_task->get();
 
-  const auto response = response_future.get();
-  ASSERT_TRUE(response.has_value());
-  const auto body = nlohmann::json::parse(*response);
+  ASSERT_TRUE(response->has_value());
+  const auto body = nlohmann::json::parse(response->value());
   EXPECT_EQ(body["service"].get<std::string>(), service_name);
   const auto decoded = protocol::detail::base64::decode(body["response"]["payload_base64"].get<std::string>());
   ASSERT_EQ(decoded.status, protocol::detail::base64::Status::Ok);
@@ -575,8 +563,6 @@ TEST_F(RpcRouterTest, WaitForHandlersBlocksUntilActiveHandlerCompletes)
   EXPECT_TRUE(response_message.success);
   EXPECT_EQ(response_message.message, "released");
 
-  handler_task.get();
-  wait_task->get();
   executor->cancel();
   ASSERT_TRUE(executor_task.waitFor(std::chrono::seconds(2))) << "Executor task did not finish within timeout.";
   executor_task.get();

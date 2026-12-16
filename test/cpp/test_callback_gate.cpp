@@ -109,26 +109,28 @@ TEST(CallbackGateTest, CloseDoesNotWaitAndWaitForIdleDrainsActiveCallbacks)
   harness.startWorker();
   ASSERT_TRUE(harness.waitForEntered()) << "Active callback did not start.";
 
-  EXPECT_TRUE(harness.gate->close());
-  EXPECT_TRUE(harness.gate->isClosed());
-  EXPECT_FALSE(harness.gate->close());
-  bool ran = false;
-  EXPECT_FALSE(harness.gate->run([&ran]() { ran = true; }));
-  EXPECT_FALSE(ran);
+  const auto gate = harness.gate;
+  ASSERT_TRUE(test_support::finishesWithin(
+    std::chrono::seconds(2),
+    [gate]() {
+      EXPECT_TRUE(gate->close());
+      EXPECT_TRUE(gate->isClosed());
+      EXPECT_FALSE(gate->close());
+      bool ran = false;
+      EXPECT_FALSE(gate->run([&ran]() { ran = true; }));
+      EXPECT_FALSE(ran);
+    }))
+    << "Closing admission blocked on the active callback.";
 
-  auto idle_finished = std::make_shared<std::promise<void>>();
-  auto idle_finished_future = idle_finished->get_future();
-  const auto idle_gate = harness.gate;
-  const bool idle_returned_early =
-    test_support::finishesWithin(std::chrono::milliseconds(50), [idle_gate, idle_finished]() {
-      idle_gate->waitForIdle();
-      idle_finished->set_value();
-    });
-  EXPECT_FALSE(idle_returned_early) << "waitForIdle returned while an active callback was still running.";
+  test_support::DetachedTask idle([gate]() { gate->waitForIdle(); });
+  ASSERT_TRUE(idle.waitForStart(std::chrono::seconds(2)));
+  EXPECT_FALSE(idle.waitFor(std::chrono::milliseconds(50)))
+    << "waitForIdle returned while an active callback was still running.";
 
   harness.releaseCallback();
 
-  EXPECT_EQ(idle_finished_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  ASSERT_TRUE(idle.waitFor(std::chrono::seconds(2)));
+  idle.get();
   ASSERT_EQ(harness.worker_result_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
   EXPECT_TRUE(harness.worker_result_future.get());
 }
