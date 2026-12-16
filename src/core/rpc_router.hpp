@@ -59,9 +59,6 @@ public:
   // False means at least one method failed to register.
   bool registerRpcs(RoomConnection & connection);
 
-  // Idempotently unregisters methods from the most recent connection.
-  void unregisterRpcs() noexcept;
-
   // Rejects new handler invocations before unregistering the methods.
   void beginShutdown() noexcept;
 
@@ -72,6 +69,7 @@ private:
   using HandlerMethod = std::optional<std::string> (RpcRouter::*)(const livekit::RpcInvocationData &);
 
   bool registerHandler(RoomConnection & connection, const char * method, HandlerMethod handler);
+  void unregisterRpcs() noexcept;
 
   rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph_;
   // Registered callbacks must not depend on caller-owned config.
@@ -81,7 +79,7 @@ private:
   SubscriptionLeaseManager & lease_manager_;
   // The SDK can retain a handler past this router's lifetime. Each copy owns the gate.
   const std::shared_ptr<CallbackGate> handler_gate_ = std::make_shared<CallbackGate>();
-  // Borrowed only for unregistration; must outlive unregisterRpcs()/destruction.
+  // Borrowed only for unregistration; must outlive beginShutdown()/destruction.
   RoomConnection * registered_connection_ = nullptr;
 
   std::optional<std::string> callService(const livekit::RpcInvocationData & invocation);
