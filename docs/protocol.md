@@ -257,6 +257,7 @@ Two clients subscribing to the same [normalized](#versioning-and-terminology) no
 
 - The bridge accepts heartbeats in arrival order. If 64 heartbeats are already waiting, it drops the incoming heartbeat without renewing leases or sending a status reply.
 - Each accepted heartbeat MUST renew the listed, authorized subscriptions for 45 seconds from receipt. An existing subscription can keep delivering while an unrelated publication delays the reply.
+- A shared data track uses the shortest interval among its active requesters. An interval of `0` allows every sample through. Renewals and expirations affect this interval even while the bridge is waiting to publish another track.
 - Once the last lease expires, the bridge MUST stop forwarding samples and serving cached values, even if it is still tearing down the track.
 - If a heartbeat expires while waiting for a track or reply, the bridge skips its remaining requests and sends no status reply. Clients SHOULD keep sending periodic heartbeats even if a reply is missing.
 - Omitting a previously requested target MUST leave its existing lease active until expiry.
