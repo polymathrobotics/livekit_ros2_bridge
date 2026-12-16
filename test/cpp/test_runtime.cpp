@@ -59,6 +59,8 @@ using test_support::waitForTopicType;
 using test_support::waitUntil;
 const test_support::ScopedLiveKitInit kLiveKitInit;
 
+constexpr char kBatteryCommandTopic[] = "/runtime/battery/cmd";
+constexpr float kWarmupVoltage = -1.0F;
 constexpr auto kHealthyConnectionObservationWindow = std::chrono::milliseconds(1200);
 constexpr auto kWatchdogObservationWindow = std::chrono::seconds(2);
 constexpr auto kRuntimeTestPollInterval = std::chrono::milliseconds(20);
@@ -132,6 +134,19 @@ std::vector<std::uint8_t> serializeMessage(const MessageT & message)
   serialization.serialize_message(&message, &serialized);
   const auto & rcl_msg = serialized.get_rcl_serialized_message();
   return std::vector<std::uint8_t>(rcl_msg.buffer, rcl_msg.buffer + rcl_msg.buffer_length);
+}
+
+std::string batteryCommandPacket(float voltage, float percentage = 0.0F)
+{
+  sensor_msgs::msg::BatteryState message;
+  message.voltage = voltage;
+  message.percentage = percentage;
+  return nlohmann::json{
+    {"topic", kBatteryCommandTopic},
+    {"interface_type", "sensor_msgs/msg/BatteryState"},
+    {"message", protocol::cdr::serialize(serializeMessage(message))},
+  }
+    .dump();
 }
 
 template <typename PublisherT, typename MessageT>
@@ -579,74 +594,63 @@ TEST_F(RuntimeTest, VideoHeartbeatReportsThePublishedTrackAndTearsItDownBeforeRo
 TEST_F(RuntimeTest, UserPacketPublishesWithoutSpinningBridgeExecutor)
 {
   auto options = makeStaticTokenOptions();
-  options.append_parameter_override("access.rules.publish.allow", std::vector<std::string>{"/battery/cmd"});
+  options.append_parameter_override("access.rules.publish.allow", std::vector<std::string>{kBatteryCommandTopic});
 
   auto harness = makeRuntimeHarness(options);
 
   auto observer = std::make_shared<rclcpp::Node>(nextNodeName("runtime_publish_observer"));
   std::optional<sensor_msgs::msg::BatteryState> received_message;
-  [[maybe_unused]] auto subscription = observer->create_subscription<sensor_msgs::msg::BatteryState>(
-    "/battery/cmd", rclcpp::QoS(10), [&received_message](const sensor_msgs::msg::BatteryState & message) {
-      received_message = message;
+  const auto subscription = observer->create_subscription<sensor_msgs::msg::BatteryState>(
+    kBatteryCommandTopic, rclcpp::QoS(10), [&received_message](const sensor_msgs::msg::BatteryState & message) {
+      if (message.voltage != kWarmupVoltage) {
+        received_message = message;
+      }
     });
 
   rclcpp::executors::SingleThreadedExecutor executor;
   // Only spin the observer so a publish queued on the bridge executor would never run.
   executor.add_node(observer);
-  ASSERT_TRUE(waitForTopicType(executor, harness.node, "/battery/cmd", "sensor_msgs/msg/BatteryState"));
+  ASSERT_TRUE(waitForTopicType(executor, harness.node, kBatteryCommandTopic, "sensor_msgs/msg/BatteryState"));
 
-  sensor_msgs::msg::BatteryState expected_message;
-  expected_message.voltage = 48.5F;
-  expected_message.percentage = 0.75F;
+  auto & room = *harness.fake_room_connection;
+  room.emitUserPacket(batteryCommandPacket(kWarmupVoltage), protocol::kPublishRequestTopic, "participant-1");
+  ASSERT_TRUE(waitUntil([&]() { return subscription->get_publisher_count() == 1U; }));
 
-  const std::string payload =
-    nlohmann::json{
-      {"topic", "/battery/cmd"},
-      {"interface_type", "sensor_msgs/msg/BatteryState"},
-      {"message", protocol::cdr::serialize(serializeMessage(expected_message))},
-    }
-      .dump();
-  harness.fake_room_connection->emitUserPacket(payload, protocol::kPublishRequestTopic, "participant-1");
-
+  room.emitUserPacket(batteryCommandPacket(48.5F, 0.75F), protocol::kPublishRequestTopic, "participant-1");
   ASSERT_TRUE(spinUntil(executor, [&received_message]() { return received_message.has_value(); }));
-  EXPECT_NEAR(received_message->voltage, expected_message.voltage, 1e-6F);
-  EXPECT_NEAR(received_message->percentage, expected_message.percentage, 1e-6F);
+  EXPECT_NEAR(received_message->voltage, 48.5F, 1e-6F);
+  EXPECT_NEAR(received_message->percentage, 0.75F, 1e-6F);
 }
 
 TEST_F(RuntimeTest, UserPacketDropsUnsupportedTopics)
 {
   auto options = makeStaticTokenOptions();
-  options.append_parameter_override("access.rules.publish.allow", std::vector<std::string>{"/battery/cmd"});
+  options.append_parameter_override("access.rules.publish.allow", std::vector<std::string>{kBatteryCommandTopic});
 
   auto harness = makeRuntimeHarness(options);
 
   auto observer = std::make_shared<rclcpp::Node>(nextNodeName("runtime_unsupported_packet_observer"));
   std::vector<float> voltages;
-  [[maybe_unused]] auto subscription = observer->create_subscription<sensor_msgs::msg::BatteryState>(
-    "/battery/cmd", rclcpp::QoS(10), [&voltages](const sensor_msgs::msg::BatteryState & message) {
-      voltages.push_back(message.voltage);
+  const auto subscription = observer->create_subscription<sensor_msgs::msg::BatteryState>(
+    kBatteryCommandTopic, rclcpp::QoS(10), [&voltages](const sensor_msgs::msg::BatteryState & message) {
+      if (message.voltage != kWarmupVoltage) {
+        voltages.push_back(message.voltage);
+      }
     });
 
   rclcpp::executors::SingleThreadedExecutor executor;
   executor.add_node(harness.node);
   executor.add_node(observer);
-  ASSERT_TRUE(waitForTopicType(executor, harness.node, "/battery/cmd", "sensor_msgs/msg/BatteryState"));
+  ASSERT_TRUE(waitForTopicType(executor, harness.node, kBatteryCommandTopic, "sensor_msgs/msg/BatteryState"));
 
-  const auto packet = [](float voltage) {
-    sensor_msgs::msg::BatteryState message;
-    message.voltage = voltage;
-    return nlohmann::json{
-      {"topic", "/battery/cmd"},
-      {"interface_type", "sensor_msgs/msg/BatteryState"},
-      {"message", protocol::cdr::serialize(serializeMessage(message))},
-    }
-      .dump();
-  };
-  test_support::ScopedLogCapture logs;
   auto & room = *harness.fake_room_connection;
-  room.emitUserPacket(packet(10.0F), "ros.topics.publish", "participant-1");
-  room.emitUserPacket(packet(20.0F), "ros.topics.publish", "participant-1");
-  room.emitUserPacket(packet(30.0F), protocol::kPublishRequestTopic, "participant-1");
+  room.emitUserPacket(batteryCommandPacket(kWarmupVoltage), protocol::kPublishRequestTopic, "participant-1");
+  ASSERT_TRUE(waitUntil([&]() { return subscription->get_publisher_count() == 1U; }));
+
+  test_support::ScopedLogCapture logs;
+  room.emitUserPacket(batteryCommandPacket(10.0F), "ros.topics.publish", "participant-1");
+  room.emitUserPacket(batteryCommandPacket(20.0F), "ros.topics.publish", "participant-1");
+  room.emitUserPacket(batteryCommandPacket(30.0F), protocol::kPublishRequestTopic, "participant-1");
   ASSERT_TRUE(spinUntil(executor, [&]() { return !voltages.empty(); }));
   EXPECT_EQ(voltages, std::vector<float>{30.0F});
   EXPECT_EQ(
