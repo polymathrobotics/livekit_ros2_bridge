@@ -22,13 +22,16 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "core/ros_service_caller.hpp"
 #include "gtest/gtest.h"
 #include "protocol/services.hpp"
 #include "rclcpp/executors/single_threaded_executor.hpp"
+#include "rclcpp/node_interfaces/node_base.hpp"
 #include "rclcpp/node_interfaces/node_graph.hpp"
+#include "rclcpp/node_interfaces/node_waitables.hpp"
 #include "rclcpp/serialization.hpp"
 #include "rosidl_runtime_cpp/traits.hpp"
 #include "std_srvs/srv/set_bool.hpp"
@@ -546,6 +549,67 @@ TEST_F(RosServiceCallerTest, CancelForRequesterOnlySettlesMatchingCalls)
   EXPECT_EQ(expectRuntimeErrorMessage(requester_two_overflow_future), "Requester identity service call limit reached.");
 
   caller.shutdown();
+}
+
+TEST_F(RosServiceCallerTest, DisconnectSettlesInflightCallWhileAnotherClientIsBeingCreated)
+{
+  class BlockingNodeBase final : public rclcpp::node_interfaces::NodeBase
+  {
+  public:
+    using NodeBase::get_shared_rcl_node_handle;
+    using NodeBase::NodeBase;
+
+    std::shared_ptr<rcl_node_t> get_shared_rcl_node_handle() override
+    {
+      if (on_create) {
+        std::exchange(on_create, nullptr)();
+      }
+      return NodeBase::get_shared_rcl_node_handle();
+    }
+
+    std::function<void()> on_create;
+  };
+
+  auto base = std::make_shared<BlockingNodeBase>(
+    "ros_service_caller_blocking_client_node",
+    "",
+    rclcpp::contexts::get_global_default_context(),
+    rcl_node_get_default_options(),
+    false,
+    false);
+  RosServiceCaller caller(
+    base,
+    std::make_shared<rclcpp::node_interfaces::NodeGraph>(base.get()),
+    std::make_shared<rclcpp::node_interfaces::NodeWaitables>(base.get()));
+  auto pending = caller.call("requester-1", makeSetBoolRequest("/pending", kStandardRequestTimeoutMs));
+  expectFuturePending(pending);
+
+  std::promise<void> creating;
+  std::promise<void> release;
+  base->on_create = [&creating, resume = release.get_future().share()]() {
+    creating.set_value();
+    EXPECT_EQ(resume.wait_for(kSpinTimeout), std::future_status::ready);
+  };
+  auto sending = std::async(std::launch::async, [&caller]() {
+    return caller.call("requester-2", makeSetBoolRequest("/new_client", kStandardRequestTimeoutMs));
+  });
+  EXPECT_EQ(creating.get_future().wait_for(kShutdownCoordinationTimeout), std::future_status::ready);
+  auto disconnect = std::async(std::launch::async, [&caller]() {
+    caller.cancelForRequester("requester-1");
+    caller.cancelForRequester("requester-2");
+  });
+  const auto disconnected = disconnect.wait_for(kShutdownCoordinationTimeout);
+  const auto settled = pending.wait_for(std::chrono::milliseconds(0));
+  release.set_value();
+  disconnect.get();
+  EXPECT_EQ(disconnected, std::future_status::ready);
+  ASSERT_EQ(settled, std::future_status::ready);
+  EXPECT_EQ(expectRuntimeErrorMessage(pending), "Requester identity disconnected.");
+  auto interrupted = sending.get();
+  ASSERT_EQ(interrupted.wait_for(std::chrono::milliseconds(0)), std::future_status::ready);
+  EXPECT_EQ(expectRuntimeErrorMessage(interrupted), "Requester identity disconnected.");
+  auto retry = caller.call("requester-2", makeSetBoolRequest("/new_client", kStandardRequestTimeoutMs));
+  expectFuturePending(retry);
 }
 
 TEST_F(RosServiceCallerTest, DisconnectDuringTypeLookupPreventsDispatch)
