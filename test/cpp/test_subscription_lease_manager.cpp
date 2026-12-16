@@ -57,6 +57,7 @@ const test_support::ScopedLiveKitInit kLiveKitInit;
 constexpr auto kShortHeartbeatLeaseDuration = std::chrono::milliseconds(120);
 constexpr auto kLeaseWaitBuffer = std::chrono::milliseconds(40);
 constexpr auto kConcurrencyTimeout = std::chrono::milliseconds(2000);
+constexpr auto kBlockedObservationWindow = std::chrono::milliseconds(200);
 
 std::shared_ptr<livekit::LocalDataTrack> makeSyntheticDataTrack()
 {
@@ -686,7 +687,7 @@ TEST(SubscriptionLeaseManagerTest, ConcurrentHeartbeatsForOneNewTopicCreateOneSu
   ASSERT_TRUE(blocked.waitForEntry());
   DetachedTask bob([node, session, registry, bob_payload]() { registry->handleHeartbeatPayload("bob", bob_payload); });
   ASSERT_TRUE(bob.waitForStart(kConcurrencyTimeout));
-  EXPECT_FALSE(bob.ready());
+  EXPECT_FALSE(bob.waitFor(kBlockedObservationWindow));
 
   blocked.release();
   ASSERT_TRUE(alice.waitFor(kConcurrencyTimeout)) << "Alice heartbeat did not return";
@@ -780,7 +781,7 @@ TEST(SubscriptionLeaseManagerTest, PruneDestroysOutsideLockAndBlocksOnlySameKeyR
   DetachedTask recreate_task(
     [node, session, registry, recreate_payload]() { registry->handleHeartbeatPayload("alice", recreate_payload); });
   ASSERT_TRUE(recreate_task.waitForStart(kConcurrencyTimeout));
-  EXPECT_FALSE(recreate_task.ready());
+  EXPECT_FALSE(recreate_task.waitFor(kBlockedObservationWindow));
 
   release.set_value();
   ASSERT_TRUE(prune_task.waitFor(kConcurrencyTimeout)) << "Prune did not return";
@@ -1328,8 +1329,20 @@ TEST(SubscriptionLeaseManagerTest, ShutdownRefusesConcurrentCallsAndWaitsForActi
   executor.add_node(node);
   auto publisher = advertiseTopic<sensor_msgs::msg::BatteryState>(executor, node, topic);
 
-  BlockFirstPublication blocked(*session);
   auto registry = makeSharedLeaseManager(*node, *session);
+  const std::string cached_topic = "/battery/shutdown_cached";
+  auto cached = node->create_publisher<sensor_msgs::msg::BatteryState>(cached_topic, rclcpp::QoS(1).transient_local());
+  ASSERT_TRUE(waitForTopic<sensor_msgs::msg::BatteryState>(executor, node, cached_topic));
+  sendHeartbeat(*registry, *session->state, "bob", makeHeartbeat({makeTopicDemand(cached_topic)}));
+  ASSERT_TRUE(publishUntil(
+    executor, cached, makeBatteryState(), [&]() { return !session->state->pushed_data_track_frames.empty(); }));
+  const auto echo = [node, session, registry, cached_topic]() {
+    return registry->dispatchEchoOnce(SubscriptionTargetKind::Topic, cached_topic, "bob");
+  };
+  ASSERT_EQ(echo(), EchoOnceResult::Sent);
+  session->state->published_data_calls.clear();
+
+  BlockFirstPublication blocked(*session);
   const auto creator_payload = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand(topic, 0)}));
   DetachedTask creator(
     [node, session, registry, creator_payload]() { registry->handleHeartbeatPayload("alice", creator_payload); });
@@ -1337,27 +1350,26 @@ TEST(SubscriptionLeaseManagerTest, ShutdownRefusesConcurrentCallsAndWaitsForActi
 
   DetachedTask first_shutdown([node, session, registry]() { registry->shutdown(); });
 
-  const auto probe_payload =
-    heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand("/battery/shutdown_missing_probe", 0)}));
-  ASSERT_TRUE(waitUntil([&]() {
-    session->state->published_data_calls.clear();
-    registry->handleHeartbeatPayload("probe", probe_payload);
-    return session->state->published_data_calls.empty();
-  }))
-    << "Shutdown never started refusing lifecycle calls";
+  ASSERT_TRUE(test_support::finishesWithin(
+    2 * kConcurrencyTimeout,
+    [echo]() {
+      EXPECT_TRUE(waitUntil([&]() { return echo() == EchoOnceResult::None; })) << "Shutdown never refused echo";
+    }))
+    << "Echo blocked during shutdown";
+  session->state->sent_byte_streams.clear();
 
   DetachedTask second_shutdown([node, session, registry]() { registry->shutdown(); });
   ASSERT_TRUE(second_shutdown.waitForStart(kConcurrencyTimeout));
-  DetachedTask other_calls([node, session, registry, topic, creator_payload]() {
+  DetachedTask other_calls([node, session, registry, echo, creator_payload]() {
     registry->handleHeartbeatPayload("bob", creator_payload);
-    EXPECT_EQ(registry->dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "bob"), EchoOnceResult::None);
+    EXPECT_EQ(echo(), EchoOnceResult::None);
   });
   ASSERT_TRUE(other_calls.waitFor(kConcurrencyTimeout)) << "Calls during shutdown should return immediately";
   other_calls.get();
   EXPECT_TRUE(session->state->published_data_calls.empty());
   EXPECT_TRUE(session->state->sent_byte_streams.empty());
+  EXPECT_FALSE(second_shutdown.waitFor(kBlockedObservationWindow));
   EXPECT_FALSE(first_shutdown.ready());
-  EXPECT_FALSE(second_shutdown.ready());
 
   blocked.release();
   ASSERT_TRUE(creator.waitFor(kConcurrencyTimeout));
@@ -1367,8 +1379,10 @@ TEST(SubscriptionLeaseManagerTest, ShutdownRefusesConcurrentCallsAndWaitsForActi
   first_shutdown.get();
   second_shutdown.get();
 
-  EXPECT_EQ(session->state->published_data_track_names.size(), 1U);
-  EXPECT_EQ(session->state->unpublished_data_track_names, session->state->published_data_track_names);
+  const auto & published = session->state->published_data_track_names;
+  const auto & unpublished = session->state->unpublished_data_track_names;
+  EXPECT_EQ(published.size(), 2U);
+  EXPECT_TRUE(std::is_permutation(published.begin(), published.end(), unpublished.begin(), unpublished.end()));
 }
 
 TEST(SubscriptionLeaseManagerTest, ShutdownAllowsFreshManagerToRecreateSameDataTrack)
