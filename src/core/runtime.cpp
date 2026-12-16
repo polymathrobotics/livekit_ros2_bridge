@@ -107,8 +107,8 @@ Runtime::Runtime(Runtime::NodeInterfaces interfaces, std::unique_ptr<RoomConnect
 , watchdog_(config_.watchdog, logger_)
 {
   subscription_lease_manager_.startPruneTimer(
-    interfaces.get_node_base_interface(), interfaces.get_node_timers_interface(), [this](std::function<void()> work) {
-      (void)callback_gate_.run(std::move(work));
+    interfaces.get_node_base_interface(), interfaces.get_node_timers_interface(), [this]() {
+      (void)callback_gate_.run([this]() { subscription_lease_manager_.pruneExpiredLeases(); });
     });
 
   // Created only when a sink is configured, so an unconfigured bridge ignores track events.
@@ -144,9 +144,9 @@ Runtime::~Runtime()
   rpc_router_.beginShutdown();
   diagnostics_timer_.reset();
   watchdog_.stop();
+  callback_gate_.waitForIdle();
   ros_service_caller_.shutdown();
   rpc_router_.waitForHandlers();
-  callback_gate_.waitForIdle();
   subscription_lease_manager_.shutdown();
   ros_topic_publisher_.shutdown();
   // Destroy the audio output manager before the room stops: it flips every
@@ -154,6 +154,21 @@ Runtime::~Runtime()
   // this Runtime.
   audio_output_manager_.reset();
   room_connection_->stop();
+}
+
+template <typename Callback>
+void Runtime::runGuardedCallback(EventThrottle & throttle, const char * event_name, Callback && callback)
+{
+  try {
+    callback();
+  } catch (...) {
+    const std::size_t pending = throttle.record();
+    if (pending == 0U) {
+      return;
+    }
+
+    LogEvent(logger_, event_name).fieldException("error", std::current_exception()).field("count", pending).error();
+  }
 }
 
 RoomEventCallbacks Runtime::makeRoomCallbacks()
@@ -164,36 +179,21 @@ RoomEventCallbacks Runtime::makeRoomCallbacks()
   };
   callbacks.on_user_packet_received = [this](const livekit::UserDataPacketEvent & event) {
     (void)callback_gate_.run([this, &event]() {
-      try {
+      runGuardedCallback(packet_handler_failed_throttle_, "livekit_packet_handler_failed", [this, &event]() {
         onUserPacketReceived(event);
-      } catch (...) {
-        const std::size_t pending = packet_handler_failed_throttle_.record();
-        if (pending > 0U) {
-          LogEvent(logger_, "livekit_packet_handler_failed")
-            .fieldException("error", std::current_exception())
-            .field("count", pending)
-            .error();
-        }
-      }
+      });
     });
   };
   callbacks.on_participant_disconnected = [this](const livekit::ParticipantDisconnectedEvent & event) {
     (void)callback_gate_.run([this, &event]() {
-      try {
-        if (audio_output_manager_ != nullptr) {
-          audio_output_manager_->onParticipantDisconnected(event);
-        }
-        const std::string identity = event.participant->identity();
-        ros_service_caller_.cancelForRequester(identity);
-      } catch (...) {
-        const std::size_t pending = participant_disconnected_failed_throttle_.record();
-        if (pending > 0U) {
-          LogEvent(logger_, "livekit_participant_disconnected_failed")
-            .fieldException("error", std::current_exception())
-            .field("count", pending)
-            .error();
-        }
-      }
+      runGuardedCallback(
+        participant_disconnected_failed_throttle_, "livekit_participant_disconnected_failed", [this, &event]() {
+          if (audio_output_manager_ != nullptr) {
+            audio_output_manager_->onParticipantDisconnected(event);
+          }
+          const std::string identity = event.participant->identity();
+          ros_service_caller_.cancelForRequester(identity);
+        });
     });
   };
 

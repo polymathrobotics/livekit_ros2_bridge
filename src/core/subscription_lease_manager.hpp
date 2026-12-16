@@ -65,7 +65,6 @@ class SubscriptionLeaseManager final
 
 public:
   using Clock = std::chrono::steady_clock;
-  using WorkRunner = std::function<void(std::function<void()> work)>;
 
   SubscriptionLeaseManager(
     rclcpp::node_interfaces::NodeParametersInterface::SharedPtr parameters,
@@ -79,11 +78,11 @@ public:
     Clock::duration heartbeat_lease_duration = std::chrono::seconds(45));
   ~SubscriptionLeaseManager();
 
-  // Creates the prune timer and invokes run_work to run lease expiry.
+  // Creates the prune timer and invokes run_prune on each tick.
   void startPruneTimer(
     rclcpp::node_interfaces::NodeBaseInterface::SharedPtr base,
     rclcpp::node_interfaces::NodeTimersInterface::SharedPtr timers,
-    WorkRunner run_work);
+    std::function<void()> run_prune);
   void handleHeartbeatPayload(const std::string & requester_identity, const std::vector<std::uint8_t> & payload);
   void pruneExpiredLeases();
   void shutdown();
@@ -174,7 +173,7 @@ private:
   mutable std::mutex mutex_;
   std::condition_variable state_changed_;
   std::condition_variable shutdown_changed_;
-  bool is_shutdown_ = false;
+  // Admitted calls refuse while shutdown_started_ && !shutdown_complete_, then drain.
   bool shutdown_started_ = false;
   bool shutdown_complete_ = false;
   std::size_t active_calls_ = 0U;

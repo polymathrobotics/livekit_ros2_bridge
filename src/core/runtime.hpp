@@ -78,6 +78,8 @@ private:
   void onConnectionStateChanged(livekit::ConnectionState state);
   void publishDiagnostics();
   RoomEventCallbacks makeRoomCallbacks();
+  template <typename Callback>
+  void runGuardedCallback(EventThrottle & throttle, const char * event_name, Callback && callback);
 
   static constexpr auto kLogThrottle = std::chrono::seconds(5);
 
