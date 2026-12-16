@@ -20,6 +20,7 @@
 #include <string>
 #include <vector>
 
+#include "core/lease_deadline.hpp"
 #include "protocol/subscriptions.hpp"
 #include "rclcpp/node_interfaces/node_graph_interface.hpp"
 #include "rclcpp/node_interfaces/node_topics_interface.hpp"
@@ -50,7 +51,8 @@ public:
     rclcpp::node_interfaces::NodeTopicsInterface::SharedPtr topics,
     rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
     RoomConnection & room_connection,
-    const SubscriptionQosConfig * qos_config);
+    const SubscriptionQosConfig * qos_config,
+    std::shared_ptr<const LeaseDeadline> deadline = nullptr);
 
   ~DataTrackPublisher();
 
@@ -72,7 +74,7 @@ public:
   SubscriptionQos qos() const;
 
   // Returns the cached last message for transient_local topics, or nullopt if the topic is volatile,
-  // not yet subscribed, or no message has arrived yet.
+  // not yet subscribed, the lease expired, or no message has arrived yet.
   std::optional<CachedMessage> cachedMessage() const;
 
 private:
@@ -82,6 +84,7 @@ private:
   rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph_;
   RoomConnection & room_connection_;
   const SubscriptionQosConfig * qos_config_;
+  std::shared_ptr<const LeaseDeadline> deadline_;
 
   std::string ros_topic_;
   std::string interface_type_;

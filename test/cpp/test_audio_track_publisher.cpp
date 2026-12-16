@@ -22,10 +22,12 @@
 #include <vector>
 
 #include "audio/track_publisher.hpp"
+#include "core/lease_deadline.hpp"
 #include "gtest/gtest.h"
 #include "livekit/audio_frame.h"
 #include "support/fake_room_connection.hpp"
 #include "support/ros_test_support.hpp"
+#include "support/scoped_log_capture.hpp"
 
 namespace livekit_ros2_bridge::audio
 {
@@ -64,6 +66,43 @@ TEST(AudioTrackPublisherTest, FirstFramePublishesAndDestructionUnpublishes)
       "publish_audio_track:lkros.audio.other.lifecycle",
       "unpublish_audio_track:lkros.audio.other.lifecycle",
     }));
+}
+
+TEST(AudioTrackPublisherTest, ExpiryDuringPublishDropsTheFirstAndSubsequentFrames)
+{
+  test_support::ScopedLogCapture logs;
+  FakeRoomConnection connection;
+  LeaseDeadline::TimePoint now{};
+  const auto expiry = now + std::chrono::seconds(1);
+  auto deadline = std::make_shared<LeaseDeadline>(expiry, [&]() { return now; });
+  connection.state->publish_audio_track_hook = [&](const std::string &) { now = expiry; };
+  TrackPublisher publisher(
+    connection,
+    makeSpec("other_audio:lease", "lkros.audio.other.lease"),
+    TrackPublisher::kDefaultPublishRetryInterval,
+    deadline);
+
+  publisher.capture(makeFrame());
+  publisher.capture(makeFrame());
+
+  EXPECT_EQ(connection.state->published_audio_track_names.size(), 1U);
+  EXPECT_EQ(logs.countLines({"audio_stream_frame_captured"}), 0U);
+}
+
+TEST(AudioTrackPublisherTest, ExpiredLeasePreventsFirstPublish)
+{
+  FakeRoomConnection connection;
+  LeaseDeadline::TimePoint now{};
+  auto deadline = std::make_shared<LeaseDeadline>(now + std::chrono::seconds(1), [&]() { return now; });
+  TrackPublisher publisher(
+    connection,
+    makeSpec("other_audio:lease", "lkros.audio.other.lease"),
+    TrackPublisher::kDefaultPublishRetryInterval,
+    deadline);
+
+  now += std::chrono::seconds(1);
+  publisher.capture(makeFrame());
+  EXPECT_TRUE(connection.state->published_audio_track_names.empty());
 }
 
 TEST(AudioTrackPublisherTest, PublishOptionsFlowThroughToRoomConnection)

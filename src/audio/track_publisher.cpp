@@ -56,9 +56,13 @@ void tryUnpublish(RoomConnection & connection, const std::shared_ptr<livekit::Lo
 }  // namespace
 
 std::shared_ptr<TrackPublisher> TrackPublisher::create(
-  RoomConnection & connection, StreamSpec spec, std::chrono::milliseconds publish_retry_interval)
+  RoomConnection & connection,
+  StreamSpec spec,
+  std::chrono::milliseconds publish_retry_interval,
+  std::shared_ptr<const LeaseDeadline> deadline)
 {
-  auto publisher = std::make_shared<TrackPublisher>(connection, std::move(spec), publish_retry_interval);
+  auto publisher =
+    std::make_shared<TrackPublisher>(connection, std::move(spec), publish_retry_interval, std::move(deadline));
   auto stream = std::make_unique<GStreamerStream>(publisher->spec_, *publisher);
   stream->start();
   publisher->gstreamer_stream_ = std::move(stream);
@@ -66,9 +70,13 @@ std::shared_ptr<TrackPublisher> TrackPublisher::create(
 }
 
 TrackPublisher::TrackPublisher(
-  RoomConnection & connection, StreamSpec spec, std::chrono::milliseconds publish_retry_interval)
+  RoomConnection & connection,
+  StreamSpec spec,
+  std::chrono::milliseconds publish_retry_interval,
+  std::shared_ptr<const LeaseDeadline> deadline)
 : connection_(connection)
 , spec_(std::move(spec))
+, deadline_(std::move(deadline))
 , publish_retry_interval_(publish_retry_interval)
 {}
 
@@ -92,7 +100,7 @@ PipelineCallbacks TrackPublisher::makePipelineCallbacks(
 void TrackPublisher::capture(const livekit::AudioFrame & frame)
 {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (closed_) {
+  if (closed_ || leaseExpired(deadline_)) {
     return;
   }
 
@@ -124,6 +132,11 @@ void TrackPublisher::capture(const livekit::AudioFrame & frame)
     } catch (const std::exception & exc) {
       next_publish_attempt_ = now + publish_retry_interval_;
       logTransientFailure("audio_stream_publish_failed_retry", exc.what());
+      return;
+    }
+
+    // Publishing may have blocked past the last lease.
+    if (leaseExpired(deadline_)) {
       return;
     }
   }

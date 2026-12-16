@@ -68,8 +68,14 @@ public:
   class State final
   {
   public:
-    State(std::string ros_topic, std::string track_name, int interval_ms, RoomConnection & room_connection)
+    State(
+      std::string ros_topic,
+      std::string track_name,
+      int interval_ms,
+      RoomConnection & room_connection,
+      std::shared_ptr<const LeaseDeadline> deadline)
     : room_connection_(room_connection)
+    , deadline_(std::move(deadline))
     , ros_topic_(std::move(ros_topic))
     , track_name_(std::move(track_name))
     , track_(room_connection_.publishDataTrack(track_name_))
@@ -108,7 +114,7 @@ public:
     std::shared_ptr<const std::vector<std::uint8_t>> cachedCdr() const
     {
       std::lock_guard<std::mutex> lock(state_mutex_);
-      return cached_cdr_;
+      return leaseExpired(deadline_) ? nullptr : cached_cdr_;
     }
 
     void push(const rclcpp::SerializedMessage & message)
@@ -117,11 +123,18 @@ public:
 
       {
         std::lock_guard<std::mutex> lock(state_mutex_);
+        if (leaseExpired(deadline_)) {
+          return;
+        }
 
         if (is_transient_local_) {
           // Build the buffer once and share it immutably; echo-once reads and the byte-stream
           // send then alias this buffer instead of deep-copying the (possibly large) CDR.
-          cached_cdr_ = std::make_shared<const std::vector<std::uint8_t>>(cdr.buffer, cdr.buffer + message.size());
+          auto cached = std::make_shared<const std::vector<std::uint8_t>>(cdr.buffer, cdr.buffer + message.size());
+          if (leaseExpired(deadline_)) {
+            return;
+          }
+          cached_cdr_ = std::move(cached);
         }
 
         if (interval_ms_ != 0) {
@@ -136,8 +149,11 @@ public:
         }
       }
 
-      const auto result = room_connection_.tryPushDataTrack(
-        track_, livekit::DataTrackFrame{std::vector<std::uint8_t>(cdr.buffer, cdr.buffer + message.size())});
+      const livekit::DataTrackFrame frame{std::vector<std::uint8_t>(cdr.buffer, cdr.buffer + message.size())};
+      if (leaseExpired(deadline_)) {
+        return;
+      }
+      const auto result = room_connection_.tryPushDataTrack(track_, frame);
       if (result) {
         return;
       }
@@ -173,6 +189,7 @@ public:
 
   private:
     RoomConnection & room_connection_;
+    std::shared_ptr<const LeaseDeadline> deadline_;
     std::string ros_topic_;
     std::string track_name_;
     std::shared_ptr<livekit::LocalDataTrack> track_;
@@ -195,14 +212,15 @@ public:
     rclcpp::node_interfaces::NodeTopicsInterface::SharedPtr topics,
     rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
     RoomConnection & room_connection,
-    const SubscriptionQosConfig * qos_config)
+    const SubscriptionQosConfig * qos_config,
+    std::shared_ptr<const LeaseDeadline> deadline)
   : topics_(std::move(topics))
   , graph_(std::move(graph))
   , qos_config_(qos_config)
   , ros_topic_(std::move(ros_topic))
   , interface_type_(std::move(interface_type))
   , track_name_(std::move(track_name))
-  , state_(std::make_shared<State>(ros_topic_, track_name_, interval_ms, room_connection))
+  , state_(std::make_shared<State>(ros_topic_, track_name_, interval_ms, room_connection, std::move(deadline)))
   {
     try {
       subscribe();
@@ -299,11 +317,13 @@ DataTrackPublisher::DataTrackPublisher(
   rclcpp::node_interfaces::NodeTopicsInterface::SharedPtr topics,
   rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
   RoomConnection & room_connection,
-  const SubscriptionQosConfig * qos_config)
+  const SubscriptionQosConfig * qos_config,
+  std::shared_ptr<const LeaseDeadline> deadline)
 : topics_(std::move(topics))
 , graph_(std::move(graph))
 , room_connection_(room_connection)
 , qos_config_(qos_config)
+, deadline_(std::move(deadline))
 , ros_topic_(std::move(ros_topic))
 , interface_type_(std::move(interface_type))
 , track_name_(makeTrackName(ros_topic_))
@@ -313,13 +333,21 @@ DataTrackPublisher::~DataTrackPublisher() = default;
 
 void DataTrackPublisher::publish()
 {
-  if (publication_ != nullptr) {
+  if (publication_ != nullptr || leaseExpired(deadline_)) {
     return;
   }
 
   try {
     publication_ = std::make_unique<Publication>(
-      ros_topic_, interface_type_, track_name_, interval_ms_, topics_, graph_, room_connection_, qos_config_);
+      ros_topic_,
+      interface_type_,
+      track_name_,
+      interval_ms_,
+      topics_,
+      graph_,
+      room_connection_,
+      qos_config_,
+      deadline_);
   } catch (...) {
     // Publish failures are logged at their owning boundary; later publish() calls retry.
   }

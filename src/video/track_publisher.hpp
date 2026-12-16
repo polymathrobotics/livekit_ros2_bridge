@@ -23,6 +23,7 @@
 #include <optional>
 #include <string>
 
+#include "core/lease_deadline.hpp"
 #include "core/room_connection.hpp"
 #include "core/subscription_qos.hpp"
 #include "livekit/encoded_video_source.h"
@@ -78,7 +79,8 @@ public:
       rclcpp::node_interfaces::NodeGraphInterface> node_interfaces,
     RoomConnection & connection,
     StreamSpec spec,
-    const SubscriptionQosConfig * qos_config);
+    const SubscriptionQosConfig * qos_config,
+    std::shared_ptr<const LeaseDeadline> deadline = nullptr);
 
   // The seam for tests: a real source can't be driven without a room.
   using EncodedFeedbackReader =
@@ -92,7 +94,8 @@ public:
     RoomConnection & connection,
     StreamSpec spec,
     EncodedFeedbackReader read_encoded_feedback = nullptr,
-    NowProvider now_provider = nullptr);
+    NowProvider now_provider = nullptr,
+    std::shared_ptr<const LeaseDeadline> deadline = nullptr);
 
   ~TrackPublisher();
 
@@ -160,6 +163,7 @@ private:
 
   RoomConnection & connection_;
   StreamSpec spec_;
+  std::shared_ptr<const LeaseDeadline> deadline_;
   EncodedFeedbackReader read_encoded_feedback_;
   NowProvider now_provider_;
   // Doubles after each stall restart and persists across them; a sent keyframe resets it.

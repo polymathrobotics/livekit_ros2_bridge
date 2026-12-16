@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/lease_deadline.hpp"
 #include "gtest/gtest.h"
 #include "livekit/encoded_video_source.h"
 #include "livekit/video_frame.h"
@@ -161,6 +162,54 @@ TEST(TrackPublisherTest, RepublishesOnSizeChangeAndUnpublishesOnDestruction)
       "publish_video_track:lkros.video.camera.lifecycle",
       "unpublish_video_track:lkros.video.camera.lifecycle",
     }));
+}
+
+TEST(TrackPublisherTest, ExpiryDuringPublishDropsRawFrameAndPreventsRepublish)
+{
+  test_support::ScopedLogCapture logs;
+  FakeRoomConnection connection;
+  FakeClock clock;
+  auto deadline = std::make_shared<LeaseDeadline>(clock.now + kOneMillisecond, clock.provider());
+  connection.state->publish_video_track_hook = [&](const std::string &) { clock.advance(kOneMillisecond); };
+  TrackPublisher publisher(
+    connection, makeSpec("stream:lease", "lkros.video.camera.lease"), nullptr, clock.provider(), deadline);
+
+  publisher.capture(makeFrame(2, 2), 1000);
+  publisher.capture(makeFrame(4, 4), 2000);
+
+  EXPECT_EQ(connection.state->publishedVideoTrackCount(), 1U);
+  EXPECT_EQ(logs.countLines({"video_stream_frame_captured"}), 0U);
+}
+
+TEST(TrackPublisherTest, ExpiryDuringPublishDropsEncodedFrameWithoutRequestingAnotherKeyFrame)
+{
+  FakeRoomConnection connection;
+  FakeClock clock;
+  auto deadline = std::make_shared<LeaseDeadline>(clock.now + kOneMillisecond, clock.provider());
+  connection.state->publish_video_track_hook = [&](const std::string &) { clock.advance(kOneMillisecond); };
+  TrackPublisher publisher(
+    connection, makePassthroughSpec("stream:lease", "lkros.video.lease"), nullptr, clock.provider(), deadline);
+
+  EXPECT_FALSE(publisher.captureEncoded(makeEncodedFrame(true, 64, 48), []() { ADD_FAILURE(); }));
+  EXPECT_EQ(connection.state->publishedVideoTrackCount(), 1U);
+}
+
+TEST(TrackPublisherTest, EncodedFramesContinueThroughRenewalAndStopAtExpiry)
+{
+  FakeRoomConnection connection;
+  FakeClock clock;
+  auto deadline = std::make_shared<LeaseDeadline>(clock.now + kOneMillisecond, clock.provider());
+  TrackPublisher publisher(
+    connection, makePassthroughSpec("stream:lease", "lkros.video.lease"), nullptr, clock.provider(), deadline);
+  const auto unexpected_request = []() { ADD_FAILURE(); };
+
+  ASSERT_TRUE(publisher.captureEncoded(makeEncodedFrame(true, 64, 48), unexpected_request));
+  deadline->set(clock.now + 2 * kOneMillisecond);
+  clock.advance(kOneMillisecond);
+  EXPECT_TRUE(publisher.captureEncoded(makeEncodedFrame(false, 64, 48), unexpected_request));
+  clock.advance(kOneMillisecond);
+  EXPECT_FALSE(publisher.captureEncoded(makeEncodedFrame(false, 64, 48), unexpected_request));
+  EXPECT_FALSE(publisher.captureEncoded(makeEncodedFrame(true, 64, 48), unexpected_request));
 }
 
 TEST(TrackPublisherTest, EnablesUserTimestampFrameMetadataForPublishedVideo)

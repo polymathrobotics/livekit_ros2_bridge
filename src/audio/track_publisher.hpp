@@ -22,6 +22,7 @@
 #include <string>
 
 #include "audio/stream_spec.hpp"
+#include "core/lease_deadline.hpp"
 #include "core/room_connection.hpp"
 #include "livekit/audio_frame.h"
 #include "livekit/audio_source.h"
@@ -42,13 +43,15 @@ public:
   static std::shared_ptr<TrackPublisher> create(
     RoomConnection & connection,
     StreamSpec spec,
-    std::chrono::milliseconds publish_retry_interval = kDefaultPublishRetryInterval);
+    std::chrono::milliseconds publish_retry_interval = kDefaultPublishRetryInterval,
+    std::shared_ptr<const LeaseDeadline> deadline = nullptr);
 
   // Does not start a GStreamer input stream.
   TrackPublisher(
     RoomConnection & connection,
     StreamSpec spec,
-    std::chrono::milliseconds publish_retry_interval = kDefaultPublishRetryInterval);
+    std::chrono::milliseconds publish_retry_interval = kDefaultPublishRetryInterval,
+    std::shared_ptr<const LeaseDeadline> deadline = nullptr);
 
   ~TrackPublisher();
 
@@ -87,6 +90,7 @@ private:
 
   RoomConnection & connection_;
   StreamSpec spec_;
+  std::shared_ptr<const LeaseDeadline> deadline_;
 
   // Guards stream handles, publication state, and late callbacks racing with close().
   mutable std::mutex mutex_;

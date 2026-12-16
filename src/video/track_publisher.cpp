@@ -147,9 +147,10 @@ std::shared_ptr<TrackPublisher> TrackPublisher::create(
     rclcpp::node_interfaces::NodeGraphInterface> node_interfaces,
   RoomConnection & connection,
   StreamSpec spec,
-  const SubscriptionQosConfig * qos_config)
+  const SubscriptionQosConfig * qos_config,
+  std::shared_ptr<const LeaseDeadline> deadline)
 {
-  auto publisher = std::make_shared<TrackPublisher>(connection, std::move(spec));
+  auto publisher = std::make_shared<TrackPublisher>(connection, std::move(spec), nullptr, nullptr, std::move(deadline));
   if (std::holds_alternative<OtherInput>(publisher->spec_.input)) {
     auto stream = std::make_unique<GStreamerStream>(publisher->spec_, *publisher);
     stream->start();
@@ -164,9 +165,14 @@ std::shared_ptr<TrackPublisher> TrackPublisher::create(
 }
 
 TrackPublisher::TrackPublisher(
-  RoomConnection & connection, StreamSpec spec, EncodedFeedbackReader read_encoded_feedback, NowProvider now_provider)
+  RoomConnection & connection,
+  StreamSpec spec,
+  EncodedFeedbackReader read_encoded_feedback,
+  NowProvider now_provider,
+  std::shared_ptr<const LeaseDeadline> deadline)
 : connection_(connection)
 , spec_(std::move(spec))
+, deadline_(std::move(deadline))
 , read_encoded_feedback_(std::move(read_encoded_feedback))
 , now_provider_(std::move(now_provider))
 {
@@ -218,7 +224,7 @@ PipelineCallbacks TrackPublisher::makeEncodedPipelineCallbacks(
 void TrackPublisher::capture(const livekit::VideoFrame & frame, std::int64_t timestamp_us)
 {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (closed_) {
+  if (closed_ || leaseExpired(deadline_)) {
     return;
   }
 
@@ -230,6 +236,9 @@ void TrackPublisher::capture(const livekit::VideoFrame & frame, std::int64_t tim
     tryUnpublish(connection_, track_);
     track_.reset();
     source_.reset();
+    if (leaseExpired(deadline_)) {
+      return;
+    }
     auto source = std::make_shared<livekit::VideoSource>(width, height);
     auto track =
       connection_.publishVideoTrack(spec_.track_name, source, publishOptionsWithFrameMetadata(spec_.publish_options));
@@ -244,6 +253,11 @@ void TrackPublisher::capture(const livekit::VideoFrame & frame, std::int64_t tim
         .field("width", width)
         .field("height", height)
         .info();
+    }
+
+    // Publishing may have blocked past the last lease.
+    if (leaseExpired(deadline_)) {
+      return;
     }
   }
 
@@ -267,7 +281,7 @@ bool TrackPublisher::captureEncoded(
   bool key_frame_needed = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (closed_) {
+    if (closed_ || leaseExpired(deadline_)) {
       return false;
     }
     // A track keeps the codec it was published with, and LiveKit rejects every frame in another one.
@@ -287,7 +301,7 @@ bool TrackPublisher::captureEncoded(
   }
   // Never call into GStreamer while holding mutex_: the request travels upstream
   // through user-supplied source elements, which may block on their own locks.
-  if (key_frame_needed) {
+  if (key_frame_needed && !leaseExpired(deadline_)) {
     request_key_frame();
   }
   return sent;
@@ -329,7 +343,7 @@ bool TrackPublisher::captureEncodedLocked(EncodedVideoFrame encoded, bool discon
       .fieldQuoted("hint", missingParameterSetsHint(encoded.codec))
       .warn();
   }
-  if (!sendEncodedFrameLocked(frame)) {
+  if (leaseExpired(deadline_) || !sendEncodedFrameLocked(frame)) {
     return false;
   }
 

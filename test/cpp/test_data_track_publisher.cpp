@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "core/data_track_publisher.hpp"
+#include "core/lease_deadline.hpp"
 #include "gtest/gtest.h"
 #include "rosidl_runtime_cpp/traits.hpp"
 #include "sensor_msgs/msg/battery_state.hpp"
@@ -63,7 +64,10 @@ const char * batteryStateInterfaceType()
 }
 
 std::shared_ptr<DataTrackPublisher> createDataTrackPublisher(
-  rclcpp::Node & node, FakeRoomConnection & room_connection, const std::string & ros_topic)
+  rclcpp::Node & node,
+  FakeRoomConnection & room_connection,
+  const std::string & ros_topic,
+  std::shared_ptr<const LeaseDeadline> deadline = nullptr)
 {
   return std::make_shared<DataTrackPublisher>(
     ros_topic,
@@ -71,7 +75,8 @@ std::shared_ptr<DataTrackPublisher> createDataTrackPublisher(
     node.get_node_topics_interface(),
     node.get_node_graph_interface(),
     room_connection,
-    nullptr);
+    nullptr,
+    std::move(deadline));
 }
 
 template <typename PublisherT, typename MessageT>
@@ -429,6 +434,51 @@ TEST(DataTrackPublisherTest, CachedMessagePopulatedForTransientLocalTopic)
   EXPECT_EQ(snapshot->name, topic);
   ASSERT_NE(snapshot->cdr, nullptr);
   EXPECT_FALSE(snapshot->cdr->empty());
+}
+
+TEST(DataTrackPublisherTest, RenewalExtendsForwardingAndExpiryStopsBothDeliveryAndCachingBeforeTeardown)
+{
+  ScopedRclcppInit init;
+  auto node = std::make_shared<rclcpp::Node>("data_track_publisher_lease_test");
+  FakeRoomConnection connection;
+  const std::string topic = "/battery/lease";
+  auto publisher = node->create_publisher<sensor_msgs::msg::BatteryState>(topic, rclcpp::QoS(1).transient_local());
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node);
+  ASSERT_TRUE(waitForTopicType(executor, node, topic, batteryStateInterfaceType()));
+
+  const auto interval = std::chrono::seconds(1);
+  LeaseDeadline::TimePoint now{};
+  bool checked_deadline = false;
+  auto deadline = std::make_shared<LeaseDeadline>(now + interval, [&]() {
+    checked_deadline = true;
+    return now;
+  });
+  auto track = createDataTrackPublisher(*node, connection, topic, deadline);
+  track->publish();
+  auto message = makeBatteryState();
+  ASSERT_TRUE(publishUntilFrameCount(executor, publisher, message, connection, 1U));
+
+  deadline->set(now + 2 * interval);
+  now += interval;
+  message.voltage = 24.0F;
+  ASSERT_TRUE(publishUntilFrameCount(executor, publisher, message, connection, 2U));
+  const auto last_live = track->cachedMessage();
+  ASSERT_TRUE(last_live.has_value());
+
+  now += interval;
+  EXPECT_FALSE(track->cachedMessage().has_value());
+  message.voltage = 12.0F;
+  checked_deadline = false;
+  ASSERT_TRUE(publishUntil(executor, publisher, message, [&]() { return checked_deadline; }));
+  EXPECT_EQ(connection.state->pushed_data_track_frames.size(), 2U);
+  EXPECT_FALSE(track->cachedMessage().has_value());
+
+  // Make the cache visible again solely to check that the expired callback left it untouched.
+  deadline->set(now + interval);
+  const auto cached = track->cachedMessage();
+  ASSERT_TRUE(cached.has_value());
+  EXPECT_EQ(*cached->cdr, *last_live->cdr);
 }
 
 TEST(DataTrackPublisherTest, ThrottledMessageStillUpdatesCacheForTransientLocalTopic)
