@@ -196,22 +196,9 @@ public:
   bool unregisterRpc(const std::string & method) override
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    // LiveKit dispatch reads its method map without synchronizing with unregisterRpcMethod().
+    // The router has closed admission, so leave SDK-owned handlers in place until room teardown.
     rpc_handlers_.erase(method);
-
-    auto participant = lockedLocalParticipant(room_);
-    if (participant == nullptr) {
-      return true;
-    }
-
-    try {
-      participant->unregisterRpcMethod(method);
-    } catch (const std::exception & exc) {
-      LogEvent(kLogger, "rpc_method_unregistration_failed")
-        .field("method", method)
-        .fieldQuoted("error", exc.what())
-        .error();
-      return false;
-    }
     return true;
   }
 
@@ -1084,12 +1071,6 @@ private:
     const auto it = rpc_handlers_.find(method);
     if (participant == nullptr || it == rpc_handlers_.end()) {
       return true;
-    }
-
-    try {
-      participant->unregisterRpcMethod(method);
-    } catch (const std::exception &) {
-      // Re-registering refreshes any SDK-retained callback; absence is harmless.
     }
 
     try {

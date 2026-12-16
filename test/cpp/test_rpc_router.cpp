@@ -454,21 +454,19 @@ TEST_F(RpcRouterTest, RegisterRpcsIsBestEffortAndUnregistersAllEntrypoints)
   caller.shutdown();
 }
 
-TEST_F(RpcRouterTest, BeginShutdownUnregistersAndRejectsNewHandlerCalls)
+TEST_F(RpcRouterTest, SavedHandlerRejectsCallsAfterShutdownAndRouterDestruction)
 {
-  RpcRouterHarness harness;
-  const auto capability_entry = harness.connection.state->rpc_handlers.find(protocol::kCapabilityMethod);
-  ASSERT_NE(capability_entry, harness.connection.state->rpc_handlers.end());
-  const livekit::LocalParticipant::RpcHandler capability_handler = capability_entry->second;
+  std::optional<RpcRouterHarness> harness(std::in_place);
+  const auto capability = harness->connection.state->rpc_handlers.at(protocol::kCapabilityMethod);
+  const auto invoke_saved = [&]() { (void)capability(makeRpcInvocation("", R"({})")); };
 
-  harness.router.beginShutdown();
-  EXPECT_TRUE(harness.connection.state->rpc_handlers.empty());
+  harness->router.beginShutdown();
+  EXPECT_TRUE(harness->connection.state->rpc_handlers.empty());
+  expectRpcError(invoke_saved, protocol::kInternalRpcCode, "Bridge is shutting down.");
 
-  expectRpcError(
-    [&]() { (void)capability_handler(makeRpcInvocation("", R"({})")); },
-    protocol::kInternalRpcCode,
-    "Bridge is shutting down.");
-  harness.router.waitForHandlers();
+  // Reuse the storage so a stale handler cannot accidentally enter a new router's open gate.
+  harness.emplace();
+  expectRpcError(invoke_saved, protocol::kInternalRpcCode, "Bridge is shutting down.");
 }
 
 TEST_F(RpcRouterTest, WaitForHandlersBlocksUntilActiveHandlerCompletes)
@@ -580,7 +578,7 @@ TEST_F(RpcRouterTest, WaitForHandlersBlocksUntilActiveHandlerCompletes)
   handler_task.get();
   wait_task->get();
   executor->cancel();
-  EXPECT_TRUE(executor_task.waitFor(std::chrono::seconds(2))) << "Executor task did not finish within timeout.";
+  ASSERT_TRUE(executor_task.waitFor(std::chrono::seconds(2))) << "Executor task did not finish within timeout.";
   executor_task.get();
 }
 

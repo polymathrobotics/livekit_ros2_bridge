@@ -195,7 +195,13 @@ bool RpcRouter::registerRpcs(RoomConnection & connection)
 bool RpcRouter::registerHandler(RoomConnection & connection, const char * method, HandlerMethod handler)
 {
   return connection.registerRpc(
-    method, [this, handler](const livekit::RpcInvocationData & invocation) { return runHandler(handler, invocation); });
+    method, [this, gate = handler_gate_, handler](const livekit::RpcInvocationData & invocation) {
+      std::optional<std::string> result;
+      if (!gate->run([&]() { result = (this->*handler)(invocation); })) {
+        throw livekit::RpcError(protocol::kInternalRpcCode, "Bridge is shutting down.");
+      }
+      return result;
+    });
 }
 
 void RpcRouter::unregisterRpcs() noexcept
@@ -214,24 +220,14 @@ void RpcRouter::unregisterRpcs() noexcept
 
 void RpcRouter::beginShutdown() noexcept
 {
-  unregisterRpcs();
-  (void)handler_gate_.close();
+  if (handler_gate_->close()) {
+    unregisterRpcs();
+  }
 }
 
 void RpcRouter::waitForHandlers()
 {
-  handler_gate_.waitForIdle();
-}
-
-std::optional<std::string> RpcRouter::runHandler(HandlerMethod handler, const livekit::RpcInvocationData & invocation)
-{
-  std::optional<std::string> result;
-  const bool accepted =
-    handler_gate_.run([this, handler, &invocation, &result]() { result = (this->*handler)(invocation); });
-  if (!accepted) {
-    throw livekit::RpcError(protocol::kInternalRpcCode, "Bridge is shutting down.");
-  }
-  return result;
+  handler_gate_->waitForIdle();
 }
 
 std::optional<std::string> RpcRouter::callService(const livekit::RpcInvocationData & invocation)
