@@ -302,28 +302,31 @@ void Runtime::onUserPacketReceived(const livekit::UserDataPacketEvent & event)
 
 void Runtime::processHeartbeats()
 {
-  using Clock = SubscriptionLeaseManager::Clock;
-  auto next_prune = Clock::now() + kPruneInterval;
+  auto next_prune = now_() + kPruneInterval;
   while (true) {
     std::unique_lock<std::mutex> lock(heartbeat_mutex_);
-    heartbeat_ready_.wait_until(
-      lock, next_prune, [this]() { return stopping_heartbeats_ || !pending_heartbeats_.empty(); });
+    heartbeat_ready_.wait_for(
+      lock, next_prune - now_(), [this]() { return stopping_heartbeats_ || !pending_heartbeats_.empty(); });
     if (stopping_heartbeats_) {
       return;
     }
 
-    const auto now = Clock::now();
+    const auto now = now_();
     if (now >= next_prune) {
       // Pruning must not overtake a timely renewal still waiting behind a slow publication.
-      const auto cutoff = pending_heartbeats_.empty() ? now_() : pending_heartbeats_.front().received_at;
+      const auto cutoff = pending_heartbeats_.empty() ? now : pending_heartbeats_.front().received_at;
       lock.unlock();
       runGuardedCallback(prune_failed_throttle_, "subscription_prune_failed", [this, cutoff]() {
         subscription_lease_manager_.pruneExpiredLeases(cutoff);
       });
-      next_prune = Clock::now() + kPruneInterval;
+      next_prune = now_() + kPruneInterval;
       continue;
     }
 
+    if (pending_heartbeats_.empty()) {
+      // The injected clock can advance more slowly than the wait timer.
+      continue;
+    }
     auto heartbeat = std::move(pending_heartbeats_.front());
     pending_heartbeats_.pop_front();
     lock.unlock();

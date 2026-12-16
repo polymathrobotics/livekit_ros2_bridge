@@ -800,12 +800,13 @@ TEST_F(RuntimeTest, LeaseExpiryAndTimelyRenewalDoNotWaitForUnrelatedPublication)
   };
   ASSERT_EQ(echo("/expired"), "sent");
 
+  // The first renewal is behind a slow target within the same heartbeat.
   seconds = 40;
-  room.emitUserPacket(R"({"subscriptions":[{"kind":"topic","name":"/slow"}]})", protocol::kHeartbeatTopic, "other");
-  ASSERT_EQ(blocked.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
-  seconds = 44;
   room.emitUserPacket(
-    R"({"session_id":"tab","subscriptions":[{"kind":"topic","name":"/renewed"}]})", protocol::kHeartbeatTopic, "");
+    R"({"session_id":"tab","subscriptions":[{"kind":"topic","name":"/slow"},{"kind":"topic","name":"/renewed"}]})",
+    protocol::kHeartbeatTopic,
+    "");
+  ASSERT_EQ(blocked.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
 
   seconds = 45;
   EXPECT_EQ(echo("/expired"), "none");
@@ -824,11 +825,23 @@ TEST_F(RuntimeTest, LeaseExpiryAndTimelyRenewalDoNotWaitForUnrelatedPublication)
   // Resubscribing after a gap must not expose the old cache, even before the next prune.
   room.emitUserPacket(R"({"subscriptions":[{"kind":"topic","name":"/expired"}]})", protocol::kHeartbeatTopic, "viewer");
   EXPECT_EQ(echo("/expired"), "none");
+
+  // The first renewal expires in flight. A second one covers the same track through t=125.
+  seconds = 80;
+  room.emitUserPacket(
+    R"({"session_id":"tab","subscriptions":[{"kind":"topic","name":"/renewed"}]})", protocol::kHeartbeatTopic, "");
+  seconds = 86;
+  EXPECT_EQ(echo("/renewed"), "sent");
   release.set_value();
   released = true;
-  ASSERT_TRUE(room.waitForDataCalls(4));
+  ASSERT_TRUE(room.waitForDataCalls(3));
   EXPECT_EQ(echo("/expired"), "none");
   EXPECT_EQ(echo("/renewed"), "sent");
+
+  harness.runtime.reset();
+  EXPECT_EQ(harness.state->published_data_calls.size(), 3U);
+  const auto & tracks = harness.state->published_data_track_names;
+  EXPECT_EQ(std::count(tracks.begin(), tracks.end(), "lkros.data.renewed"), 1);
 }
 
 TEST_F(RuntimeTest, HeartbeatReturnsBeforeTrackPublicationButShutdownWaitsForIt)
