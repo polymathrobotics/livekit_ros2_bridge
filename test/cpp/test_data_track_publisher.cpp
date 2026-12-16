@@ -764,7 +764,7 @@ TEST_F(DataTrackPublisherAsyncTest, DestroyingAPublishedTrackReturnsWhileTheUnpu
   EXPECT_EQ(unpublish_calls->load(), 1);
 }
 
-TEST_F(DataTrackPublisherAsyncTest, UnpublishRefusedByTheRunnerIsLoggedAndNotRetried)
+TEST_F(DataTrackPublisherAsyncTest, UnpublishRefusedByTheRunnerIsLoggedAndDropped)
 {
   const auto connection = makeConnection(FakeSpawnMode::Inline);
   const std::string topic = "/battery/async_unpublish_refused";

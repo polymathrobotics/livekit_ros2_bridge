@@ -424,8 +424,8 @@ TEST_F(AudioTrackPublisherQueueTest, AFailingCaptureDropsTheFrameLogsItAndKeepsC
   EXPECT_EQ(captured_->markers, (std::vector<int>{1, 2, 3, 4}));
 }
 
-// A frame racing close must not disappear between the queue push and the refused drain post: close
-// waits for the submit, then counts the queued frame it drops.
+// A frame racing close must not disappear between the queue push and the refused drain post: the
+// queued frame it drops is counted. This does not prove close waited on the submit mutex.
 TEST_F(AudioTrackPublisherQueueTest, FrameQueuedWhileCloseRunsIsCountedAsDropped)
 {
   test_support::ScopedLogCapture logs;

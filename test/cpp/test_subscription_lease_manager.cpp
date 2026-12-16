@@ -2021,10 +2021,12 @@ TEST_F(SubscriptionLeaseManagerAsyncTest, StatusPostRacingCloseDoesNotLogADrop)
 {
   // Closing the outbox from runner.run simulates close() racing a post before its worker was closed.
   const auto manager_box = std::make_shared<std::shared_ptr<SubscriptionLeaseManager>>();
+  const auto shutdown_ran = std::make_shared<std::atomic<bool>>(false);
   const auto connection =
-    connect(FakeSpawnMode::Manual, {}, [manager_box]() -> SubscriptionLeaseManager::Clock::time_point {
+    connect(FakeSpawnMode::Manual, {}, [manager_box, shutdown_ran]() -> SubscriptionLeaseManager::Clock::time_point {
       if (*manager_box != nullptr) {
         (*manager_box)->shutdown();
+        shutdown_ran->store(true);
       }
       throw std::runtime_error("simulated runner refusal");
     });
@@ -2034,6 +2036,7 @@ TEST_F(SubscriptionLeaseManagerAsyncTest, StatusPostRacingCloseDoesNotLogADrop)
 
   ASSERT_NO_THROW(manager->handleHeartbeatPayload("alice", unsupportedHeartbeat("alice-session")));
 
+  ASSERT_TRUE(shutdown_ran->load());
   EXPECT_EQ(logs.countLines({"event=status_send_dropped"}), 0U);
   EXPECT_EQ(recorder_->count(), 0U);
 }

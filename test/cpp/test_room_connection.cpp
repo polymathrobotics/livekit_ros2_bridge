@@ -105,7 +105,9 @@ TEST(RoomConnectionDataTrackTest, ReturnedSdkPublishErrorIsLeftForTheCallerToLog
     return DataTrackPublishResult::failure(std::move(error));
   });
 
-  EXPECT_FALSE(result);
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error().code, livekit::PublishDataTrackErrorCode::DISCONNECTED);
+  EXPECT_EQ(result.error().message, "not connected");
   EXPECT_EQ(logs.countLines({"event=data_track_publish_failed"}), 0U);
 }
 
