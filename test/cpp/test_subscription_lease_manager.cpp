@@ -535,35 +535,40 @@ TEST_F(SubscriptionLeaseManagerHeartbeatTest, QueuedRenewalPreservesTrackAcrossS
 
   for (bool retry : {false, true}) {
     SCOPED_TRACE(retry ? "retry" : "creation");
-    FakeRoomConnection session;
-    const auto received = Clock::now();
-    auto now = received;
-    auto manager = makeLeaseManager(*node_, session, now);
-    if (retry) {
-      session.state->publish_data_track_handler = [](const std::string &) { return nullptr; };
-      sendHeartbeat(manager, *session.state, "alice", alice, received);
-    }
+    ASSERT_TRUE(test_support::finishesWithin(
+      kConcurrencyTimeout,
+      [node = node_, alice, bob, retry]() {
+        FakeRoomConnection session;
+        const auto received = Clock::now();
+        auto now = received;
+        auto manager = makeLeaseManager(*node, session, now);
+        if (retry) {
+          session.state->publish_data_track_handler = [](const std::string &) { return nullptr; };
+          sendHeartbeat(manager, *session.state, "alice", alice, received);
+        }
 
-    std::optional<SubscriptionLeaseManager::Heartbeat> queued;
-    session.state->publish_data_track_handler = [&](const std::string &) {
-      now = received + std::chrono::seconds(40);
-      queued = manager.admitHeartbeat("bob", bob, now);
-      now = received + std::chrono::seconds(46);
-      return session.makeSyntheticDataTrack();
-    };
-    sendHeartbeat(manager, *session.state, "alice", alice, received);
-    session.state->publish_data_track_handler = nullptr;
-    ASSERT_TRUE(queued);
-    EXPECT_TRUE(session.state->published_data_calls.empty());
-    EXPECT_TRUE(session.state->unpublished_data_track_names.empty());
+        std::optional<SubscriptionLeaseManager::Heartbeat> queued;
+        session.state->publish_data_track_handler = [&](const std::string &) {
+          now = received + std::chrono::seconds(40);
+          queued = manager.admitHeartbeat("bob", bob, now);
+          now = received + std::chrono::seconds(46);
+          return session.makeSyntheticDataTrack();
+        };
+        sendHeartbeat(manager, *session.state, "alice", alice, received);
+        session.state->publish_data_track_handler = nullptr;
+        ASSERT_TRUE(queued);
+        EXPECT_TRUE(session.state->published_data_calls.empty());
+        EXPECT_TRUE(session.state->unpublished_data_track_names.empty());
 
-    manager.pruneExpiredLeases(queued->received_at);
-    manager.processHeartbeat(std::move(*queued));
-    const auto status = extractPublishedStatusEntry(*session.state, "bob");
-    EXPECT_EQ(status["delivery"]["interval_ms"], 500);
-    EXPECT_EQ(status["delivery"]["track_name"], "lkros.data.battery");
-    EXPECT_EQ(session.state->published_data_track_names.size(), retry ? 2U : 1U);
-    EXPECT_TRUE(session.state->unpublished_data_track_names.empty());
+        manager.pruneExpiredLeases(queued->received_at);
+        manager.processHeartbeat(std::move(*queued));
+        const auto status = extractPublishedStatusEntry(*session.state, "bob");
+        EXPECT_EQ(status["delivery"]["interval_ms"], 500);
+        EXPECT_EQ(status["delivery"]["track_name"], "lkros.data.battery");
+        EXPECT_EQ(session.state->published_data_track_names.size(), retry ? 2U : 1U);
+        EXPECT_TRUE(session.state->unpublished_data_track_names.empty());
+      }))
+      << "Heartbeat admission blocked during track publication";
   }
 }
 

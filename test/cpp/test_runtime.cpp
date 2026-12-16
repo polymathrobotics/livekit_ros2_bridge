@@ -751,6 +751,7 @@ TEST_F(RuntimeTest, LeaseExpiryAndTimelyRenewalDoNotWaitForUnrelatedPublication)
   std::atomic<int> seconds{0};
   std::promise<void> blocked;
   std::promise<void> release;
+  test_support::ScopedLogCapture logs;
   auto harness = makeRuntimeHarness(
     options,
     [&](FakeRoomConnection & room) {
@@ -835,6 +836,7 @@ TEST_F(RuntimeTest, LeaseExpiryAndTimelyRenewalDoNotWaitForUnrelatedPublication)
   release.set_value();
   released = true;
   ASSERT_TRUE(room.waitForDataCalls(3));
+  EXPECT_EQ(logs.countLines({"event=subscription_pruned", "resource=/expired"}), 1U);
   EXPECT_EQ(echo("/expired"), "none");
   EXPECT_EQ(echo("/renewed"), "sent");
 
