@@ -342,6 +342,12 @@ public:
     return track;
   }
 
+  std::vector<std::string> publishedAudioTrackNames() const
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return state->published_audio_track_names;
+  }
+
   void unpublishAudioTrack(const std::shared_ptr<livekit::LocalAudioTrack> & track) override
   {
     const std::string name = lookupAudioTrackName(track);

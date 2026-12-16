@@ -95,6 +95,19 @@ private:
   std::promise<void> release_;
 };
 
+// A single ROS sample holds the callback open until release is fulfilled or destroyed.
+std::future<void> blockDataPush(FakeRoomConnection & session, std::promise<void> & release)
+{
+  auto entered = std::make_shared<std::promise<void>>();
+  session.state->try_push_data_track_handler = [entered, released = release.get_future().share()](
+                                                 const std::string &, const livekit::DataTrackFrame &) {
+    entered->set_value();
+    released.wait();
+    return livekit::Result<void, livekit::LocalDataTrackTryPushError>::success();
+  };
+  return entered->get_future();
+}
+
 template <typename MessageT>
 bool waitForTopic(
   rclcpp::executors::SingleThreadedExecutor & executor,
@@ -482,28 +495,6 @@ protected:
   AccessPolicy access_policy_;
 };
 
-TEST_F(SubscriptionLeaseManagerHeartbeatTest, HeartbeatPayloadParsesAndHandlesSubscriptions)
-{
-  rclcpp::executors::SingleThreadedExecutor executor;
-  executor.add_node(node_);
-
-  auto publisher = advertiseTopic<sensor_msgs::msg::BatteryState>(executor, node_, "/battery_state");
-
-  auto manager = makeManager(access_policy_);
-  const auto payload = payloadBytes(
-    R"({"session_id":"session-1","subscriptions":[{"kind":"topic","name":"/battery_state","delivery_preferences":{"interval_ms":125}}]})");
-
-  EXPECT_NO_THROW(manager.handleHeartbeatPayload("requester-1", payload));
-
-  const auto envelope = extractPublishedStatusEnvelope(*state_, "requester-1");
-  EXPECT_EQ(envelope["session_id"], "session-1");
-
-  const auto status = extractStatusEntry(envelope);
-  expectStatusEntry(status, "topic", "/battery_state", "active");
-  EXPECT_EQ(status["delivery"]["interval_ms"], 125);
-  (void)publisher;
-}
-
 TEST_F(SubscriptionLeaseManagerHeartbeatTest, InvalidHeartbeatPayloadIsDroppedWithoutDispatch)
 {
   auto manager = makeManager(access_policy_);
@@ -550,10 +541,13 @@ TEST_F(SubscriptionLeaseManagerHeartbeatTest, ExpiryDuringRetryKeepsOnlyTheLiveR
   const auto received = now - kLeaseDuration + std::chrono::milliseconds(100);
   finishPublicationAt(now, received + kLeaseDuration);
   sendHeartbeat(manager, *state_, "alice", makeHeartbeat({makeTopicDemand("/battery", 10)}), received);
+  ASSERT_EQ(state_->published_data_track_names.size(), 2U);
   EXPECT_TRUE(state_->published_data_calls.empty());
 
   const auto status = sendHeartbeatAndExtractStatus(manager, *state_, "bob", bob, now);
   EXPECT_EQ(status["delivery"]["interval_ms"], 500);
+  EXPECT_EQ(status["delivery"]["track_name"], "lkros.data.battery");
+  EXPECT_EQ(state_->published_data_track_names.size(), 2U);
   EXPECT_TRUE(state_->unpublished_data_track_names.empty());
 }
 
@@ -636,7 +630,6 @@ TEST_F(SubscriptionLeaseManagerHeartbeatTest, UnsupportedKindBeforeRecognizedTar
   ASSERT_EQ(envelope["subscriptions"].size(), 2U);
   // Wire order has the unsupported entry first; status order still answers recognized
   // targets first and appends the unsupported error afterward.
-  EXPECT_EQ(envelope["subscriptions"].at(0)["kind"], "topic");
   expectStatusEntry(envelope["subscriptions"].at(0), "topic", "/battery_state", "active");
   EXPECT_EQ(envelope["subscriptions"].at(1)["kind"], "service");
   EXPECT_EQ(envelope["subscriptions"].at(1)["error"]["reason"], "unsupported_kind");
@@ -800,19 +793,13 @@ TEST(SubscriptionLeaseManagerTest, PruneDestroysOutsideLockAndBlocksOnlySameKeyR
   const std::string track_name = status["delivery"]["track_name"].get<std::string>();
 
   session->state->published_data_calls.clear();
-  auto entered = std::make_shared<std::promise<void>>();
   std::promise<void> release;
-  session->state->try_push_data_track_handler = [entered, released = release.get_future().share()](
-                                                  const std::string &, const livekit::DataTrackFrame &) {
-    entered->set_value();
-    released.wait();
-    return livekit::Result<void, livekit::LocalDataTrackTryPushError>::success();
-  };
+  const auto entered = blockDataPush(*session, release);
   DetachedTask spin_task([executor, node, publisher, other_publisher]() { executor->spin(); });
   ScopeExit cancel([executor]() { executor->cancel(); });
   ASSERT_TRUE(waitUntil([&publisher]() { return publisher->get_subscription_count() >= 1U; }));
   publisher->publish(makeBatteryState());
-  ASSERT_EQ(entered->get_future().wait_for(kConcurrencyTimeout), std::future_status::ready);
+  ASSERT_EQ(entered.wait_for(kConcurrencyTimeout), std::future_status::ready);
 
   test_support::ScopedLogCapture logs;
   DetachedTask prune_task([node, session, registry, expiry]() { registry->pruneExpiredLeases(expiry); });
@@ -964,16 +951,16 @@ TEST(SubscriptionLeaseManagerTest, PruneExpiredLeasesKeepsSubscriptionAndRecompu
   const auto expiry = received + kLeaseDuration;
   sendHeartbeat(registry, *session.state, "alice", makeHeartbeat({makeTopicDemand(topic, 50)}), received);
   const auto bob = makeHeartbeat({makeTopicDemand(topic, 300)});
-  const auto shared = sendHeartbeatAndExtractStatus(registry, *session.state, "bob", bob, expiry);
+  const auto shared =
+    sendHeartbeatAndExtractStatus(registry, *session.state, "bob", bob, expiry - std::chrono::milliseconds(1));
   ASSERT_EQ(shared["delivery"]["interval_ms"], 50);
-  const auto unpublished_before_prune = session.state->unpublished_data_track_names;
 
   registry.pruneExpiredLeases(expiry);
 
-  EXPECT_EQ(session.state->unpublished_data_track_names, unpublished_before_prune);
-
   const auto renewed = sendHeartbeatAndExtractStatus(registry, *session.state, "bob", bob, expiry);
   EXPECT_EQ(renewed["delivery"]["interval_ms"], 300);
+  EXPECT_TRUE(session.state->unpublished_data_track_names.empty());
+  EXPECT_EQ(session.state->published_data_track_names.size(), 1U);
 }
 
 TEST(SubscriptionLeaseManagerTest, OmittedHeartbeatTargetExpiresWhileRenewedSiblingTargetStaysActive)
@@ -1007,14 +994,10 @@ TEST(SubscriptionLeaseManagerTest, OmittedHeartbeatTargetExpiresWhileRenewedSibl
   const auto renewal = makeHeartbeat({makeTopicDemand(topic_a, 0)});
   const auto envelope =
     sendHeartbeatAndExtractEnvelope(registry, *session.state, "alice", renewal, received + kLeaseDuration / 2);
-  ASSERT_TRUE(envelope.contains("subscriptions"));
-  ASSERT_EQ(envelope["subscriptions"].size(), 1U);
+  expectStatusEntry(extractStatusEntry(envelope), "topic", topic_a.c_str(), "active");
 
-  const auto battery_a_status = findStatusEntry(envelope, "topic", topic_a.c_str());
-  ASSERT_TRUE(battery_a_status.has_value());
-  expectStatusEntry(*battery_a_status, "topic", topic_a.c_str(), "active");
-  EXPECT_FALSE(findStatusEntry(envelope, "topic", topic_b.c_str()).has_value());
-
+  registry.pruneExpiredLeases(expiry - std::chrono::milliseconds(1));
+  EXPECT_TRUE(session.state->unpublished_data_track_names.empty());
   registry.pruneExpiredLeases(expiry);
 
   EXPECT_EQ(
@@ -1319,51 +1302,37 @@ TEST(SubscriptionLeaseManagerTest, ShutdownWaitsForActiveSerializedMessageCallba
 {
   ScopedRclcppInit init;
   auto node = std::make_shared<rclcpp::Node>("subscription_registry_shutdown_quiesce_test");
-  FakeRoomConnection session;
+  auto session = std::make_shared<FakeRoomConnection>();
   const std::string topic = "/battery/shutdown_quiesce";
-  auto publisher = node->create_publisher<sensor_msgs::msg::BatteryState>(topic, rclcpp::QoS(10));
-
-  rclcpp::executors::SingleThreadedExecutor executor;
-  executor.add_node(node);
-  ASSERT_TRUE(waitForTopic<sensor_msgs::msg::BatteryState>(executor, node, topic));
-
-  auto push_entered = std::make_shared<std::promise<void>>();
-  auto push_entered_future = push_entered->get_future();
-  auto release_push = std::make_shared<std::promise<void>>();
-  auto release_push_future = release_push->get_future().share();
-  std::atomic<int> push_call_count{0};
-  session.state->try_push_data_track_handler = [push_entered, release_push_future, &push_call_count](
-                                                 const std::string &, const livekit::DataTrackFrame &) {
-    const int call_number = push_call_count.fetch_add(1) + 1;
-    if (call_number == 1) {
-      push_entered->set_value();
-      release_push_future.wait();
-    }
-    return livekit::Result<void, livekit::LocalDataTrackTryPushError>::success();
-  };
-
-  auto registry = makeLeaseManager(*node, session);
+  auto executor = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
+  executor->add_node(node);
+  auto publisher = advertiseTopic<sensor_msgs::msg::BatteryState>(*executor, node, topic);
+  auto registry = makeSharedLeaseManager(*node, *session);
   const auto status =
-    sendHeartbeatAndExtractStatus(registry, *session.state, "alice", makeHeartbeat({makeTopicDemand(topic, 0)}));
+    sendHeartbeatAndExtractStatus(*registry, *session->state, "alice", makeHeartbeat({makeTopicDemand(topic, 0)}));
   const std::string track_name = status["delivery"]["track_name"].get<std::string>();
 
-  std::thread spin_thread([&executor]() { executor.spin(); });
-
+  std::promise<void> release;
+  const auto entered = blockDataPush(*session, release);
+  DetachedTask spin_task([executor, node, session, publisher]() { executor->spin(); });
+  ScopeExit cancel([executor]() { executor->cancel(); });
+  ASSERT_TRUE(waitUntil([&publisher]() { return publisher->get_subscription_count() >= 1U; }));
   publisher->publish(makeBatteryState());
-  EXPECT_EQ(push_entered_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  ASSERT_EQ(entered.wait_for(kConcurrencyTimeout), std::future_status::ready);
 
-  auto shutdown_future = std::async(std::launch::async, [&registry]() { registry.shutdown(); });
-  EXPECT_EQ(shutdown_future.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+  test_support::ScopedLogCapture logs;
+  DetachedTask shutdown_task([node, session, registry]() { registry->shutdown(); });
+  ASSERT_TRUE(waitUntil([&]() { return logs.countLines({"event=subscription_registry_shutdown_begin"}) > 0U; }));
+  EXPECT_FALSE(shutdown_task.waitFor(kBlockedObservationWindow));
 
-  release_push->set_value();
-
-  EXPECT_EQ(shutdown_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-  shutdown_future.get();
-  EXPECT_EQ(push_call_count.load(), 1);
-  EXPECT_EQ(session.state->unpublished_data_track_names, std::vector<std::string>{track_name});
-
-  executor.cancel();
-  spin_thread.join();
+  release.set_value();
+  ASSERT_TRUE(shutdown_task.waitFor(kConcurrencyTimeout)) << "Shutdown did not return";
+  executor->cancel();
+  ASSERT_TRUE(spin_task.waitFor(kConcurrencyTimeout)) << "Executor spin did not stop";
+  shutdown_task.get();
+  spin_task.get();
+  EXPECT_EQ(session->state->pushed_data_track_frames.size(), 1U);
+  EXPECT_EQ(session->state->unpublished_data_track_names, std::vector<std::string>{track_name});
 }
 
 TEST(SubscriptionLeaseManagerTest, ShutdownRefusesConcurrentCallsAndWaitsForActiveHeartbeat)
@@ -1608,7 +1577,7 @@ TEST(SubscriptionLeaseManagerTest, HealthyAudioFlowLeavesDegradedReasonAbsent)
 
   const auto first = sendHeartbeatAndExtractStatus(
     registry, *session.state, "alice", makeHeartbeat({makeOtherAudioDemand("/sources/cab_mic")}));
-  ASSERT_TRUE(waitUntil([&session]() { return !session.state->published_audio_track_names.empty(); }));
+  ASSERT_TRUE(waitUntil([&session]() { return !session.publishedAudioTrackNames().empty(); }));
 
   // Audio status never carries degraded_reason.
   const auto second = sendHeartbeatAndExtractStatus(
@@ -1634,7 +1603,7 @@ TEST(SubscriptionLeaseManagerTest, EquivalentOtherAudioRequestsShareCanonicalSub
   const auto first = sendHeartbeatAndExtractStatus(
     registry, *session.state, "alice", makeHeartbeat({makeOtherAudioDemand(canonical_source)}));
   const std::string track_name = first["delivery"]["track_name"].get<std::string>();
-  ASSERT_TRUE(waitUntil([&session]() { return !session.state->published_audio_track_names.empty(); }));
+  ASSERT_TRUE(waitUntil([&session]() { return !session.publishedAudioTrackNames().empty(); }));
 
   const auto second = sendHeartbeatAndExtractStatus(
     registry, *session.state, "bob", makeHeartbeat({makeOtherAudioDemand(variant_source)}));
@@ -1644,7 +1613,7 @@ TEST(SubscriptionLeaseManagerTest, EquivalentOtherAudioRequestsShareCanonicalSub
   EXPECT_EQ(first["delivery"]["kind"], "audio");
   EXPECT_EQ(second["delivery"]["track_name"], track_name);
 
-  EXPECT_EQ(session.state->published_audio_track_names, (std::vector<std::string>{track_name}));
+  EXPECT_EQ(session.publishedAudioTrackNames(), (std::vector<std::string>{track_name}));
 }
 
 TEST_F(SubscriptionLeaseManagerHeartbeatTest, ActiveSubscriptionPublishesSubscriptionStatusEnvelope)
@@ -1656,8 +1625,9 @@ TEST_F(SubscriptionLeaseManagerHeartbeatTest, ActiveSubscriptionPublishesSubscri
 
   auto manager = makeManager(access_policy_);
 
-  sendHeartbeat(
-    manager, *state_, "requester-1", makeHeartbeat({makeTopicDemand("/battery_state", 100)}, std::string("session-1")));
+  const auto payload = payloadBytes(
+    R"({"session_id":"session-1","subscriptions":[{"kind":"topic","name":"/battery_state","delivery_preferences":{"interval_ms":125}}]})");
+  manager.handleHeartbeatPayload("requester-1", payload);
 
   const auto envelope = extractPublishedStatusEnvelope(*state_, "requester-1");
   EXPECT_EQ(envelope["v"], protocol::kProtocolVersion);
@@ -1671,40 +1641,8 @@ TEST_F(SubscriptionLeaseManagerHeartbeatTest, ActiveSubscriptionPublishesSubscri
   expectStatusEntry(status, "topic", "/battery_state", "active");
   EXPECT_EQ(status["interface_type"], rosidl_generator_traits::name<sensor_msgs::msg::BatteryState>());
   EXPECT_EQ(delivery["track_name"], "lkros.data.battery_state");
-  EXPECT_EQ(delivery["interval_ms"], 100);
+  EXPECT_EQ(delivery["interval_ms"], 125);
   (void)publisher;
-}
-
-TEST_F(SubscriptionLeaseManagerHeartbeatTest, OmittedHeartbeatTargetRemainsActiveUntilItsOriginalLeaseExpires)
-{
-  rclcpp::executors::SingleThreadedExecutor executor;
-  executor.add_node(node_);
-
-  auto battery_a = advertiseTopic<sensor_msgs::msg::BatteryState>(executor, node_, "/battery_a");
-  auto battery_b = advertiseTopic<sensor_msgs::msg::BatteryState>(executor, node_, "/battery_b");
-
-  auto manager = makeManager(access_policy_);
-
-  sendHeartbeat(
-    manager,
-    *state_,
-    "requester-1",
-    makeHeartbeat({makeTopicDemand("/battery_a", 100), makeTopicDemand("/battery_b", 200)}));
-  sendHeartbeat(manager, *state_, "requester-1", makeHeartbeat({makeTopicDemand("/battery_a", 100)}));
-
-  const auto envelope = extractPublishedStatusEnvelope(*state_, "requester-1");
-  ASSERT_TRUE(envelope.contains("subscriptions"));
-  ASSERT_EQ(envelope["subscriptions"].size(), 1U);
-
-  const auto battery_a_status = findStatusEntry(envelope, "topic", "/battery_a");
-  ASSERT_TRUE(battery_a_status.has_value());
-  expectStatusEntry(*battery_a_status, "topic", "/battery_a", "active");
-  EXPECT_FALSE(findStatusEntry(envelope, "topic", "/battery_b").has_value());
-
-  EXPECT_TRUE(state_->unpublished_data_track_names.empty());
-
-  (void)battery_a;
-  (void)battery_b;
 }
 
 TEST_F(SubscriptionLeaseManagerHeartbeatTest, AnonymousHeartbeatRenewsKnownClientSession)
