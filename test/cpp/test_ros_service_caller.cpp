@@ -570,46 +570,51 @@ TEST_F(RosServiceCallerTest, DisconnectSettlesInflightCallWhileAnotherClientIsBe
     std::function<void()> on_create;
   };
 
-  auto base = std::make_shared<BlockingNodeBase>(
-    "ros_service_caller_blocking_client_node",
-    "",
-    rclcpp::contexts::get_global_default_context(),
-    rcl_node_get_default_options(),
-    false,
-    false);
-  RosServiceCaller caller(
-    base,
-    std::make_shared<rclcpp::node_interfaces::NodeGraph>(base.get()),
-    std::make_shared<rclcpp::node_interfaces::NodeWaitables>(base.get()));
-  auto pending = caller.call("requester-1", makeSetBoolRequest("/pending", kStandardRequestTimeoutMs));
-  expectFuturePending(pending);
+  ASSERT_TRUE(test_support::finishesWithin(2 * kSpinTimeout + kShutdownCoordinationTimeout, []() {
+    auto base = std::make_shared<BlockingNodeBase>(
+      "ros_service_caller_blocking_client_node",
+      "",
+      rclcpp::contexts::get_global_default_context(),
+      rcl_node_get_default_options(),
+      false,
+      false);
+    RosServiceCaller caller(
+      base,
+      std::make_shared<rclcpp::node_interfaces::NodeGraph>(base.get()),
+      std::make_shared<rclcpp::node_interfaces::NodeWaitables>(base.get()));
+    auto pending = caller.call("requester-1", makeSetBoolRequest("/pending", kStandardRequestTimeoutMs));
+    expectFuturePending(pending);
 
-  std::promise<void> creating;
-  std::promise<void> release;
-  base->on_create = [&creating, resume = release.get_future().share()]() {
-    creating.set_value();
-    EXPECT_EQ(resume.wait_for(kSpinTimeout), std::future_status::ready);
-  };
-  auto sending = std::async(std::launch::async, [&caller]() {
-    return caller.call("requester-2", makeSetBoolRequest("/new_client", kStandardRequestTimeoutMs));
-  });
-  EXPECT_EQ(creating.get_future().wait_for(kShutdownCoordinationTimeout), std::future_status::ready);
-  auto disconnect = std::async(std::launch::async, [&caller]() {
-    caller.cancelForRequester("requester-1");
-    caller.cancelForRequester("requester-2");
-  });
-  const auto disconnected = disconnect.wait_for(kShutdownCoordinationTimeout);
-  const auto settled = pending.wait_for(std::chrono::milliseconds(0));
-  release.set_value();
-  disconnect.get();
-  EXPECT_EQ(disconnected, std::future_status::ready);
-  ASSERT_EQ(settled, std::future_status::ready);
-  EXPECT_EQ(expectRuntimeErrorMessage(pending), "Requester identity disconnected.");
-  auto interrupted = sending.get();
-  ASSERT_EQ(interrupted.wait_for(std::chrono::milliseconds(0)), std::future_status::ready);
-  EXPECT_EQ(expectRuntimeErrorMessage(interrupted), "Requester identity disconnected.");
-  auto retry = caller.call("requester-2", makeSetBoolRequest("/new_client", kStandardRequestTimeoutMs));
-  expectFuturePending(retry);
+    std::promise<void> creating;
+    std::promise<void> release;
+    base->on_create = [&creating, resume = release.get_future().share()]() {
+      creating.set_value();
+      EXPECT_EQ(resume.wait_for(kSpinTimeout), std::future_status::ready);
+    };
+    auto sending = std::async(std::launch::async, [&caller]() {
+      return caller.call("requester-2", makeSetBoolRequest("/new_client", kStandardRequestTimeoutMs));
+    });
+    EXPECT_EQ(creating.get_future().wait_for(kShutdownCoordinationTimeout), std::future_status::ready);
+    auto disconnect = std::async(std::launch::async, [&caller]() {
+      caller.cancelForRequester("requester-1");
+      caller.cancelForRequester("requester-2");
+    });
+    const auto disconnected = disconnect.wait_for(kShutdownCoordinationTimeout);
+    const auto settled = pending.wait_for(std::chrono::milliseconds(0));
+    release.set_value();
+    disconnect.get();
+    EXPECT_EQ(disconnected, std::future_status::ready);
+    ASSERT_EQ(settled, std::future_status::ready);
+    EXPECT_EQ(expectRuntimeErrorMessage(pending), "Requester identity disconnected.");
+    auto interrupted = sending.get();
+    ASSERT_EQ(interrupted.wait_for(std::chrono::milliseconds(0)), std::future_status::ready);
+    EXPECT_EQ(expectRuntimeErrorMessage(interrupted), "Requester identity disconnected.");
+
+    // An interruption during client creation must return the reserved slot.
+    const auto request = makeSetBoolRequest("/new_client", kStandardRequestTimeoutMs);
+    saturateInflightQuota(caller, "requester-2", request, kMaxInflightPerRequester - 1);
+    expectReleasedInflightSlot(caller, "requester-2", request);
+  }));
 }
 
 TEST_F(RosServiceCallerTest, DisconnectDuringTypeLookupPreventsDispatch)
