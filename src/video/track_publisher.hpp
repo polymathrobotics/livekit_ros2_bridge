@@ -67,7 +67,8 @@ private:
 };
 
 // The public face of a video publisher. All state lives in a Core that SerialWorker tasks hold
-// while they run, so destroying this wrapper never waits on an SDK call that is stuck.
+// while they run, so destroying this wrapper never waits on an SDK call that is stuck; it still
+// stops its input stream, which can block on a device-backed GStreamer source.
 class TrackPublisher final
 {
 public:

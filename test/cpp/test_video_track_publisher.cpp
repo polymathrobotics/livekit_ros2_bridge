@@ -1304,6 +1304,43 @@ TEST_F(StuckSdkTrackPublisherTest, DestroyingThePublisherDuringARepublishUnpubli
     connection->state->unpublished_video_track_names, (std::vector<std::string>{"lkros.video.close_republish"}));
 }
 
+// If the worker is stuck unpublishing the old track during a republish, close must still queue a
+// Required unpublish for it, and the late job must not unpublish again once the worker finishes.
+TEST_F(StuckSdkTrackPublisherTest, CloseDuringARepublishUnpublishQueuesOneRequiredUnpublishForTheOldTrack)
+{
+  const auto connection = makeConnection(FakeSpawnMode::Manual);
+  const test_support::Gate unpublish_gate = makeGate();
+  connection->state->unpublish_video_track_hook = [unpublish_gate](const std::string &) { unpublish_gate.pass(); };
+  auto publisher = makePublisher(connection, makeSpec("stream:close_republish", "lkros.video.close_republish"));
+  const PipelineCallbacks callbacks = TrackPublisherTestAccess::rawCallbacks(*publisher);
+
+  callbacks.on_frame(makeFrame(2, 2), 1);
+  ASSERT_EQ(connection->runAll(), 1U);
+  ASSERT_EQ(connection->state->publishedVideoTrackCount(), 1U);
+
+  callbacks.on_frame(makeFrame(4, 4), 2);
+  std::thread worker_thread([connection]() { (void)connection->runNext(); });
+  const bool republish_blocked = unpublish_gate.waitEntered(1U, kPostTimeout);
+  publisher.reset();
+  const std::size_t queued_unpublishes = connection->pendingJobCount();
+  unpublish_gate.open();
+  worker_thread.join();
+  const std::size_t jobs_run = connection->runAll();
+
+  EXPECT_TRUE(republish_blocked) << "the republish unpublish never blocked";
+  EXPECT_EQ(queued_unpublishes, 1U);
+  EXPECT_EQ(jobs_run, 1U);
+  EXPECT_EQ(connection->state->publishedVideoTrackCount(), 1U);
+  EXPECT_EQ(
+    connection->state->unpublished_video_track_names, (std::vector<std::string>{"lkros.video.close_republish"}));
+  EXPECT_EQ(
+    connection->state->event_log,
+    (std::vector<std::string>{
+      "publish_video_track:lkros.video.close_republish",
+      "unpublish_video_track:lkros.video.close_republish",
+    }));
+}
+
 // A restart ends the pipeline whose frame failed, so the failure it left behind must not be thrown
 // into the pipeline that replaces it.
 TEST_F(StuckSdkTrackPublisherTest, AFailureStoredBeforeARestartIsNotThrownIntoTheNewPipeline)
