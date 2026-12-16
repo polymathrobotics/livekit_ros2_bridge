@@ -17,7 +17,6 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
-#include <exception>
 #include <functional>
 #include <future>
 #include <memory>
@@ -39,6 +38,7 @@
 #include "sensor_msgs/msg/battery_state.hpp"
 #include "sensor_msgs/msg/compressed_image.hpp"
 #include "sensor_msgs/msg/image.hpp"
+#include "support/detached_task.hpp"
 #include "support/fake_room_connection.hpp"
 #include "support/ros_test_support.hpp"
 #include "support/scoped_log_capture.hpp"
@@ -48,6 +48,7 @@ namespace livekit_ros2_bridge
 namespace
 {
 
+using test_support::DetachedTask;
 using test_support::ScopedRclcppInit;
 using test_support::spinUntil;
 using test_support::waitForTopicType;
@@ -57,53 +58,6 @@ const test_support::ScopedLiveKitInit kLiveKitInit;
 constexpr auto kShortHeartbeatLeaseDuration = std::chrono::milliseconds(120);
 constexpr auto kLeaseWaitBuffer = std::chrono::milliseconds(40);
 constexpr auto kConcurrencyTimeout = std::chrono::milliseconds(2000);
-
-// Runs a task on an abandoned-on-timeout thread; the task must own everything it touches.
-class BoundedDetachedTask
-{
-public:
-  template <typename Task>
-  explicit BoundedDetachedTask(Task task)
-  {
-    auto completion = std::make_shared<std::promise<void>>();
-    completion_future_ = completion->get_future().share();
-    std::thread([task = std::move(task), completion]() mutable {
-      std::exception_ptr failure;
-      {
-        Task owned_task = std::move(task);
-        try {
-          owned_task();
-        } catch (...) {
-          failure = std::current_exception();
-        }
-      }
-      if (failure != nullptr) {
-        completion->set_exception(failure);
-        return;
-      }
-      completion->set_value();
-    }).detach();
-  }
-
-  template <typename Duration>
-  bool waitFor(Duration timeout) const
-  {
-    return completion_future_.wait_for(timeout) == std::future_status::ready;
-  }
-
-  bool completed() const
-  {
-    return waitFor(std::chrono::milliseconds(0));
-  }
-
-  void get() const
-  {
-    completion_future_.get();
-  }
-
-private:
-  std::shared_future<void> completion_future_;
-};
 
 std::shared_ptr<livekit::LocalDataTrack> makeSyntheticDataTrack()
 {
@@ -715,7 +669,7 @@ TEST(SubscriptionLeaseManagerTest, ConcurrentHeartbeatsForOneNewTopicCreateOneSu
   auto registry = makeSharedLeaseManager(*node, *session);
   const auto alice_payload = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand(topic, 100)}));
   const auto bob_payload = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand(topic, 50)}));
-  BoundedDetachedTask alice(
+  DetachedTask alice(
     [node, session, registry, sync, alice_payload]() { registry->handleHeartbeatPayload("alice", alice_payload); });
 
   bool alice_entered = false;
@@ -733,7 +687,7 @@ TEST(SubscriptionLeaseManagerTest, ConcurrentHeartbeatsForOneNewTopicCreateOneSu
     FAIL() << "First heartbeat never entered publishDataTrack";
   }
 
-  BoundedDetachedTask bob(
+  DetachedTask bob(
     [node, session, registry, sync, bob_payload]() { registry->handleHeartbeatPayload("bob", bob_payload); });
 
   {
@@ -812,7 +766,7 @@ TEST(SubscriptionLeaseManagerTest, PruneDestroysOutsideLockAndBlocksOnlySameKeyR
     return makeSyntheticDataTrack();
   };
 
-  BoundedDetachedTask spin_task([executor, node, publisher, other_publisher]() {
+  DetachedTask spin_task([executor, node, publisher, other_publisher]() {
     (void)node;
     (void)publisher;
     (void)other_publisher;
@@ -836,7 +790,7 @@ TEST(SubscriptionLeaseManagerTest, PruneDestroysOutsideLockAndBlocksOnlySameKeyR
 
   std::this_thread::sleep_for(kShortHeartbeatLeaseDuration + kLeaseWaitBuffer);
   test_support::ScopedLogCapture logs;
-  BoundedDetachedTask prune_task([node, session, registry]() { registry->pruneExpiredLeases(); });
+  DetachedTask prune_task([node, session, registry]() { registry->pruneExpiredLeases(); });
   if (!waitUntil([&]() { return logs.countLines({"event=subscription_pruned", topic.c_str()}) > 0U; })) {
     {
       std::lock_guard<std::mutex> lock(sync->mutex);
@@ -848,7 +802,7 @@ TEST(SubscriptionLeaseManagerTest, PruneDestroysOutsideLockAndBlocksOnlySameKeyR
   }
 
   const auto other_payload = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand(other_topic, 0)}));
-  BoundedDetachedTask other_task(
+  DetachedTask other_task(
     [node, session, registry, other_payload]() { registry->handleHeartbeatPayload("bob", other_payload); });
   if (!other_task.waitFor(std::chrono::seconds(1))) {
     {
@@ -862,7 +816,7 @@ TEST(SubscriptionLeaseManagerTest, PruneDestroysOutsideLockAndBlocksOnlySameKeyR
   other_task.get();
 
   const auto recreate_payload = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand(topic, 0)}));
-  BoundedDetachedTask recreate_task(
+  DetachedTask recreate_task(
     [node, session, registry, recreate_payload]() { registry->handleHeartbeatPayload("alice", recreate_payload); });
   {
     std::unique_lock<std::mutex> lock(sync->mutex);
@@ -870,7 +824,7 @@ TEST(SubscriptionLeaseManagerTest, PruneDestroysOutsideLockAndBlocksOnlySameKeyR
       lock, std::chrono::milliseconds(100), [&]() { return sync->same_topic_publish_calls > 0; });
     EXPECT_FALSE(published_while_old_alive);
   }
-  EXPECT_FALSE(recreate_task.completed());
+  EXPECT_FALSE(recreate_task.ready());
 
   {
     std::lock_guard<std::mutex> lock(sync->mutex);
@@ -1465,7 +1419,7 @@ TEST(SubscriptionLeaseManagerTest, ShutdownRefusesConcurrentCallsAndWaitsForActi
 
   auto registry = makeSharedLeaseManager(*node, *session);
   const auto creator_payload = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand(topic, 0)}));
-  BoundedDetachedTask creator(
+  DetachedTask creator(
     [node, session, registry, creator_payload]() { registry->handleHeartbeatPayload("alice", creator_payload); });
 
   bool creator_entered = false;
@@ -1479,7 +1433,7 @@ TEST(SubscriptionLeaseManagerTest, ShutdownRefusesConcurrentCallsAndWaitsForActi
     FAIL() << "Heartbeat creator never entered publishDataTrack";
   }
 
-  BoundedDetachedTask first_shutdown([node, session, registry]() { registry->shutdown(); });
+  DetachedTask first_shutdown([node, session, registry]() { registry->shutdown(); });
 
   const auto probe_payload =
     heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand("/battery/shutdown_missing_probe", 0)}));
@@ -1498,10 +1452,10 @@ TEST(SubscriptionLeaseManagerTest, ShutdownRefusesConcurrentCallsAndWaitsForActi
 
   const auto second_payload =
     heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand("/battery/shutdown_second_call", 0)}));
-  BoundedDetachedTask second_heartbeat(
+  DetachedTask second_heartbeat(
     [node, session, registry, second_payload]() { registry->handleHeartbeatPayload("bob", second_payload); });
   auto echo_result = std::make_shared<EchoOnceResult>(EchoOnceResult::None);
-  BoundedDetachedTask echo_call([node, session, registry, topic, echo_result]() {
+  DetachedTask echo_call([node, session, registry, topic, echo_result]() {
     *echo_result = registry->dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "bob");
   });
   const bool second_heartbeat_returned = second_heartbeat.waitFor(kConcurrencyTimeout);
@@ -1512,7 +1466,7 @@ TEST(SubscriptionLeaseManagerTest, ShutdownRefusesConcurrentCallsAndWaitsForActi
     EXPECT_TRUE(session->state->sent_byte_streams.empty());
   }
 
-  BoundedDetachedTask second_shutdown([node, session, registry]() { registry->shutdown(); });
+  DetachedTask second_shutdown([node, session, registry]() { registry->shutdown(); });
   EXPECT_FALSE(first_shutdown.waitFor(std::chrono::milliseconds(100)));
   EXPECT_FALSE(second_shutdown.waitFor(std::chrono::milliseconds(100)));
 

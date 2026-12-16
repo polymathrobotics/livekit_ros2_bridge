@@ -17,9 +17,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <functional>
-#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -39,6 +37,7 @@
 #include "rosidl_runtime_cpp/traits.hpp"
 #include "sensor_msgs/msg/battery_state.hpp"
 #include "std_msgs/msg/string.hpp"
+#include "support/detached_task.hpp"
 #include "support/scoped_log_capture.hpp"
 #include "utils/scope_exit.hpp"
 
@@ -46,6 +45,8 @@ namespace livekit_ros2_bridge
 {
 namespace
 {
+
+using test_support::DetachedTask;
 
 template <typename MessageT>
 rclcpp::SerializedMessage serializeMessage(const MessageT & message)
@@ -110,14 +111,14 @@ AccessPolicy makeAccessPolicy(std::vector<std::string> allow = {}, std::vector<s
   return AccessPolicy(config);
 }
 
-// Pauses the first publish call so tests can observe concurrent callers while it holds the lock.
+// Pauses publish calls until release() so tests can observe concurrent callers under the lock.
 class PublishPauseHook final : public std::enable_shared_from_this<PublishPauseHook>
 {
 public:
   std::function<void()> hook()
   {
     const auto self = shared_from_this();
-    return [self]() { self->pauseFirstPublish(); };
+    return [self]() { self->pausePublish(); };
   }
 
   bool waitUntilPaused(std::chrono::milliseconds timeout)
@@ -136,13 +137,9 @@ public:
   }
 
 private:
-  void pauseFirstPublish()
+  void pausePublish()
   {
     std::unique_lock<std::mutex> lock(mutex_);
-    ++call_count_;
-    if (call_count_ != 1U) {
-      return;
-    }
     is_paused_ = true;
     condition_.notify_all();
     condition_.wait_for(lock, std::chrono::seconds(5), [this]() { return is_released_; });
@@ -150,49 +147,12 @@ private:
 
   std::mutex mutex_;
   std::condition_variable condition_;
-  std::size_t call_count_ = 0U;
   bool is_paused_ = false;
   bool is_released_ = false;
 };
 
 constexpr auto kHangTimeout = std::chrono::seconds(5);
 constexpr auto kBlockedObservationWindow = std::chrono::milliseconds(200);
-
-struct DetachedTask final
-{
-  std::future<void> started;
-  std::future<void> completed;
-};
-
-// Runs a task on a detached thread with start and completion handshakes. Tasks own shared state so
-// a bounded wait can abandon a stuck task without leaving it touching destroyed test state.
-template <typename Task>
-DetachedTask startDetachedTask(Task task)
-{
-  auto started = std::make_shared<std::promise<void>>();
-  auto completed = std::make_shared<std::promise<void>>();
-  DetachedTask handles{started->get_future(), completed->get_future()};
-  std::thread([task = std::move(task), started, completed]() mutable {
-    started->set_value();
-    try {
-      task();
-    } catch (...) {
-      completed->set_exception(std::current_exception());
-      return;
-    }
-    completed->set_value();
-  }).detach();
-  return handles;
-}
-
-bool waitUntilReady(std::future<void> & future, std::chrono::milliseconds timeout)
-{
-  if (future.wait_for(timeout) != std::future_status::ready) {
-    return false;
-  }
-  future.get();
-  return true;
-}
 
 class RosTopicPublisherHarness final
 {
@@ -277,17 +237,6 @@ public:
       publisher_node_->get_node_graph_interface(),
       std::move(access_policy),
       max_topics);
-  }
-
-  RosTopicPublisher makePublisher(
-    AccessPolicy access_policy, std::size_t max_topics, std::function<void()> before_publish_hook) const
-  {
-    return RosTopicPublisher(
-      publisher_node_->get_node_topics_interface(),
-      publisher_node_->get_node_graph_interface(),
-      std::move(access_policy),
-      max_topics,
-      std::move(before_publish_hook));
   }
 
   std::shared_ptr<RosTopicPublisher> makeSharedPublisher(
@@ -769,21 +718,22 @@ TEST(TopicPublisherTest, ConcurrentFirstPublishesCreateOnePublisherAndPreserveOr
   const RosPublishRequest second_request = makeRequest(topic, second_message);
   const ScopeExit release_pause_hook([state]() { state->pause_hook->release(); });
 
-  auto first_task = startDetachedTask([state, first_request]() { state->publisher->publish("alice", first_request); });
-  ASSERT_TRUE(waitUntilReady(first_task.started, kHangTimeout)) << "first publish task did not start";
+  DetachedTask first_task([state, first_request]() { state->publisher->publish("alice", first_request); });
+  ASSERT_TRUE(first_task.waitForStart(kHangTimeout)) << "first publish task did not start";
   ASSERT_TRUE(state->pause_hook->waitUntilPaused(kHangTimeout)) << "first publish did not reach the pause hook";
   ASSERT_TRUE(state->harness->waitForPublisherSubscriberMatch(topic))
     << "publisher did not match the observer subscription";
 
-  auto second_task =
-    startDetachedTask([state, second_request]() { state->publisher->publish("alice", second_request); });
-  ASSERT_TRUE(waitUntilReady(second_task.started, kHangTimeout)) << "second publish task did not start";
-  EXPECT_EQ(second_task.completed.wait_for(kBlockedObservationWindow), std::future_status::timeout)
+  DetachedTask second_task([state, second_request]() { state->publisher->publish("alice", second_request); });
+  ASSERT_TRUE(second_task.waitForStart(kHangTimeout)) << "second publish task did not start";
+  EXPECT_FALSE(second_task.waitFor(kBlockedObservationWindow))
     << "second publish finished while the first publish was paused";
 
   state->pause_hook->release();
-  ASSERT_TRUE(waitUntilReady(first_task.completed, kHangTimeout)) << "first publish did not finish";
-  ASSERT_TRUE(waitUntilReady(second_task.completed, kHangTimeout)) << "second publish did not finish";
+  ASSERT_TRUE(first_task.waitFor(kHangTimeout)) << "first publish did not finish";
+  ASSERT_TRUE(second_task.waitFor(kHangTimeout)) << "second publish did not finish";
+  first_task.get();
+  second_task.get();
 
   ASSERT_TRUE(state->harness->spinUntil([&]() { return state->received_voltages->size() >= 2U; }));
   EXPECT_EQ(*state->received_voltages, (std::vector<float>{48.5F, 49.5F}));
@@ -818,18 +768,20 @@ TEST(TopicPublisherTest, ShutdownWaitsForInFlightPublishAndBlocksLaterPublishes)
   const RosPublishRequest request = makeRequest(topic, message);
   const ScopeExit release_pause_hook([state]() { state->pause_hook->release(); });
 
-  auto publish_task = startDetachedTask([state, request]() { state->publisher->publish("alice", request); });
-  ASSERT_TRUE(waitUntilReady(publish_task.started, kHangTimeout)) << "publish task did not start";
+  DetachedTask publish_task([state, request]() { state->publisher->publish("alice", request); });
+  ASSERT_TRUE(publish_task.waitForStart(kHangTimeout)) << "publish task did not start";
   ASSERT_TRUE(state->pause_hook->waitUntilPaused(kHangTimeout)) << "publish did not reach the pause hook";
 
-  auto shutdown_task = startDetachedTask([state]() { state->publisher->shutdown(); });
-  ASSERT_TRUE(waitUntilReady(shutdown_task.started, kHangTimeout)) << "shutdown task did not start";
-  EXPECT_EQ(shutdown_task.completed.wait_for(kBlockedObservationWindow), std::future_status::timeout)
+  DetachedTask shutdown_task([state]() { state->publisher->shutdown(); });
+  ASSERT_TRUE(shutdown_task.waitForStart(kHangTimeout)) << "shutdown task did not start";
+  EXPECT_FALSE(shutdown_task.waitFor(kBlockedObservationWindow))
     << "shutdown finished while the in-flight publish was paused";
 
   state->pause_hook->release();
-  ASSERT_TRUE(waitUntilReady(publish_task.completed, kHangTimeout)) << "in-flight publish did not finish";
-  ASSERT_TRUE(waitUntilReady(shutdown_task.completed, kHangTimeout)) << "shutdown did not finish";
+  ASSERT_TRUE(publish_task.waitFor(kHangTimeout)) << "in-flight publish did not finish";
+  ASSERT_TRUE(shutdown_task.waitFor(kHangTimeout)) << "shutdown did not finish";
+  publish_task.get();
+  shutdown_task.get();
   ASSERT_TRUE(state->harness->spinUntil([&]() { return state->harness->countPublishers(topic) == 0U; }));
   EXPECT_NO_THROW(state->publisher->shutdown());
 

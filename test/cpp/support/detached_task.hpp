@@ -17,42 +17,82 @@
 #include <chrono>
 #include <exception>
 #include <future>
+#include <memory>
 #include <thread>
 #include <utility>
 
 namespace livekit_ros2_bridge::test_support
 {
 
-// Runs `task` on a detached thread and reports whether it finished within `timeout`, so a
-// deadlock fails the test instead of hanging the binary. A stuck task is abandoned, never
-// joined: it must own (shared_ptr) everything it touches. Its exceptions are rethrown here.
+// Runs `task` on a detached thread that is abandoned on timeout, so a deadlock fails the
+// test instead of hanging the binary. The task must own (shared_ptr) everything it touches;
+// `get()` rethrows its exception.
+class DetachedTask
+{
+public:
+  template <typename Task>
+  explicit DetachedTask(Task task)
+  {
+    auto started = std::make_shared<std::promise<void>>();
+    started_ = started->get_future();
+    auto finished = std::make_shared<std::promise<void>>();
+    finished_ = finished->get_future().share();
+    std::thread([task = std::move(task), started, finished]() mutable {
+      started->set_value();
+      std::exception_ptr failure;
+      {
+        // Moved out so the task's state is released before the caller is told it finished.
+        Task owned_task = std::move(task);
+        try {
+          owned_task();
+        } catch (...) {
+          failure = std::current_exception();
+        }
+      }
+      if (failure != nullptr) {
+        finished->set_exception(failure);
+        return;
+      }
+      finished->set_value();
+    }).detach();
+  }
+
+  template <typename Duration>
+  bool waitForStart(Duration timeout) const
+  {
+    return started_.wait_for(timeout) == std::future_status::ready;
+  }
+
+  template <typename Duration>
+  bool waitFor(Duration timeout) const
+  {
+    return finished_.wait_for(timeout) == std::future_status::ready;
+  }
+
+  bool ready() const
+  {
+    return waitFor(std::chrono::milliseconds(0));
+  }
+
+  void get() const
+  {
+    finished_.get();
+  }
+
+private:
+  std::future<void> started_;
+  std::shared_future<void> finished_;
+};
+
+// Runs `task` like DetachedTask and reports whether it finished within `timeout`.
 template <typename Task>
 bool finishesWithin(std::chrono::milliseconds timeout, Task task)
 {
-  std::promise<void> finished;
-  std::future<void> finished_future = finished.get_future();
-  std::thread([task = std::move(task), finished = std::move(finished)]() mutable {
-    std::exception_ptr failure;
-    {
-      // Moved out so the task's state is released before the caller is told it finished.
-      Task owned_task = std::move(task);
-      try {
-        owned_task();
-      } catch (...) {
-        failure = std::current_exception();
-      }
-    }
-    if (failure != nullptr) {
-      finished.set_exception(failure);
-      return;
-    }
-    finished.set_value();
-  }).detach();
-
-  if (finished_future.wait_for(timeout) != std::future_status::ready) {
+  const DetachedTask detached(std::move(task));
+  if (!detached.waitFor(timeout)) {
     return false;
   }
-  finished_future.get();
+  detached.get();
   return true;
 }
 

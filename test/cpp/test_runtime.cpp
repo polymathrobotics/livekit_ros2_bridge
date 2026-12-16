@@ -51,6 +51,7 @@ namespace livekit_ros2_bridge
 
 namespace
 {
+using test_support::DetachedTask;
 using test_support::ScopedRclcppInit;
 using test_support::spinUntil;
 using test_support::waitForTopicType;
@@ -68,58 +69,6 @@ std::string nextNodeName(const std::string & prefix)
   static std::atomic<size_t> next_suffix{0};
   return prefix + "_" + std::to_string(next_suffix.fetch_add(1));
 }
-
-// Runs a task on a detached thread so shared state keeps it alive if the test abandons it
-// after a timeout instead of joining.
-class DetachedTask
-{
-public:
-  template <typename TaskT>
-  explicit DetachedTask(TaskT task)
-  : completion_promise_(std::make_shared<std::promise<void>>())
-  , completion_future_(completion_promise_->get_future())
-  {
-    auto promise = completion_promise_;
-    std::thread([task = std::move(task), promise]() mutable {
-      try {
-        task();
-      } catch (...) {
-        promise->set_exception(std::current_exception());
-        return;
-      }
-      promise->set_value();
-    }).detach();
-  }
-
-  // Waits for bounded completion instead of joining, so a regression fails the test.
-  bool finishesWithin(std::chrono::milliseconds timeout)
-  {
-    if (completed_) {
-      return true;
-    }
-    if (completion_future_.wait_for(timeout) != std::future_status::ready) {
-      return false;
-    }
-    try {
-      completion_future_.get();
-    } catch (...) {
-      failure_ = std::current_exception();
-    }
-    completed_ = true;
-    return true;
-  }
-
-  std::exception_ptr failure() const
-  {
-    return failure_;
-  }
-
-private:
-  std::shared_ptr<std::promise<void>> completion_promise_;
-  std::future<void> completion_future_;
-  std::exception_ptr failure_;
-  bool completed_ = false;
-};
 
 const std::vector<std::string> & expectedRpcMethods()
 {
@@ -854,37 +803,30 @@ TEST_F(RuntimeTest, ShutdownWaitsForRunningPublishTrackBeforeClearingSubscriptio
     publish_released = true;
     release_publish_promise->set_value();
   };
-  bool cleaned_up = false;
-  bool heartbeat_finished = false;
-  bool executor_finished = false;
-  auto cleanup = [&]() {
-    if (cleaned_up) {
-      return;
-    }
-    cleaned_up = true;
+  const ScopeExit release_on_exit([&]() {
     release_publish_callback();
-    heartbeat_finished = heartbeat_task.finishesWithin(std::chrono::seconds(2));
+    heartbeat_task.waitFor(std::chrono::seconds(2));
     executor->cancel();
-    executor_finished = executor_task.finishesWithin(std::chrono::seconds(2));
-  };
-  const ScopeExit cleanup_guard(cleanup);
+    executor_task.waitFor(std::chrono::seconds(2));
+  });
 
   ASSERT_TRUE(publish_started.wait_for(std::chrono::seconds(1)) == std::future_status::ready)
     << "Publish track callback did not start.";
 
   DetachedTask destroy_task([harness]() { harness->runtime.reset(); });
-  EXPECT_FALSE(destroy_task.finishesWithin(std::chrono::milliseconds(100)))
+  EXPECT_FALSE(destroy_task.waitFor(std::chrono::milliseconds(100)))
     << "Runtime destruction returned while publish track was still running.";
 
   release_publish_callback();
 
-  EXPECT_TRUE(destroy_task.finishesWithin(std::chrono::seconds(1)))
+  EXPECT_TRUE(destroy_task.waitFor(std::chrono::seconds(1)))
     << "Runtime destruction did not finish after releasing publish track.";
-  EXPECT_TRUE(heartbeat_task.finishesWithin(std::chrono::seconds(1))) << "Heartbeat callback did not finish.";
-
-  cleanup();
-  EXPECT_TRUE(heartbeat_finished) << "Heartbeat task did not finish within timeout.";
-  EXPECT_TRUE(executor_finished) << "Executor task did not finish within timeout.";
+  EXPECT_TRUE(heartbeat_task.waitFor(std::chrono::seconds(1))) << "Heartbeat callback did not finish.";
+  executor->cancel();
+  EXPECT_TRUE(executor_task.waitFor(std::chrono::seconds(2))) << "Executor task did not finish within timeout.";
+  destroy_task.get();
+  heartbeat_task.get();
+  executor_task.get();
   EXPECT_EQ(harness->state->published_data_track_names.size(), 1U);
 }
 
@@ -965,23 +907,15 @@ TEST_F(RuntimeTest, DestructionUnblocksInflightRpcServiceCall)
     release_server_promise->set_value();
   };
   bool destroy_started = false;
-  bool cleaned_up = false;
-  bool cleanup_handler_finished = false;
-  bool cleanup_executor_finished = false;
-  auto cleanup = [&]() {
-    if (cleaned_up) {
-      return;
-    }
-    cleaned_up = true;
+  const ScopeExit release_on_exit([&]() {
     release_server_callback();
-    cleanup_handler_finished = handler_task.finishesWithin(std::chrono::seconds(2));
-    if (!destroy_started && cleanup_handler_finished) {
+    const bool handler_finished = handler_task.waitFor(std::chrono::seconds(2));
+    if (!destroy_started && handler_finished) {
       harness->runtime.reset();
     }
     executor->cancel();
-    cleanup_executor_finished = executor_task.finishesWithin(std::chrono::seconds(2));
-  };
-  const ScopeExit cleanup_guard(cleanup);
+    executor_task.waitFor(std::chrono::seconds(2));
+  });
 
   ASSERT_EQ(request_received.wait_for(std::chrono::seconds(2)), std::future_status::ready)
     << "ROS service request was not received.";
@@ -1006,11 +940,12 @@ TEST_F(RuntimeTest, DestructionUnblocksInflightRpcServiceCall)
     ADD_FAILURE() << "Unexpected exception: " << exc.what();
   }
 
-  EXPECT_TRUE(handler_task.finishesWithin(std::chrono::seconds(1))) << "RPC handler task did not finish.";
-
-  cleanup();
-  EXPECT_TRUE(cleanup_handler_finished) << "RPC handler task did not finish during cleanup.";
-  EXPECT_TRUE(cleanup_executor_finished) << "Executor task did not finish within timeout.";
+  EXPECT_TRUE(handler_task.waitFor(std::chrono::seconds(1))) << "RPC handler task did not finish.";
+  release_server_callback();
+  executor->cancel();
+  EXPECT_TRUE(executor_task.waitFor(std::chrono::seconds(2))) << "Executor task did not finish within timeout.";
+  handler_task.get();
+  executor_task.get();
 }
 
 TEST_F(RuntimeTest, CapabilityAdvertisesAudioOutputOnlyWithSinkConfigured)
