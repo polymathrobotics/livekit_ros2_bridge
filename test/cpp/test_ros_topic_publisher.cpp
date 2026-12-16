@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -733,6 +734,7 @@ TEST(TopicPublisherTest, ShutdownWaitsForInFlightPublishAndBlocksLaterPublishes)
   ASSERT_TRUE(state->harness.waitForTopicType<sensor_msgs::msg::BatteryState>(topic));
 
   sensor_msgs::msg::BatteryState message;
+  message.voltage = 48.5F;
   const RosPublishRequest request = makeRequest(topic, message);
   const ScopeExit release_pause_hook([state]() { state->pause_hook.release(); });
 
@@ -752,12 +754,15 @@ TEST(TopicPublisherTest, ShutdownWaitsForInFlightPublishAndBlocksLaterPublishes)
   ASSERT_TRUE(state->harness.spinUntil([&]() { return state->harness.countPublishers(topic) == 0U; }));
   EXPECT_NO_THROW(state->publisher.shutdown());
 
-  state->received_voltages.clear();
   sensor_msgs::msg::BatteryState late_message;
+  late_message.voltage = 49.5F;
   state->publisher.publish("alice", makeRequest(topic, late_message));
 
-  EXPECT_FALSE(
-    state->harness.spinUntil([&]() { return !state->received_voltages.empty(); }, std::chrono::milliseconds(200)));
+  // The in-flight publish may still reach the observer after shutdown.
+  const auto & voltages = state->received_voltages;
+  EXPECT_FALSE(state->harness.spinUntil(
+    [&]() { return std::find(voltages.begin(), voltages.end(), late_message.voltage) != voltages.end(); },
+    kBlockedObservationWindow));
   EXPECT_EQ(state->harness.countPublishers(topic), 0U);
 }
 

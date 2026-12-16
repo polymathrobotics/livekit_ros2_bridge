@@ -573,7 +573,7 @@ TEST_F(RuntimeTest, UserPacketPublishesDirectly)
     });
 
   rclcpp::executors::SingleThreadedExecutor executor;
-  executor.add_node(harness.node);
+  // Only spin the observer so a publish queued on the bridge executor would never run.
   executor.add_node(observer);
   ASSERT_TRUE(waitForTopicType(executor, harness.node, "/battery/cmd", "sensor_msgs/msg/BatteryState"));
 
@@ -590,7 +590,6 @@ TEST_F(RuntimeTest, UserPacketPublishesDirectly)
       .dump();
   harness.fake_room_connection->emitUserPacket(payload, protocol::kPublishRequestTopic, "participant-1");
 
-  EXPECT_FALSE(received_message.has_value());
   ASSERT_TRUE(spinUntil(executor, [&received_message]() { return received_message.has_value(); }));
   EXPECT_NEAR(received_message->voltage, expected_message.voltage, 1e-6F);
   EXPECT_NEAR(received_message->percentage, expected_message.percentage, 1e-6F);
@@ -912,21 +911,14 @@ TEST_F(RuntimeTest, DestructionUnblocksInflightRpcServiceCall)
   ASSERT_TRUE(
     spinUntil(*executor, [&]() { return harness->node->get_service_names_and_types().count(service_name) > 0U; }));
 
-  auto response_promise = std::make_shared<std::promise<std::optional<std::string>>>();
-  auto response_future = response_promise->get_future();
-
   DetachedTask executor_task([executor, harness, server_node]() {
     (void)harness;
     (void)server_node;
     executor->spin();
   });
-  DetachedTask handler_task([harness, call_service, invocation, response_promise]() {
+  DetachedTask handler_task([harness, call_service, invocation]() {
     (void)harness;
-    try {
-      response_promise->set_value(call_service(invocation));
-    } catch (...) {
-      response_promise->set_exception(std::current_exception());
-    }
+    (void)call_service(invocation);
   });
 
   bool server_released = false;
@@ -950,7 +942,7 @@ TEST_F(RuntimeTest, DestructionUnblocksInflightRpcServiceCall)
 
   ASSERT_EQ(request_received.wait_for(std::chrono::seconds(2)), std::future_status::ready)
     << "ROS service request was not received.";
-  EXPECT_EQ(response_future.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout)
+  EXPECT_FALSE(handler_task.waitFor(std::chrono::milliseconds(100)))
     << "RPC handler returned before runtime destruction.";
 
   destroy_started = true;
@@ -958,11 +950,10 @@ TEST_F(RuntimeTest, DestructionUnblocksInflightRpcServiceCall)
     test_support::finishesWithin(std::chrono::seconds(1), [harness]() { harness->runtime.reset(); });
   ASSERT_TRUE(destroy_finished) << "Runtime destruction did not finish within timeout.";
 
-  ASSERT_EQ(response_future.wait_for(std::chrono::seconds(1)), std::future_status::ready)
-    << "RPC handler did not return after runtime destruction.";
+  ASSERT_TRUE(handler_task.waitFor(std::chrono::seconds(1))) << "RPC handler did not return after runtime destruction.";
 
   try {
-    (void)response_future.get();
+    handler_task.get();
     ADD_FAILURE() << "Expected livekit::RpcError";
   } catch (const livekit::RpcError & exc) {
     EXPECT_EQ(exc.code(), protocol::kInternalRpcCode);
@@ -971,11 +962,9 @@ TEST_F(RuntimeTest, DestructionUnblocksInflightRpcServiceCall)
     ADD_FAILURE() << "Unexpected exception: " << exc.what();
   }
 
-  ASSERT_TRUE(handler_task.waitFor(std::chrono::seconds(1))) << "RPC handler task did not finish.";
   release_server_callback();
   executor->cancel();
   ASSERT_TRUE(executor_task.waitFor(std::chrono::seconds(2))) << "Executor task did not finish within timeout.";
-  handler_task.get();
   executor_task.get();
 }
 
