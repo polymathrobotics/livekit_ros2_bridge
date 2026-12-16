@@ -14,7 +14,6 @@
 
 #include "core/rpc_router.hpp"
 
-#include <array>
 #include <exception>
 #include <optional>
 #include <set>
@@ -46,15 +45,6 @@ namespace
 {
 
 const auto kLogger = rclcpp::get_logger("livekit_ros2_bridge.rpc_router");
-
-constexpr std::array<const char *, 6> kMethods{
-  protocol::kCallServiceMethod,
-  protocol::kShowInterfaceMethod,
-  protocol::kListServicesMethod,
-  protocol::kListTopicsMethod,
-  protocol::kTopicEchoOnceMethod,
-  protocol::kCapabilityMethod,
-};
 
 [[noreturn]] void throwRpcError(
   const char * method,
@@ -153,6 +143,15 @@ std::optional<std::string> withCallerIdentity(
 
 }  // namespace
 
+const RpcRouter::Method RpcRouter::kMethods[] = {
+  {protocol::kCallServiceMethod, &RpcRouter::callService},
+  {protocol::kShowInterfaceMethod, &RpcRouter::showInterfaces},
+  {protocol::kListServicesMethod, &RpcRouter::listServices},
+  {protocol::kListTopicsMethod, &RpcRouter::listTopics},
+  {protocol::kTopicEchoOnceMethod, &RpcRouter::requestEchoOnce},
+  {protocol::kCapabilityMethod, &RpcRouter::capability},
+};
+
 RpcRouter::RpcRouter(
   rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
   const AccessPolicy & policy,
@@ -177,25 +176,19 @@ bool RpcRouter::registerRpcs(RoomConnection & connection)
   registered_connection_ = &connection;
   bool all_registered = true;
 
-  // Registration is best-effort rather than transactional so one failure does
-  // not hide other methods that can still be served on this connection.
-  all_registered = registerHandler(connection, protocol::kCallServiceMethod, &RpcRouter::callService) && all_registered;
-  all_registered =
-    registerHandler(connection, protocol::kShowInterfaceMethod, &RpcRouter::showInterfaces) && all_registered;
-  all_registered =
-    registerHandler(connection, protocol::kListServicesMethod, &RpcRouter::listServices) && all_registered;
-  all_registered = registerHandler(connection, protocol::kListTopicsMethod, &RpcRouter::listTopics) && all_registered;
-  all_registered =
-    registerHandler(connection, protocol::kTopicEchoOnceMethod, &RpcRouter::requestEchoOnce) && all_registered;
-  all_registered = registerHandler(connection, protocol::kCapabilityMethod, &RpcRouter::capability) && all_registered;
+  for (const auto & method : kMethods) {
+    if (!registerHandler(connection, method)) {
+      all_registered = false;
+    }
+  }
 
   return all_registered;
 }
 
-bool RpcRouter::registerHandler(RoomConnection & connection, const char * method, HandlerMethod handler)
+bool RpcRouter::registerHandler(RoomConnection & connection, const Method & method)
 {
   return connection.registerRpc(
-    method, [this, gate = handler_gate_, handler](const livekit::RpcInvocationData & invocation) {
+    method.name, [this, gate = handler_gate_, handler = method.handler](const livekit::RpcInvocationData & invocation) {
       std::optional<std::string> result;
       if (!gate->run([&]() { result = (this->*handler)(invocation); })) {
         throw livekit::RpcError(protocol::kInternalRpcCode, "Bridge is shutting down.");
@@ -213,8 +206,8 @@ void RpcRouter::unregisterRpcs() noexcept
   RoomConnection & connection = *registered_connection_;
   registered_connection_ = nullptr;
 
-  for (const char * method : kMethods) {
-    (void)connection.unregisterRpc(method);
+  for (const auto & method : kMethods) {
+    connection.unregisterRpc(method.name);
   }
 }
 

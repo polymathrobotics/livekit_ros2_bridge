@@ -193,13 +193,12 @@ public:
     return registerRpcLocked(method);
   }
 
-  bool unregisterRpc(const std::string & method) override
+  void unregisterRpc(const std::string & method) override
   {
     std::lock_guard<std::mutex> lock(mutex_);
     // LiveKit dispatch reads its method map without synchronizing with unregisterRpcMethod().
     // The router has closed admission, so leave SDK-owned handlers in place until room teardown.
     rpc_handlers_.erase(method);
-    return true;
   }
 
   void publishData(

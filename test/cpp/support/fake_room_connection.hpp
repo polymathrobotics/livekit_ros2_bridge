@@ -168,13 +168,12 @@ public:
     return true;
   }
 
-  bool unregisterRpc(const std::string & method) override
+  void unregisterRpc(const std::string & method) override
   {
     std::lock_guard<std::mutex> lock(mutex_);
     state->event_log.push_back("unregister:" + method);
     state->unregistered_rpc_methods.push_back(method);
     state->rpc_handlers.erase(method);
-    return true;
   }
 
   void publishData(

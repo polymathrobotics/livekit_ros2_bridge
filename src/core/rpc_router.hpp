@@ -68,7 +68,15 @@ public:
 private:
   using HandlerMethod = std::optional<std::string> (RpcRouter::*)(const livekit::RpcInvocationData &);
 
-  bool registerHandler(RoomConnection & connection, const char * method, HandlerMethod handler);
+  struct Method
+  {
+    const char * name;
+    HandlerMethod handler;
+  };
+
+  static const Method kMethods[];
+
+  bool registerHandler(RoomConnection & connection, const Method & method);
   void unregisterRpcs() noexcept;
 
   rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph_;
