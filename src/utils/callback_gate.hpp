@@ -99,12 +99,11 @@ private:
 
   void leave()
   {
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      --active_;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (--active_ == 0U) {
+      // A waiter can destroy the gate as soon as it sees zero active callbacks.
+      idle_.notify_all();
     }
-
-    idle_.notify_all();
   }
 
   mutable std::mutex mutex_;

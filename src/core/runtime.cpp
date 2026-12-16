@@ -20,8 +20,10 @@
 #include <exception>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -41,6 +43,7 @@ namespace
 {
 
 constexpr auto kDiagnosticsPeriod = std::chrono::milliseconds(1000);
+constexpr std::size_t kMaxPendingHeartbeats = 64U;
 
 template <typename StreamConfig>
 std::vector<std::string> otherSourceIds(const StreamConfig & config)
@@ -106,9 +109,20 @@ Runtime::Runtime(Runtime::NodeInterfaces interfaces, std::unique_ptr<RoomConnect
     makeCapabilityFeatures(config_))
 , watchdog_(config_.watchdog, logger_)
 {
+  try {
+    start(interfaces);
+  } catch (...) {
+    // A failed constructor has no destructor to drain callbacks or join the heartbeat thread.
+    shutdown();
+    throw;
+  }
+}
+
+void Runtime::start(NodeInterfaces interfaces)
+{
   subscription_lease_manager_.startPruneTimer(
-    interfaces.get_node_base_interface(), interfaces.get_node_timers_interface(), [this]() {
-      (void)callback_gate_.run([this]() { subscription_lease_manager_.pruneExpiredLeases(); });
+    interfaces.get_node_base_interface(), interfaces.get_node_timers_interface(), [this, gate = callback_gate_]() {
+      (void)gate->run([this]() { subscription_lease_manager_.pruneExpiredLeases(); });
     });
 
   // Created only when a sink is configured, so an unconfigured bridge ignores track events.
@@ -122,7 +136,7 @@ Runtime::Runtime(Runtime::NodeInterfaces interfaces, std::unique_ptr<RoomConnect
     rclcpp::create_publisher<diagnostic_msgs::msg::DiagnosticArray>(interfaces, "/diagnostics", rclcpp::QoS(10));
   diagnostics_timer_ = rclcpp::create_wall_timer(
     kDiagnosticsPeriod,
-    [this]() { (void)callback_gate_.run([this]() { publishDiagnostics(); }); },
+    [this, gate = callback_gate_]() { (void)gate->run([this]() { publishDiagnostics(); }); },
     nullptr,
     interfaces.get_node_base_interface().get(),
     interfaces.get_node_timers_interface().get());
@@ -132,21 +146,35 @@ Runtime::Runtime(Runtime::NodeInterfaces interfaces, std::unique_ptr<RoomConnect
     throw std::runtime_error("Failed to register required RPC methods");
   }
 
+  heartbeat_thread_ = std::thread([this]() { processHeartbeats(); });
   room_connection_->start(config_.livekit, makeRoomCallbacks());
 }
 
 Runtime::~Runtime()
 {
-  if (callback_gate_.close()) {
-    LogEvent(logger_, "node_shutdown_start").info();
+  shutdown();
+}
+
+void Runtime::shutdown()
+{
+  callback_gate_->close();
+  {
+    std::lock_guard<std::mutex> lock(heartbeat_mutex_);
+    stopping_heartbeats_ = true;
+    pending_heartbeats_.clear();
   }
+  heartbeat_ready_.notify_one();
 
   rpc_router_.beginShutdown();
+  LogEvent(logger_, "node_shutdown_start").info();
+  ros_service_caller_.shutdown();
   diagnostics_timer_.reset();
   watchdog_.stop();
-  callback_gate_.waitForIdle();
-  ros_service_caller_.shutdown();
+  callback_gate_->waitForIdle();
   rpc_router_.waitForHandlers();
+  if (heartbeat_thread_.joinable()) {
+    heartbeat_thread_.join();
+  }
   subscription_lease_manager_.shutdown();
   ros_topic_publisher_.shutdown();
   // Destroy the audio output manager before the room stops: it flips every
@@ -173,19 +201,20 @@ void Runtime::runGuardedCallback(EventThrottle & throttle, const char * event_na
 
 RoomEventCallbacks Runtime::makeRoomCallbacks()
 {
+  const auto gate = callback_gate_;
   RoomEventCallbacks callbacks;
-  callbacks.on_state_changed = [this](livekit::ConnectionState state) {
-    (void)callback_gate_.run([this, state]() { onConnectionStateChanged(state); });
+  callbacks.on_state_changed = [this, gate](livekit::ConnectionState state) {
+    (void)gate->run([this, state]() { onConnectionStateChanged(state); });
   };
-  callbacks.on_user_packet_received = [this](const livekit::UserDataPacketEvent & event) {
-    (void)callback_gate_.run([this, &event]() {
+  callbacks.on_user_packet_received = [this, gate](const livekit::UserDataPacketEvent & event) {
+    (void)gate->run([this, &event]() {
       runGuardedCallback(packet_handler_failed_throttle_, "livekit_packet_handler_failed", [this, &event]() {
         onUserPacketReceived(event);
       });
     });
   };
-  callbacks.on_participant_disconnected = [this](const livekit::ParticipantDisconnectedEvent & event) {
-    (void)callback_gate_.run([this, &event]() {
+  callbacks.on_participant_disconnected = [this, gate](const livekit::ParticipantDisconnectedEvent & event) {
+    (void)gate->run([this, &event]() {
       runGuardedCallback(
         participant_disconnected_failed_throttle_, "livekit_participant_disconnected_failed", [this, &event]() {
           if (audio_output_manager_ != nullptr) {
@@ -204,28 +233,24 @@ RoomEventCallbacks Runtime::makeRoomCallbacks()
     audio::AudioOutputManager * audio_output_manager = audio_output_manager_.get();
     // Readers survive a reconnect; catching up only subscribes output tracks
     // the snapshot reports as not yet subscribed, including re-announced ones.
-    callbacks.on_remote_tracks_ready = [this, audio_output_manager]() {
-      (void)callback_gate_.run([audio_output_manager]() { audio_output_manager->onConnected(); });
+    callbacks.on_remote_tracks_ready = [gate, audio_output_manager]() {
+      (void)gate->run([audio_output_manager]() { audio_output_manager->onConnected(); });
     };
-    callbacks.on_remote_track_published = [this, audio_output_manager](const RemoteTrackEvent & event) {
-      (void)callback_gate_.run(
-        [audio_output_manager, &event]() { audio_output_manager->onRemoteTrackPublished(event); });
+    callbacks.on_remote_track_published = [gate, audio_output_manager](const RemoteTrackEvent & event) {
+      (void)gate->run([audio_output_manager, &event]() { audio_output_manager->onRemoteTrackPublished(event); });
     };
-    callbacks.on_remote_track_unpublished = [this, audio_output_manager](const RemoteTrackEvent & event) {
-      (void)callback_gate_.run(
-        [audio_output_manager, &event]() { audio_output_manager->onRemoteTrackUnpublished(event); });
+    callbacks.on_remote_track_unpublished = [gate, audio_output_manager](const RemoteTrackEvent & event) {
+      (void)gate->run([audio_output_manager, &event]() { audio_output_manager->onRemoteTrackUnpublished(event); });
     };
-    callbacks.on_remote_track_subscribed = [this, audio_output_manager](const RemoteTrackEvent & event) {
-      (void)callback_gate_.run(
-        [audio_output_manager, &event]() { audio_output_manager->onRemoteTrackSubscribed(event); });
+    callbacks.on_remote_track_subscribed = [gate, audio_output_manager](const RemoteTrackEvent & event) {
+      (void)gate->run([audio_output_manager, &event]() { audio_output_manager->onRemoteTrackSubscribed(event); });
     };
-    callbacks.on_remote_track_unsubscribed = [this, audio_output_manager](const RemoteTrackEvent & event) {
-      (void)callback_gate_.run(
-        [audio_output_manager, &event]() { audio_output_manager->onRemoteTrackUnsubscribed(event); });
+    callbacks.on_remote_track_unsubscribed = [gate, audio_output_manager](const RemoteTrackEvent & event) {
+      (void)gate->run([audio_output_manager, &event]() { audio_output_manager->onRemoteTrackUnsubscribed(event); });
     };
     callbacks.on_remote_track_subscription_failed =
-      [this, audio_output_manager](const RemoteTrackSubscriptionFailedEvent & event) {
-        (void)callback_gate_.run(
+      [gate, audio_output_manager](const RemoteTrackSubscriptionFailedEvent & event) {
+        (void)gate->run(
           [audio_output_manager, &event]() { audio_output_manager->onRemoteTrackSubscriptionFailed(event); });
       };
   }
@@ -235,30 +260,56 @@ RoomEventCallbacks Runtime::makeRoomCallbacks()
 
 void Runtime::onUserPacketReceived(const livekit::UserDataPacketEvent & event)
 {
-  const std::string topic = event.topic;
-  const std::string requester = event.participant == nullptr ? "" : event.participant->identity();
+  const auto & topic = event.topic;
+  std::string requester = event.participant == nullptr ? "" : event.participant->identity();
 
   if (topic == protocol::kPublishRequestTopic) {
     ros_topic_publisher_.handlePayload(requester, event.data);
     return;
   }
 
-  if (topic == protocol::kHeartbeatTopic) {
-    subscription_lease_manager_.handleHeartbeatPayload(requester, event.data);
-    return;
+  const bool heartbeat = topic == protocol::kHeartbeatTopic;
+  if (heartbeat) {
+    std::lock_guard<std::mutex> lock(heartbeat_mutex_);
+    if (stopping_heartbeats_) {
+      return;
+    }
+    if (pending_heartbeats_.size() < kMaxPendingHeartbeats) {
+      pending_heartbeats_.push_back({std::move(requester), event.data});
+      heartbeat_ready_.notify_one();
+      return;
+    }
   }
 
-  const std::size_t pending = unsupported_topic_throttle_.record();
+  const std::size_t pending = (heartbeat ? heartbeat_queue_full_throttle_ : unsupported_topic_throttle_).record();
   if (pending == 0U) {
     return;
   }
 
   LogEvent(logger_, "livekit_packet_dropped")
-    .field("reason", "unsupported_topic")
+    .field("reason", heartbeat ? "heartbeat_queue_full" : "unsupported_topic")
     .fieldOr("topic", topic)
     .fieldOr("requester_identity", requester)
     .field("count", pending)
     .warn();
+}
+
+void Runtime::processHeartbeats()
+{
+  while (true) {
+    std::unique_lock<std::mutex> lock(heartbeat_mutex_);
+    heartbeat_ready_.wait(lock, [this]() { return stopping_heartbeats_ || !pending_heartbeats_.empty(); });
+    if (stopping_heartbeats_) {
+      return;
+    }
+    auto heartbeat = std::move(pending_heartbeats_.front());
+    pending_heartbeats_.pop_front();
+    lock.unlock();
+
+    runGuardedCallback(packet_handler_failed_throttle_, "livekit_packet_handler_failed", [this, &heartbeat]() {
+      subscription_lease_manager_.handleHeartbeatPayload(heartbeat.requester, heartbeat.data);
+    });
+  }
 }
 
 void Runtime::onConnectionStateChanged(livekit::ConnectionState state)

@@ -16,8 +16,14 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include "core/connection_watchdog.hpp"
 #include "core/room_connection.hpp"
@@ -74,7 +80,10 @@ public:
   Runtime & operator=(Runtime &&) = delete;
 
 private:
+  void start(NodeInterfaces interfaces);
+  void shutdown();
   void onUserPacketReceived(const livekit::UserDataPacketEvent & event);
+  void processHeartbeats();
   void onConnectionStateChanged(livekit::ConnectionState state);
   void publishDiagnostics();
   RoomEventCallbacks makeRoomCallbacks();
@@ -86,7 +95,8 @@ private:
   rclcpp::Clock::SharedPtr clock_;
   rclcpp::Logger logger_;
   RuntimeConfig config_;
-  CallbackGate callback_gate_;
+  // Timers and SDK callbacks can outlive Runtime. They retain the gate and borrow this only inside run().
+  std::shared_ptr<CallbackGate> callback_gate_ = std::make_shared<CallbackGate>();
   std::unique_ptr<RoomConnection> room_connection_;
   RosTopicPublisher ros_topic_publisher_;
   RosServiceCaller ros_service_caller_;
@@ -98,7 +108,21 @@ private:
   rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diagnostics_publisher_;
   rclcpp::TimerBase::SharedPtr diagnostics_timer_;
 
+  // Publishing heartbeat replies waits for the SDK to process more events on its delegate thread.
+  struct Heartbeat
+  {
+    std::string requester;
+    std::vector<std::uint8_t> data;
+  };
+
+  std::mutex heartbeat_mutex_;
+  std::condition_variable heartbeat_ready_;
+  std::deque<Heartbeat> pending_heartbeats_;
+  bool stopping_heartbeats_ = false;
+  std::thread heartbeat_thread_;
+
   // Packets arrive on LiveKit SDK delegate threads, which the bridge cannot assume are serialized.
+  EventThrottle heartbeat_queue_full_throttle_{kLogThrottle};
   EventThrottle unsupported_topic_throttle_{kLogThrottle};
   EventThrottle packet_handler_failed_throttle_{kLogThrottle};
   EventThrottle participant_disconnected_failed_throttle_{kLogThrottle};

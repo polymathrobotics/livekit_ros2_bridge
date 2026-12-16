@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <map>
 #include <memory>
@@ -71,6 +72,7 @@ struct FakeRoomConnectionState
   RoomEventCallbacks callbacks;
   livekit::ConnectionState connection_state = livekit::ConnectionState::Disconnected;
   bool started = false;
+  bool throw_on_start = false;
   bool stopped = false;
   std::string access_token;
 
@@ -147,6 +149,9 @@ public:
     state->access_token = std::move(config.access_token);
     state->callbacks = std::move(callbacks);
     state->connection_state = livekit::ConnectionState::Disconnected;
+    if (state->throw_on_start) {
+      throw std::runtime_error("simulated room start failure");
+    }
   }
 
   bool registerRpc(const std::string & method, livekit::LocalParticipant::RpcHandler handler) override
@@ -185,6 +190,14 @@ public:
     }
     state->event_log.push_back("publish_data:" + topic);
     state->published_data_calls.push_back(PublishedDataCall{payload, reliable, destination_identities, topic});
+    data_published_.notify_all();
+  }
+
+  bool waitForDataCalls(std::size_t count)
+  {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return data_published_.wait_for(
+      lock, std::chrono::seconds(2), [this, count]() { return state->published_data_calls.size() >= count; });
   }
 
   std::shared_ptr<livekit::LocalDataTrack> publishDataTrack(const std::string & name) override
@@ -744,6 +757,7 @@ private:
   }
 
   mutable std::mutex mutex_;
+  std::condition_variable data_published_;
   std::atomic<int> next_track_id_{1};
   std::map<const livekit::LocalDataTrack *, std::string> data_track_names_;
   std::map<const livekit::LocalVideoTrack *, std::string> video_track_names_;
