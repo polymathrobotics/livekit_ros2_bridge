@@ -24,7 +24,6 @@
 #include <utility>
 #include <vector>
 
-#include "core/ros_executor_queue.hpp"
 #include "core/ros_service_caller.hpp"
 #include "core/subscription_lease_manager.hpp"
 #include "livekit/rpc_error.h"
@@ -157,13 +156,11 @@ std::optional<std::string> withCallerIdentity(
 RpcRouter::RpcRouter(
   rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
   const AccessPolicy & policy,
-  RosExecutorQueue & queue,
   RosServiceCaller & caller,
   SubscriptionLeaseManager & lease_manager,
   CapabilityFeatures features)
 : graph_(std::move(graph))
 , policy_(policy)
-, queue_(queue)
 , caller_(caller)
 , lease_manager_(lease_manager)
 , features_(std::move(features))
@@ -171,7 +168,8 @@ RpcRouter::RpcRouter(
 
 RpcRouter::~RpcRouter()
 {
-  unregisterRpcs();
+  beginShutdown();
+  waitForHandlers();
 }
 
 bool RpcRouter::registerRpcs(RoomConnection & connection)
@@ -183,27 +181,39 @@ bool RpcRouter::registerRpcs(RoomConnection & connection)
   // not hide other methods that can still be served on this connection.
   all_registered = connection.registerRpc(
                      protocol::kCallServiceMethod,
-                     [this](const livekit::RpcInvocationData & invocation) { return callService(invocation); }) &&
+                     [this](const livekit::RpcInvocationData & invocation) {
+                       return runHandler([this, &invocation]() { return callService(invocation); });
+                     }) &&
                    all_registered;
   all_registered = connection.registerRpc(
                      protocol::kShowInterfaceMethod,
-                     [this](const livekit::RpcInvocationData & invocation) { return showInterfaces(invocation); }) &&
+                     [this](const livekit::RpcInvocationData & invocation) {
+                       return runHandler([this, &invocation]() { return showInterfaces(invocation); });
+                     }) &&
                    all_registered;
   all_registered = connection.registerRpc(
                      protocol::kListServicesMethod,
-                     [this](const livekit::RpcInvocationData & invocation) { return listServices(invocation); }) &&
+                     [this](const livekit::RpcInvocationData & invocation) {
+                       return runHandler([this, &invocation]() { return listServices(invocation); });
+                     }) &&
                    all_registered;
   all_registered = connection.registerRpc(
                      protocol::kListTopicsMethod,
-                     [this](const livekit::RpcInvocationData & invocation) { return listTopics(invocation); }) &&
+                     [this](const livekit::RpcInvocationData & invocation) {
+                       return runHandler([this, &invocation]() { return listTopics(invocation); });
+                     }) &&
                    all_registered;
   all_registered = connection.registerRpc(
                      protocol::kTopicEchoOnceMethod,
-                     [this](const livekit::RpcInvocationData & invocation) { return requestEchoOnce(invocation); }) &&
+                     [this](const livekit::RpcInvocationData & invocation) {
+                       return runHandler([this, &invocation]() { return requestEchoOnce(invocation); });
+                     }) &&
                    all_registered;
   all_registered = connection.registerRpc(
                      protocol::kCapabilityMethod,
-                     [this](const livekit::RpcInvocationData & invocation) { return capability(invocation); }) &&
+                     [this](const livekit::RpcInvocationData & invocation) {
+                       return runHandler([this, &invocation]() { return capability(invocation); });
+                     }) &&
                    all_registered;
 
   return all_registered;
@@ -223,6 +233,27 @@ void RpcRouter::unregisterRpcs() noexcept
   }
 }
 
+void RpcRouter::beginShutdown() noexcept
+{
+  unregisterRpcs();
+  (void)handler_gate_.close();
+}
+
+void RpcRouter::waitForHandlers()
+{
+  handler_gate_.waitForIdle();
+}
+
+std::optional<std::string> RpcRouter::runHandler(const std::function<std::optional<std::string>()> & handler)
+{
+  std::optional<std::string> result;
+  const bool accepted = handler_gate_.run([&handler, &result]() { result = handler(); });
+  if (!accepted) {
+    throw livekit::RpcError(protocol::kInternalRpcCode, "Bridge is shutting down.");
+  }
+  return result;
+}
+
 std::optional<std::string> RpcRouter::callService(const livekit::RpcInvocationData & invocation)
 {
   return withCallerIdentity(protocol::kCallServiceMethod, invocation, [this, &invocation]() {
@@ -239,15 +270,9 @@ std::optional<std::string> RpcRouter::callService(const livekit::RpcInvocationDa
       throw livekit::RpcError(protocol::kForbiddenRpcCode, "ROS service '" + request.name + "' not permitted.");
     }
 
-    // Keep the normalized service name available after request ownership moves to the executor.
     const std::string service = request.name;
     try {
-      auto submit_future =
-        queue_.submit([this, requester_identity = invocation.caller_identity, request = std::move(request)]() mutable {
-          return caller_.call(requester_identity, request);
-        });
-      auto result_future = submit_future.get();
-
+      auto result_future = caller_.call(invocation.caller_identity, request);
       return protocol::services::serialize(result_future.get());
     } catch (const std::exception & exc) {
       throwRpcError(protocol::kCallServiceMethod, invocation, exc, std::string_view(service));
@@ -280,10 +305,9 @@ std::optional<std::string> RpcRouter::listServices(const livekit::RpcInvocationD
 {
   return withCallerIdentity(protocol::kListServicesMethod, invocation, [this, &invocation]() {
     auto request = protocol::resources::parse(invocation.payload);
-    auto future = queue_.submit([this, request = std::move(request)]() mutable {
-      return filterResources(graph_->get_service_names_and_types(), policy_, AccessOperation::CallService, request);
-    });
-    return protocol::resources::serializeServices(future.get());
+    const auto resources = graph_->get_service_names_and_types();
+    return protocol::resources::serializeServices(
+      filterResources(resources, policy_, AccessOperation::CallService, request));
   });
 }
 
@@ -291,10 +315,9 @@ std::optional<std::string> RpcRouter::listTopics(const livekit::RpcInvocationDat
 {
   return withCallerIdentity(protocol::kListTopicsMethod, invocation, [this, &invocation]() {
     auto request = protocol::resources::parse(invocation.payload);
-    auto future = queue_.submit([this, request = std::move(request)]() mutable {
-      return filterResources(graph_->get_topic_names_and_types(), policy_, AccessOperation::Subscribe, request);
-    });
-    return protocol::resources::serializeTopics(future.get());
+    const auto resources = graph_->get_topic_names_and_types();
+    return protocol::resources::serializeTopics(
+      filterResources(resources, policy_, AccessOperation::Subscribe, request));
   });
 }
 
@@ -317,14 +340,9 @@ std::optional<std::string> RpcRouter::requestEchoOnce(const livekit::RpcInvocati
       throw livekit::RpcError(protocol::kForbiddenRpcCode, "ROS topic '" + request.name + "' not permitted.");
     }
 
-    // The lookup + dispatch reads the shared subscription map, which the ROS executor owns; marshal
-    // it there (the callService pattern) and block only on the tiny sent/none outcome. The byte
-    // stream the dispatch may trigger is itself non-blocking, so the executor is never stuck on it.
-    auto future = queue_.submit(
-      [this, kind = request.kind, name = request.name, requester_identity = invocation.caller_identity]() {
-        return lease_manager_.dispatchEchoOnce(kind, name, requester_identity);
-      });
-    return protocol::echo_once::serialize(future.get());
+    // Direct dispatch; the lease manager synchronizes its shared subscription state internally.
+    return protocol::echo_once::serialize(
+      lease_manager_.dispatchEchoOnce(request.kind, request.name, invocation.caller_identity));
   });
 }
 

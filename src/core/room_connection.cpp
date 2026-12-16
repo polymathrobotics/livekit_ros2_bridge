@@ -537,8 +537,8 @@ public:
       // One backstop for the whole body: the ByteStreamWriter constructor, the write, and both
       // close() calls are uncancellable FFI that throw (per the SDK header) on transfer errors and
       // teardown races. An exception escaping a detached thread calls std::terminate() and aborts
-      // the process, so — like RosExecutorQueue::drain() — nothing is allowed past this boundary,
-      // and every failure is logged here exactly once.
+      // the process, so nothing is allowed past this boundary, and every failure is logged
+      // here exactly once.
       try {
         auto participant = lockedLocalParticipant(room);
         if (participant == nullptr) {

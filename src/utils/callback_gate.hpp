@@ -70,16 +70,30 @@ public:
     return true;
   }
 
-  // Closes the gate and waits for active callbacks. The return value is true
-  // only for the caller that first closed the gate. ExcludingCurrentThread is
-  // supported by exclusive gates, where there can be only one active owner.
-  bool closeAndWait(WaitMode wait_mode = WaitMode::AllCallbacks)
+  // Closes admission without waiting. Returns true only for the first close.
+  bool close()
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const bool first_close = !closed_;
+    closed_ = true;
+    return first_close;
+  }
+
+  // Waits for active callbacks without closing admission. ExcludingCurrentThread
+  // is supported by exclusive gates, where there can be only one active owner.
+  void waitForIdle(WaitMode wait_mode = WaitMode::AllCallbacks)
   {
     const auto caller = wait_mode == WaitMode::ExcludingCurrentThread ? std::this_thread::get_id() : std::thread::id{};
     std::unique_lock<std::mutex> lock(mutex_);
-    const bool first_close = !closed_;
-    closed_ = true;
     idle_.wait(lock, [this, wait_mode, caller]() { return activeCallbacksToWaitFor(caller, wait_mode) == 0U; });
+  }
+
+  // Closes admission and waits for active callbacks. Returns true only for the
+  // first close. ExcludingCurrentThread skips the current exclusive owner.
+  bool closeAndWait(WaitMode wait_mode = WaitMode::AllCallbacks)
+  {
+    const bool first_close = close();
+    waitForIdle(wait_mode);
     return first_close;
   }
 

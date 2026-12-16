@@ -16,13 +16,11 @@
 
 #include <atomic>
 #include <chrono>
-#include <functional>
 #include <memory>
 #include <string>
 
 #include "core/connection_watchdog.hpp"
 #include "core/room_connection.hpp"
-#include "core/ros_executor_queue.hpp"
 #include "core/ros_service_caller.hpp"
 #include "core/ros_topic_publisher.hpp"
 #include "core/rpc_router.hpp"
@@ -77,7 +75,6 @@ public:
 
 private:
   void onUserPacketReceived(const livekit::UserDataPacketEvent & event);
-  void submitRosWork(std::function<void()> work);
   void onConnectionStateChanged(livekit::ConnectionState state);
   void publishDiagnostics();
   RoomEventCallbacks makeRoomCallbacks();
@@ -89,7 +86,6 @@ private:
   RuntimeConfig config_;
   CallbackGate callback_gate_;
   std::unique_ptr<RoomConnection> room_connection_;
-  RosExecutorQueue ros_executor_queue_;
   RosTopicPublisher ros_topic_publisher_;
   RosServiceCaller ros_service_caller_;
   SubscriptionLeaseManager subscription_lease_manager_;

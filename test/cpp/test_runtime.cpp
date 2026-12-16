@@ -31,12 +31,15 @@
 #include "core/runtime_config.hpp"
 #include "diagnostic_msgs/msg/diagnostic_array.hpp"
 #include "gtest/gtest.h"
+#include "livekit/rpc_error.h"
 #include "nlohmann/json.hpp"
 #include "protocol/cdr.hpp"
 #include "protocol/constants.hpp"
 #include "rclcpp/serialization.hpp"
 #include "sensor_msgs/msg/battery_state.hpp"
 #include "sensor_msgs/msg/image.hpp"
+#include "std_srvs/srv/set_bool.hpp"
+#include "support/detached_task.hpp"
 #include "support/fake_room_connection.hpp"
 #include "support/ros_test_support.hpp"
 #include "support/scoped_log_capture.hpp"
@@ -538,7 +541,7 @@ TEST_F(RuntimeTest, VideoTrackTeardownHappensBeforeRoomStop)
   EXPECT_EQ(harness.state->unpublished_video_track_names, (std::vector<std::string>{track_name}));
 }
 
-TEST_F(RuntimeTest, UserPacketPublishesAfterExecutorDispatch)
+TEST_F(RuntimeTest, UserPacketPublishesDirectly)
 {
   auto options = makeStaticTokenOptions();
   options.append_parameter_override("access.rules.publish.allow", std::vector<std::string>{"/battery/cmd"});
@@ -576,7 +579,7 @@ TEST_F(RuntimeTest, UserPacketPublishesAfterExecutorDispatch)
   EXPECT_NEAR(received_message->percentage, expected_message.percentage, 1e-6F);
 }
 
-TEST_F(RuntimeTest, UserPacketDropsUnsupportedTopicsWithoutExecutorDispatch)
+TEST_F(RuntimeTest, UserPacketDropsUnsupportedTopics)
 {
   auto options = makeStaticTokenOptions();
   options.append_parameter_override("access.rules.publish.allow", std::vector<std::string>{"/battery/cmd"});
@@ -781,12 +784,15 @@ TEST_F(RuntimeTest, ShutdownWaitsForRunningPublishTrackBeforeClearingSubscriptio
 
   const std::string heartbeat =
     R"({"subscriptions":[{"kind":"topic","name":"/battery","delivery_preferences":{"interval_ms":125}}]})";
-  harness.fake_room_connection->emitUserPacket(heartbeat, protocol::kHeartbeatTopic, "participant-1");
+  std::thread heartbeat_thread([&harness, &heartbeat]() {
+    harness.fake_room_connection->emitUserPacket(heartbeat, protocol::kHeartbeatTopic, "participant-1");
+  });
 
   const bool publish_started_ready = publish_started.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
   EXPECT_TRUE(publish_started_ready);
   if (!publish_started_ready) {
     release_publish_promise.set_value();
+    heartbeat_thread.join();
     executor.cancel();
     executor_thread.join();
     return;
@@ -805,10 +811,72 @@ TEST_F(RuntimeTest, ShutdownWaitsForRunningPublishTrackBeforeClearingSubscriptio
 
   EXPECT_EQ(destroy_finished.wait_for(std::chrono::seconds(1)), std::future_status::ready);
   destroy_thread.join();
+  heartbeat_thread.join();
   executor.cancel();
   executor_thread.join();
 
   EXPECT_EQ(harness.state->published_data_track_names.size(), 1U);
+}
+
+TEST_F(RuntimeTest, DestructionUnblocksInflightRpcServiceCall)
+{
+  auto options = makeStaticTokenOptions();
+  options.append_parameter_override("access.rules.service.allow", std::vector<std::string>{"*"});
+  auto harness = std::make_shared<RuntimeHarness>(makeRuntimeHarness(options));
+  const auto call_service_entry = harness->state->rpc_handlers.find(protocol::kCallServiceMethod);
+  ASSERT_NE(call_service_entry, harness->state->rpc_handlers.end());
+  const livekit::LocalParticipant::RpcHandler call_service = call_service_entry->second;
+
+  std_srvs::srv::SetBool::Request service_request;
+  service_request.data = true;
+  const std::string payload =
+    nlohmann::json{
+      {"service", "/runtime_shutdown_blocked_service"},
+      {"interface_type", "std_srvs/srv/SetBool"},
+      {"request", protocol::cdr::serialize(serializeMessage(service_request))},
+      {"timeout_ms", 10000},
+    }
+      .dump();
+  livekit::RpcInvocationData invocation;
+  invocation.caller_identity = "participant-1";
+  invocation.payload = payload;
+  invocation.request_id = "shutdown-blocked-call";
+  invocation.response_timeout_sec = 0.0;
+
+  struct InflightCall
+  {
+    livekit::LocalParticipant::RpcHandler handler;
+    livekit::RpcInvocationData invocation;
+    std::promise<std::optional<std::string>> response;
+  };
+
+  auto inflight = std::make_shared<InflightCall>(InflightCall{call_service, std::move(invocation), {}});
+  auto response_future = inflight->response.get_future();
+  auto handler_started_promise = std::make_shared<std::promise<void>>();
+  auto handler_started = handler_started_promise->get_future();
+  std::thread([inflight, handler_started_promise]() {
+    handler_started_promise->set_value();
+    try {
+      inflight->response.set_value(inflight->handler(inflight->invocation));
+    } catch (...) {
+      inflight->response.set_exception(std::current_exception());
+    }
+  }).detach();
+
+  ASSERT_EQ(handler_started.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+  ASSERT_EQ(response_future.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout);
+
+  const bool destroyed =
+    test_support::finishesWithin(std::chrono::seconds(1), [harness]() { harness->runtime.reset(); });
+  EXPECT_TRUE(destroyed);
+
+  ASSERT_EQ(response_future.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+  try {
+    (void)response_future.get();
+    ADD_FAILURE() << "Expected livekit::RpcError";
+  } catch (const livekit::RpcError & exc) {
+    EXPECT_EQ(exc.code(), protocol::kInternalRpcCode);
+  }
 }
 
 TEST_F(RuntimeTest, CapabilityAdvertisesAudioOutputOnlyWithSinkConfigured)

@@ -138,7 +138,7 @@ void runOnThreads(std::size_t thread_count, Work work)
 
 }  // namespace
 
-// Sites such as SDK callbacks and executor-queue submitters share one throttle across threads.
+// Sites such as SDK callbacks and RPC handlers share one throttle across threads.
 TEST(EventThrottleTest, ConcurrentCallersEmitOnlyOncePerInterval)
 {
   constexpr std::size_t kRounds = 200U;

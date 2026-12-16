@@ -17,6 +17,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -80,7 +82,6 @@ Runtime::Runtime(Runtime::NodeInterfaces interfaces, std::unique_ptr<RoomConnect
 , logger_(interfaces.get_node_logging_interface()->get_logger())
 , config_(std::move(config))
 , room_connection_(std::move(connection))
-, ros_executor_queue_(interfaces)
 , ros_topic_publisher_(
     interfaces.get_node_topics_interface(), interfaces.get_node_graph_interface(), config_.access_policy)
 , ros_service_caller_(
@@ -100,7 +101,6 @@ Runtime::Runtime(Runtime::NodeInterfaces interfaces, std::unique_ptr<RoomConnect
 , rpc_router_(
     interfaces.get_node_graph_interface(),
     config_.access_policy,
-    ros_executor_queue_,
     ros_service_caller_,
     subscription_lease_manager_,
     makeCapabilityFeatures(config_))
@@ -108,7 +108,7 @@ Runtime::Runtime(Runtime::NodeInterfaces interfaces, std::unique_ptr<RoomConnect
 {
   subscription_lease_manager_.startPruneTimer(
     interfaces.get_node_base_interface(), interfaces.get_node_timers_interface(), [this](std::function<void()> work) {
-      submitRosWork(std::move(work));
+      (void)callback_gate_.run(std::move(work));
     });
 
   // Created only when a sink is configured, so an unconfigured bridge ignores track events.
@@ -137,14 +137,18 @@ Runtime::Runtime(Runtime::NodeInterfaces interfaces, std::unique_ptr<RoomConnect
 
 Runtime::~Runtime()
 {
-  if (callback_gate_.closeAndWait()) {
+  if (callback_gate_.close()) {
     LogEvent(logger_, "node_shutdown_start").info();
   }
 
+  rpc_router_.beginShutdown();
+  diagnostics_timer_.reset();
   watchdog_.stop();
-  ros_executor_queue_.shutdown();
+  ros_service_caller_.shutdown();
+  rpc_router_.waitForHandlers();
+  callback_gate_.waitForIdle();
   subscription_lease_manager_.shutdown();
-  rpc_router_.unregisterRpcs();
+  ros_topic_publisher_.shutdown();
   // Destroy the audio output manager before the room stops: it flips every
   // reader's stop flag and closes the streams so no reader thread outlives
   // this Runtime.
@@ -159,15 +163,21 @@ RoomEventCallbacks Runtime::makeRoomCallbacks()
     (void)callback_gate_.run([this, state]() { onConnectionStateChanged(state); });
   };
   callbacks.on_user_packet_received = [this](const livekit::UserDataPacketEvent & event) {
-    (void)callback_gate_.run([this, &event]() { onUserPacketReceived(event); });
+    (void)callback_gate_.run([this, &event]() {
+      try {
+        onUserPacketReceived(event);
+      } catch (...) {
+        LogEvent(logger_, "livekit_packet_handler_failed").fieldException("error", std::current_exception()).error();
+      }
+    });
   };
   callbacks.on_participant_disconnected = [this](const livekit::ParticipantDisconnectedEvent & event) {
     (void)callback_gate_.run([this, &event]() {
       if (audio_output_manager_ != nullptr) {
         audio_output_manager_->onParticipantDisconnected(event);
       }
-      std::string identity = event.participant->identity();
-      submitRosWork([this, identity = std::move(identity)]() { ros_service_caller_.cancelForRequester(identity); });
+      const std::string identity = event.participant->identity();
+      ros_service_caller_.cancelForRequester(identity);
     });
   };
 
@@ -212,17 +222,13 @@ void Runtime::onUserPacketReceived(const livekit::UserDataPacketEvent & event)
   const std::string topic = event.topic;
   const std::string requester = event.participant == nullptr ? "" : event.participant->identity();
 
-  // SDK event and participant lifetimes do not extend to queued ROS work.
   if (topic == protocol::kPublishRequestTopic) {
-    submitRosWork(
-      [this, requester, payload = event.data]() { ros_topic_publisher_.handlePayload(requester, payload); });
+    ros_topic_publisher_.handlePayload(requester, event.data);
     return;
   }
 
   if (topic == protocol::kHeartbeatTopic) {
-    submitRosWork([this, requester, payload = event.data]() {
-      subscription_lease_manager_.handleHeartbeatPayload(requester, payload);
-    });
+    subscription_lease_manager_.handleHeartbeatPayload(requester, event.data);
     return;
   }
 
@@ -266,12 +272,6 @@ void Runtime::publishDiagnostics()
   array.header.stamp = clock_->now();
   array.status.push_back(std::move(status));
   diagnostics_publisher_->publish(array);
-}
-
-void Runtime::submitRosWork(std::function<void()> work)
-{
-  (void)callback_gate_.run(
-    [this, work = std::move(work)]() mutable { (void)ros_executor_queue_.submit(std::move(work)); });
 }
 
 }  // namespace livekit_ros2_bridge

@@ -42,7 +42,46 @@ TEST(CallbackGateTest, CloseRejectsNewCallbacksAndReportsFirstClose)
   EXPECT_FALSE(gate.closeAndWait());
 }
 
-TEST(CallbackGateTest, CloseWaitsForActiveCallbacks)
+TEST(CallbackGateTest, CloseDoesNotWaitAndWaitForIdleDrainsActiveCallbacks)
+{
+  CallbackGate gate;
+  std::promise<void> entered;
+  auto entered_future = entered.get_future();
+  std::promise<void> release;
+  auto release_future = release.get_future().share();
+
+  std::thread worker([&gate, &entered, release_future]() {
+    EXPECT_TRUE(gate.run([&entered, release_future]() {
+      entered.set_value();
+      release_future.wait();
+    }));
+  });
+
+  const auto entered_status = entered_future.wait_for(std::chrono::seconds(2));
+  EXPECT_EQ(entered_status, std::future_status::ready);
+  if (entered_status != std::future_status::ready) {
+    release.set_value();
+    worker.join();
+    return;
+  }
+
+  EXPECT_TRUE(gate.close());
+  EXPECT_TRUE(gate.isClosed());
+  EXPECT_FALSE(gate.close());
+  bool ran = false;
+  EXPECT_FALSE(gate.run([&ran]() { ran = true; }));
+  EXPECT_FALSE(ran);
+
+  auto idle_future = std::async(std::launch::async, [&gate]() { gate.waitForIdle(); });
+  EXPECT_EQ(idle_future.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+
+  release.set_value();
+  EXPECT_EQ(idle_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  idle_future.get();
+  worker.join();
+}
+
+TEST(CallbackGateTest, CloseAndWaitClosesAdmissionAndDrainsActiveCallbacks)
 {
   CallbackGate gate;
   std::promise<void> entered;
@@ -67,10 +106,13 @@ TEST(CallbackGateTest, CloseWaitsForActiveCallbacks)
 
   auto close_future = std::async(std::launch::async, [&gate]() { return gate.closeAndWait(); });
   EXPECT_EQ(close_future.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+  EXPECT_FALSE(gate.run([]() {}));
 
   release.set_value();
   EXPECT_EQ(close_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
   EXPECT_TRUE(close_future.get());
+  gate.waitForIdle();
+  EXPECT_FALSE(gate.closeAndWait());
   worker.join();
 }
 

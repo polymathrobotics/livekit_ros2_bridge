@@ -25,7 +25,6 @@
 #include <vector>
 
 #include "core/access_policy.hpp"
-#include "core/ros_executor_queue.hpp"
 #include "core/ros_service_caller.hpp"
 #include "core/rpc_router.hpp"
 #include "core/subscription_lease_manager.hpp"
@@ -194,7 +193,6 @@ class RpcRouterHarness
 public:
   explicit RpcRouterHarness(const AccessPolicy & policy = AccessPolicy(), CapabilityFeatures features = {})
   : node(std::make_shared<rclcpp::Node>(nextNodeName("rpc_router_test_node")))
-  , queue(RosExecutorQueue::NodeInterfaces(*node))
   , caller(node->get_node_base_interface(), node->get_node_graph_interface(), node->get_node_waitables_interface())
   // The lease manager owns the per-topic cache; it allows all subscribes so a test can populate the
   // cache regardless of the router's (separately supplied) access policy.
@@ -204,7 +202,7 @@ public:
       node->get_node_graph_interface(),
       connection,
       makeSubscribePolicy({"*"}))
-  , router(node->get_node_graph_interface(), policy, queue, caller, lease_manager, std::move(features))
+  , router(node->get_node_graph_interface(), policy, caller, lease_manager, std::move(features))
   {
     router.registerRpcs(connection);
   }
@@ -219,7 +217,6 @@ public:
   }
 
   std::shared_ptr<rclcpp::Node> node;
-  RosExecutorQueue queue;
   RosServiceCaller caller;
   FakeRoomConnection connection;
   SubscriptionLeaseManager lease_manager;
@@ -409,7 +406,6 @@ TEST_F(RpcRouterTest, ResourceListRpcsMapNonPositiveLimitToInvalidRequest)
 TEST_F(RpcRouterTest, RegisterRpcsIsBestEffortAndUnregistersAllEntrypoints)
 {
   auto node = std::make_shared<rclcpp::Node>(nextNodeName("rpc_router_registration_node"));
-  RosExecutorQueue queue{RosExecutorQueue::NodeInterfaces(*node)};
   RosServiceCaller caller(
     node->get_node_base_interface(), node->get_node_graph_interface(), node->get_node_waitables_interface());
   FakeRoomConnection connection;
@@ -431,7 +427,7 @@ TEST_F(RpcRouterTest, RegisterRpcsIsBestEffortAndUnregistersAllEntrypoints)
   };
 
   {
-    RpcRouter router(node->get_node_graph_interface(), AccessPolicy(), queue, caller, lease_manager);
+    RpcRouter router(node->get_node_graph_interface(), AccessPolicy(), caller, lease_manager);
 
     EXPECT_FALSE(router.registerRpcs(connection));
     EXPECT_EQ(connection.state->registered_rpc_methods, expected_methods);
@@ -447,7 +443,23 @@ TEST_F(RpcRouterTest, RegisterRpcsIsBestEffortAndUnregistersAllEntrypoints)
   EXPECT_EQ(connection.state->unregistered_rpc_methods, expected_methods);
 
   caller.shutdown();
-  queue.shutdown();
+}
+
+TEST_F(RpcRouterTest, BeginShutdownUnregistersAndRejectsNewHandlerCalls)
+{
+  RpcRouterHarness harness;
+  const auto capability_entry = harness.connection.state->rpc_handlers.find(protocol::kCapabilityMethod);
+  ASSERT_NE(capability_entry, harness.connection.state->rpc_handlers.end());
+  const livekit::LocalParticipant::RpcHandler capability_handler = capability_entry->second;
+
+  harness.router.beginShutdown();
+  EXPECT_TRUE(harness.connection.state->rpc_handlers.empty());
+
+  expectRpcError(
+    [&]() { (void)capability_handler(makeRpcInvocation("", R"({})")); },
+    protocol::kInternalRpcCode,
+    "Bridge is shutting down.");
+  harness.router.waitForHandlers();
 }
 
 TEST_F(RpcRouterTest, ServiceCallRpcDispatchesAndReturnsResponse)
@@ -508,7 +520,7 @@ TEST_F(RpcRouterTest, ServiceCallRpcReturnsInternalErrorWhenServiceCallTimesOut)
     "Service call timed out.");
 }
 
-TEST_F(RpcRouterTest, ServicesListRpcFiltersAllowedResourcesOnRosExecutorThread)
+TEST_F(RpcRouterTest, ServicesListRpcFiltersAllowedResources)
 {
   RpcRouterHarness harness(makeServicePolicy({"/rpc_router/allowed_service"}));
   [[maybe_unused]] const auto allowed_service = harness.node->create_service<std_srvs::srv::SetBool>(
@@ -530,7 +542,6 @@ TEST_F(RpcRouterTest, ServicesListRpcFiltersAllowedResourcesOnRosExecutorThread)
     return services.count("/rpc_router/allowed_service") > 0U && services.count("/rpc_router/blocked_service") > 0U;
   }));
 
-  ScopedExecutorThread executor_thread(executor);
   const auto response =
     harness.invokeRpc(protocol::kListServicesMethod, makeRpcInvocation("participant-1", R"({"query":"rpc_router"})"));
   ASSERT_TRUE(response.has_value());

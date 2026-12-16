@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -21,11 +22,11 @@
 #include "core/access_policy.hpp"
 #include "core/room_connection.hpp"
 #include "rclcpp/node_interfaces/node_graph_interface.hpp"
+#include "utils/callback_gate.hpp"
 
 namespace livekit_ros2_bridge
 {
 
-class RosExecutorQueue;
 class RosServiceCaller;
 class SubscriptionLeaseManager;
 
@@ -45,7 +46,6 @@ public:
   RpcRouter(
     rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
     const AccessPolicy & policy,
-    RosExecutorQueue & queue,
     RosServiceCaller & caller,
     SubscriptionLeaseManager & lease_manager,
     CapabilityFeatures features = {});
@@ -62,14 +62,23 @@ public:
   // Idempotently unregisters methods from the most recent connection.
   void unregisterRpcs() noexcept;
 
+  // Idempotently unregisters methods and rejects new handler invocations.
+  void beginShutdown() noexcept;
+
+  // Waits for active registered handlers to finish.
+  void waitForHandlers();
+
 private:
+  std::optional<std::string> runHandler(const std::function<std::optional<std::string>()> & handler);
+
   rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph_;
   // Registered callbacks must not depend on caller-owned config.
   AccessPolicy policy_;
   // Borrowed by registered callbacks; must outlive this router.
-  RosExecutorQueue & queue_;
   RosServiceCaller & caller_;
   SubscriptionLeaseManager & lease_manager_;
+  // Gates registered handler invocations and drains them on shutdown.
+  CallbackGate handler_gate_;
   // Borrowed only for unregistration; must outlive unregisterRpcs()/destruction.
   RoomConnection * registered_connection_ = nullptr;
 

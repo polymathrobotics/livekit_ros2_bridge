@@ -903,14 +903,16 @@ void RosServiceCaller::cancelForRequester(const std::string & requester)
 
 void RosServiceCaller::shutdown()
 {
-  // shutdown() may run from executeWaitable(); same-thread reentry must not wait on itself.
-  (void)impl_->waitable_callback_gate.closeAndWait(CallbackGate::WaitMode::ExcludingCurrentThread);
+  // Closing without waiting wakes blocked service-call futures before detaching.
+  (void)impl_->waitable_callback_gate.close();
+
+  {
+    std::lock_guard<std::mutex> lock(impl_->state_mutex);
+    impl_->failMatchingCalls([](const Impl::InflightCall &) { return true; }, "Service caller shut down.", "shutdown");
+    impl_->cached_clients.clear();
+  }
+
   impl_->detachWaitable();
-
-  std::lock_guard<std::mutex> lock(impl_->state_mutex);
-  impl_->failMatchingCalls([](const Impl::InflightCall &) { return true; }, "Service caller shut down.", "shutdown");
-
-  impl_->cached_clients.clear();
 }
 
 RosServiceCaller::Impl::ClientPtr RosServiceCaller::Impl::getClient(
