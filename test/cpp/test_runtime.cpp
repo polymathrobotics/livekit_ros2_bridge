@@ -551,11 +551,12 @@ TEST_F(RuntimeTest, VideoHeartbeatReportsThePublishedTrackAndTearsItDownBeforeRo
 
   ASSERT_TRUE(harness.fake_room_connection->waitForDataCalls(1U));
   const auto status = extractSinglePublishedStatusEnvelope(*harness.state, "participant-1");
-  ASSERT_TRUE(status.contains("subscriptions"));
-  ASSERT_EQ(status["subscriptions"].size(), 1U);
-  const auto & delivery = status["subscriptions"][0]["delivery"];
-  EXPECT_EQ(delivery["kind"], "video");
-  EXPECT_FALSE(delivery["track_name"].get<std::string>().empty());
+  const auto & subscriptions = status.at("subscriptions");
+  ASSERT_EQ(subscriptions.size(), 1U);
+  const auto & delivery = subscriptions.at(0).at("delivery");
+  EXPECT_EQ(delivery.at("kind"), "video");
+  const auto reported_track = delivery.at("track_name").get<std::string>();
+  EXPECT_FALSE(reported_track.empty());
 
   sensor_msgs::msg::Image image;
   image.header.stamp.sec = 1;
@@ -580,7 +581,7 @@ TEST_F(RuntimeTest, VideoHeartbeatReportsThePublishedTrackAndTearsItDownBeforeRo
   ASSERT_TRUE(
     publishUntil(executor, publisher, image, [&]() { return harness.state->publishedVideoTrackCount() == 1U; }));
   const std::string track_name = harness.state->published_video_track_names.front();
-  EXPECT_EQ(delivery["track_name"], track_name);
+  EXPECT_EQ(reported_track, track_name);
 
   harness.runtime.reset();
 

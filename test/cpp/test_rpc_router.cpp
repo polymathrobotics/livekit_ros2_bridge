@@ -555,8 +555,8 @@ TEST_F(RpcRouterTest, WaitForHandlersBlocksUntilActiveHandlerCompletes)
 
   ASSERT_TRUE(response->has_value());
   const auto body = nlohmann::json::parse(response->value());
-  EXPECT_EQ(body["service"].get<std::string>(), service_name);
-  const auto decoded = protocol::detail::base64::decode(body["response"]["payload_base64"].get<std::string>());
+  EXPECT_EQ(body.at("service").get<std::string>(), service_name);
+  const auto decoded = protocol::detail::base64::decode(body.at("response").at("payload_base64").get<std::string>());
   ASSERT_EQ(decoded.status, protocol::detail::base64::Status::Ok);
   const auto response_message =
     deserializeMessage<std_srvs::srv::SetBool::Response>(makeSerializedMessage(decoded.bytes));
