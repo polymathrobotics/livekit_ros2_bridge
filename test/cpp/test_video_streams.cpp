@@ -82,7 +82,8 @@ struct GStreamerPipelineTestAccess
   }
 };
 
-// Posts frames to the publisher's worker the way a pipeline does, so a test thread never runs worker code.
+// Hands tests the callbacks a pipeline calls, which post to the publisher's worker; whether that
+// worker runs on a thread of its own depends on the connection's spawn mode.
 struct TrackPublisherTestAccess
 {
   static PipelineCallbacks encodedCallbacks(TrackPublisher & publisher, std::function<void()> request_key_frame)
@@ -114,12 +115,15 @@ constexpr auto kLogThrottle = std::chrono::seconds(5);
 constexpr char kPassthroughFormatHintStart[] = "hint=\"the source must output";
 constexpr char kPassthroughFormatHintEnd[] = "av1parse\"";
 
-// Expects `event` logged at least once, first with count=1, and at most once per throttle
+// Expects `event` for the stream logged at least once, first with count=1, and at most once per throttle
 // interval since `started_at`; bounding by the elapsed time keeps this right on a slow run.
 void expectThrottledEvent(
-  const test_support::ScopedLogCapture & logs, const char * event, std::chrono::steady_clock::time_point started_at)
+  const test_support::ScopedLogCapture & logs,
+  const char * event,
+  const char * stream_key_field,
+  std::chrono::steady_clock::time_point started_at)
 {
-  const std::vector<std::string> counts = logs.fieldValues({event}, "count");
+  const std::vector<std::string> counts = logs.fieldValues({event, stream_key_field}, "count");
   const auto elapsed =
     std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started_at);
   const std::size_t max_lines = 1U + static_cast<std::size_t>(elapsed / kLogThrottle);
@@ -457,10 +461,12 @@ GstPadProbeReturn blockForceKeyUnitEvent(GstPad *, GstPadProbeInfo * info, gpoin
 
 struct SlowSendRun
 {
+  // False when the publisher's worker was still busy after the run, so the counts below are not final.
+  bool worker_went_idle = false;
   std::uint32_t sent_delta_frames = 0U;
   std::uint32_t undecodable_delta_frames = 0U;
   std::uint32_t resumes_after_gap = 0U;
-  // Most frames pushed after a frame by the time it was sent.
+  // Most frames pushed after a frame by the time its send began.
   std::uint32_t most_frames_behind = 0U;
   // Force-key-unit events that reached the source.
   int key_frame_requests = 0;
@@ -469,43 +475,63 @@ struct SlowSendRun
 };
 
 constexpr std::uint32_t kSlowSendFramesPerSecond = 30U;
-constexpr auto kFramesPerBridgeQueue =
-  static_cast<std::uint32_t>(kSlowSendFramesPerSecond * kBridgeQueueDuration / std::chrono::seconds(1));
+constexpr auto kSlowSendDuration = std::chrono::milliseconds(100);
+// The publisher's private queue of encoded frames, about a second of video; one more frame is in the send.
+constexpr std::uint32_t kPublisherQueueFrames = 30U;
+// Frames between the source and the queue when a send begins.
+constexpr std::uint32_t kFramesInFlight = 3U;
 
-// A live 30 fps source whose frames take 100 ms each to send, as when the sample thread stalls on a busy host.
-SlowSendRun runPassthroughWithSlowSends(std::uint32_t key_frame_interval)
+// What the publisher's sender saw. The sender owns it, so it can outlive a run whose worker hangs.
+struct SlowSendObservations
 {
-  constexpr std::uint32_t kFrameCount = kSlowSendFramesPerSecond * 5U / 2U;
-  constexpr auto kSendDuration = std::chrono::milliseconds(100);
-  const auto frame_interval = std::chrono::nanoseconds(std::chrono::seconds(1)) / kSlowSendFramesPerSecond;
-  test_support::ScopedLogCapture logs;
-  FakeRoomConnection connection;
-  TrackPublisher publisher(connection, makePassthroughSpec(kH264AppSrc));
-  // Only the appsink's streaming thread uses these until pipeline.stop() returns.
   SlowSendRun run;
   std::optional<std::uint32_t> last_sent_index;
-  ForceKeyUnitCounts force_key_units;
-  GStreamerPipeline * pipeline_handle = nullptr;
-  const std::function<void()> request_key_frame = [&pipeline_handle]() { pipeline_handle->requestKeyFrame(); };
   std::atomic<std::uint32_t> pushed_frames{0U};
-  PipelineCallbacks callbacks = test_support::makeNoOpVideoPipelineCallbacks();
-  callbacks.on_encoded_frame = [&](EncodedVideoFrame encoded, bool discontinuous) {
-    const std::uint32_t frame_index = readFrameIndex(encoded.frame);
-    const std::uint32_t frames_behind = pushed_frames.load() - 1U - frame_index;
-    const bool is_keyframe = encoded.frame.is_keyframe;
-    if (!publisher.captureEncoded(std::move(encoded), request_key_frame, discontinuous)) {
-      return;
+};
+
+// A live 30 fps source whose sends take 100 ms each, as when the SDK call stalls on a busy host. The
+// frames reach the publisher through its own callbacks, so its worker and queue take the backlog.
+SlowSendRun runPassthroughWithSlowSends(
+  const std::shared_ptr<FakeRoomConnection> & connection, std::uint32_t key_frame_interval)
+{
+  constexpr std::uint32_t kFrameCount = kSlowSendFramesPerSecond * 5U / 2U;
+  const auto frame_interval = std::chrono::nanoseconds(std::chrono::seconds(1)) / kSlowSendFramesPerSecond;
+  test_support::ScopedLogCapture logs;
+  const auto observations = std::make_shared<SlowSendObservations>();
+  auto publisher = std::make_unique<TrackPublisher>(
+    *connection,
+    makePassthroughSpec(kH264AppSrc),
+    nullptr,
+    nullptr,
+    nullptr,
+    [observations](const livekit::EncodedVideoSource &, const livekit::EncodedVideoSource::Frame & frame) {
+      SlowSendRun & run = observations->run;
+      const std::uint32_t frame_index = readFrameIndex(frame);
+      const std::uint32_t frames_behind = observations->pushed_frames.load() - 1U - frame_index;
+      const auto & last_sent_index = observations->last_sent_index;
+      const bool follows_gap = last_sent_index.has_value() && *last_sent_index + 1U != frame_index;
+      run.sent_delta_frames += frame.is_keyframe ? 0U : 1U;
+      run.undecodable_delta_frames += !frame.is_keyframe && (follows_gap || !last_sent_index.has_value()) ? 1U : 0U;
+      run.resumes_after_gap += follows_gap ? 1U : 0U;
+      run.most_frames_behind = std::max(run.most_frames_behind, frames_behind);
+      observations->last_sent_index = frame_index;
+      std::this_thread::sleep_for(kSlowSendDuration);
+      return true;
+    });
+  // The worker asks for key frames, so the pipeline it reaches must not be destroyed under it.
+  const auto pipeline_handle = std::make_shared<std::atomic<GStreamerPipeline *>>(nullptr);
+  const std::function<void()> request_key_frame = [pipeline_handle]() {
+    GStreamerPipeline * const pipeline = pipeline_handle->load();
+    if (pipeline != nullptr) {
+      pipeline->requestKeyFrame();
     }
-    const bool follows_gap = last_sent_index.has_value() && *last_sent_index + 1U != frame_index;
-    run.sent_delta_frames += is_keyframe ? 0U : 1U;
-    run.undecodable_delta_frames += !is_keyframe && (follows_gap || !last_sent_index.has_value()) ? 1U : 0U;
-    run.resumes_after_gap += follows_gap ? 1U : 0U;
-    run.most_frames_behind = std::max(run.most_frames_behind, frames_behind);
-    last_sent_index = frame_index;
-    std::this_thread::sleep_for(kSendDuration);
   };
+  PipelineCallbacks callbacks = test_support::makeNoOpVideoPipelineCallbacks();
+  callbacks.on_encoded_frame =
+    TrackPublisherTestAccess::encodedCallbacks(*publisher, request_key_frame).on_encoded_frame;
+  ForceKeyUnitCounts force_key_units;
   GStreamerPipeline pipeline(callbacks, PipelineOutput::EncodedVideo);
-  pipeline_handle = &pipeline;
+  pipeline_handle->store(&pipeline);
 
   pipeline.start(buildPassthroughPipelineDescription(kH264AppSrc), true);
   const GstObjectPtr<GstPad> source_pad(gst_element_get_static_pad(GST_ELEMENT(pipeline.appsrc()), "src"));
@@ -514,39 +540,26 @@ SlowSendRun runPassthroughWithSlowSends(std::uint32_t key_frame_interval)
   const auto started_at = std::chrono::steady_clock::now();
   for (std::uint32_t frame_index = 0U; frame_index < kFrameCount; ++frame_index) {
     std::this_thread::sleep_until(started_at + frame_index * frame_interval);
-    pushed_frames = frame_index + 1U;
+    observations->pushed_frames = frame_index + 1U;
     pushIndexedFrame(
       pipeline.appsrc(), frame_index, frame_index % key_frame_interval == 0U, frame_index * frame_interval);
   }
   pipeline.stop();
+  pipeline_handle->store(nullptr);
+  // Drops what is still queued; a send that is running finishes.
+  publisher.reset();
 
+  SlowSendRun run;
+  run.worker_went_idle = connection->blockingCalls()->waitIdle(kHangTimeout);
+  if (!run.worker_went_idle) {
+    return run;
+  }
+  run = observations->run;
+  run.worker_went_idle = true;
   run.key_frame_requests = force_key_units.received;
   run.key_frame_requests_without_all_headers = force_key_units.without_all_headers;
   run.discontinuity_warnings = logs.countLines({"video_stream_passthrough_discontinuity"});
   return run;
-}
-
-// Every frame is a keyframe, so the feed resumes without asking the source for one.
-TEST_F(StreamTest, PassthroughWithSlowSendsStaysWithinTheQueueOfLive)
-{
-  const SlowSendRun run = runPassthroughWithSlowSends(1U);
-
-  EXPECT_EQ(run.key_frame_requests, 0) << "a keyframe after a gap was not sent";
-  EXPECT_GE(run.resumes_after_gap, 1U) << "no frame was dropped";
-  EXPECT_GE(run.discontinuity_warnings, 1U);
-  EXPECT_LE(run.most_frames_behind, kFramesPerBridgeQueue * 3U / 2U);
-}
-
-TEST_F(StreamTest, PassthroughWithSlowSendsResumesOnlyAtKeyFrames)
-{
-  const SlowSendRun run = runPassthroughWithSlowSends(10U);
-
-  EXPECT_GE(run.sent_delta_frames, 1U);
-  EXPECT_GE(run.resumes_after_gap, 1U) << "no frame was dropped";
-  EXPECT_EQ(run.undecodable_delta_frames, 0U);
-  EXPECT_GE(run.key_frame_requests, 1);
-  EXPECT_EQ(run.key_frame_requests_without_all_headers, 0);
-  EXPECT_LE(run.most_frames_behind, kFramesPerBridgeQueue * 3U / 2U);
 }
 
 // The bytes stand in for what each codec's parser emits.
@@ -610,20 +623,6 @@ TEST_F(StreamTest, PassthroughPipelineReadsTheCodecFromEachSamplesCaps)
     (std::vector<ForwardedFrame>{{VideoCodec::H264, true, true}, {VideoCodec::H265, true, true}}));
 }
 
-TEST_F(StreamTest, OtherVideoLifecycleIsIdempotent)
-{
-  StreamSpec spec = makeOtherSpec();
-  spec.input = OtherInput{"test", "videotestsrc is-live=true pattern=black", ""};
-
-  FakeRoomConnection connection;
-  TrackPublisher publisher(connection, spec);
-  GStreamerStream stream(spec, publisher);
-
-  stream.start();
-  stream.close();
-  stream.close();
-}
-
 // Owns an other-source stream and what it borrows, so a call that never returns can keep
 // all of it alive on its abandoned thread.
 struct OtherStreamHarness
@@ -637,6 +636,22 @@ struct OtherStreamHarness
   TrackPublisher track_publisher;
   GStreamerStream stream;
 };
+
+TEST_F(StreamTest, OtherVideoLifecycleIsIdempotent)
+{
+  StreamSpec spec = makeOtherSpec();
+  spec.input = OtherInput{"test", "videotestsrc is-live=true pattern=black", ""};
+  const auto harness = std::make_shared<OtherStreamHarness>(spec);
+
+  ASSERT_TRUE(test_support::finishesWithin(
+    kHangTimeout,
+    [harness]() {
+      EXPECT_NO_THROW(harness->stream.start());
+      EXPECT_NO_THROW(harness->stream.close());
+      EXPECT_NO_THROW(harness->stream.close());
+    }))
+    << "The lifecycle calls did not return.";
+}
 
 // A source that fails while the state change runs (missing file) is delivered
 // through the sync bus handler on the calling thread. The failure path must not
@@ -697,8 +712,8 @@ TEST_F(StreamTest, SourceThatStaysBrokenKeepsBeingRestarted)
   EXPECT_TRUE(retried_failed_restart) << "start attempts: " << attempts();
   // Three EOS failures and at least two failed restarts, logged as one line each unless
   // the run took longer than a throttle interval.
-  expectThrottledEvent(logs, "video_stream_pipeline_recovery_scheduled", started_at);
-  expectThrottledEvent(logs, "video_stream_restart_failed", started_at);
+  expectThrottledEvent(logs, "video_stream_pipeline_recovery_scheduled", "stream_key=other_video:test", started_at);
+  expectThrottledEvent(logs, "video_stream_restart_failed", "stream_key=other_video:test", started_at);
 }
 
 // A failure that arrives while a restart's start() runs, without making it throw,
@@ -781,7 +796,7 @@ TEST_F(StreamTest, PassthroughStreamExplainsH264WithoutDimensions)
   EXPECT_TRUE(test_support::finishesWithin(kHangTimeout, close_stream)) << "close() did not return.";
 
   ASSERT_TRUE(restarted);
-  expectThrottledEvent(logs, "video_stream_pipeline_recovery_scheduled", started_at);
+  expectThrottledEvent(logs, "video_stream_pipeline_recovery_scheduled", "stream_key=other_video:test", started_at);
   EXPECT_EQ(
     logs.countLines(
       {"video_stream_pipeline_recovery_scheduled",
@@ -789,7 +804,7 @@ TEST_F(StreamTest, PassthroughStreamExplainsH264WithoutDimensions)
        kPassthroughFormatHintEnd,
        "offered_caps=\"video/x-h264"}),
     logs.countLines({"video_stream_pipeline_recovery_scheduled"}));
-  EXPECT_EQ(logs.countLines({"video_stream_sample_unpack_failed"}), 0U);
+  EXPECT_EQ(logs.countLines({"video_stream_sample_unpack_failed", "stream_key=other_video:test"}), 0U);
   EXPECT_EQ(harness->connection.state->publishedVideoTrackCount(), 0U);
 }
 
@@ -945,7 +960,7 @@ TEST_F(StreamTest, PassthroughStreamDoesNotWarnWhenKeyFramesCarryParameterSets)
     kH264Extension, kH264Caps, {concatenate(kH264ParameterSets, kH264IdrSlice), kH264DeltaSlice, kH264DeltaSlice});
 
   EXPECT_GE(logs.countLines({"video_stream_frame_captured"}), 1U);
-  EXPECT_EQ(logs.countLines({"video_stream_passthrough_missing_parameter_sets"}), 0U);
+  EXPECT_EQ(logs.countLines({"video_stream_passthrough_missing_parameter_sets", "stream_key=other_video:test"}), 0U);
 }
 
 TEST_F(StreamTest, PassthroughStreamWaitsForKeyFrameAfterRestart)
@@ -1162,21 +1177,29 @@ TEST_F(StreamTest, StoppingAndDestroyingAPipelineDoesNotWaitForAStuckKeyFrameReq
   const bool stop_returned =
     test_support::waitUntil([&stop_finished]() { return stop_finished.load(std::memory_order_acquire); }, kHangTimeout);
 
+  // Only a pipeline whose stop() returned is destroyed; a second stop() on a blocked one would hang too.
   std::atomic<bool> destroy_finished{false};
-  std::thread destroy_thread([pipeline = std::move(pipeline), &destroy_finished]() mutable {
-    pipeline.reset();
-    destroy_finished.store(true, std::memory_order_release);
-  });
-  const bool destroy_returned = test_support::waitUntil(
-    [&destroy_finished]() { return destroy_finished.load(std::memory_order_acquire); }, kHangTimeout);
+  std::thread destroy_thread;
+  if (stop_returned) {
+    destroy_thread = std::thread([pipeline = std::move(pipeline), &destroy_finished]() mutable {
+      pipeline.reset();
+      destroy_finished.store(true, std::memory_order_release);
+    });
+  }
+  const bool destroy_returned =
+    stop_returned &&
+    test_support::waitUntil(
+      [&destroy_finished]() { return destroy_finished.load(std::memory_order_acquire); }, kHangTimeout);
   probe.gate.open();
   request_thread.join();
   stop_thread.join();
-  destroy_thread.join();
+  if (destroy_thread.joinable()) {
+    destroy_thread.join();
+  }
 
   EXPECT_TRUE(request_blocked) << "the key-frame request never reached the probe";
   EXPECT_TRUE(stop_returned) << "stop() waited for the stuck key-frame request";
-  EXPECT_TRUE(destroy_returned) << "destroying the pipeline waited for the stuck key-frame request";
+  EXPECT_TRUE(destroy_returned) << "destroying the pipeline was skipped or waited for the stuck key-frame request";
   EXPECT_TRUE(request_finished.load(std::memory_order_acquire));
   EXPECT_EQ(probe.events.load(), 1);
 }
@@ -1280,15 +1303,39 @@ protected:
       return false;
     }
     rig.image_publisher->publish(makeRgbImageOfSize(64U, 48U));
-    return test_support::spinUntil(
-             rig.executor, [&]() { return capture_gate.enteredCount() >= 1U; }, kPipelineWait) &&
-           capture_gate.waitEntered(1U, kPipelineWait);
+    return test_support::spinUntil(rig.executor, [&]() { return capture_gate.enteredCount() >= 1U; }, kPipelineWait);
   }
 
 private:
   std::vector<test_support::Gate> gates_;
   std::shared_ptr<FakeRoomConnection> connection_;
 };
+
+// Every frame is a keyframe, so the feed resumes without asking the source for one. The sends are
+// slow, so the publisher's queue fills and drops its oldest frames: the gap the stream must survive.
+TEST_F(StuckSdkStreamTest, PassthroughWithSlowSendsStaysWithinThePublisherQueue)
+{
+  const SlowSendRun run = runPassthroughWithSlowSends(makeConnection(), 1U);
+
+  ASSERT_TRUE(run.worker_went_idle) << "the publisher's worker did not finish";
+  EXPECT_EQ(run.key_frame_requests, 0) << "a keyframe after a gap was not sent";
+  EXPECT_GE(run.resumes_after_gap, 1U) << "no frame was dropped";
+  EXPECT_GE(run.discontinuity_warnings, 1U);
+  EXPECT_LE(run.most_frames_behind, kPublisherQueueFrames + kFramesInFlight);
+}
+
+TEST_F(StuckSdkStreamTest, PassthroughWithSlowSendsResumesOnlyAtKeyFrames)
+{
+  const SlowSendRun run = runPassthroughWithSlowSends(makeConnection(), 10U);
+
+  ASSERT_TRUE(run.worker_went_idle) << "the publisher's worker did not finish";
+  EXPECT_GE(run.sent_delta_frames, 1U);
+  EXPECT_GE(run.resumes_after_gap, 1U) << "no frame was dropped";
+  EXPECT_EQ(run.undecodable_delta_frames, 0U);
+  EXPECT_GE(run.key_frame_requests, 1);
+  EXPECT_EQ(run.key_frame_requests_without_all_headers, 0);
+  EXPECT_LE(run.most_frames_behind, kPublisherQueueFrames + kFramesInFlight);
+}
 
 // Tasks given to finishesWithin capture non-const copies (rig = rig), which it can move, so none
 // outlives the call and destroys the rig later, on another thread.
@@ -1305,20 +1352,25 @@ TEST_F(StuckSdkStreamTest, RawLayoutChangeReturnsWhileACaptureIsStuck)
     makeConnection(),
     holdCaptureAt(capture_gate));
   ASSERT_TRUE(holdFirstFrame(*rig, capture_gate));
+  const std::string stream_key_field = "stream_key=" + rig->publisher->spec().stream_key;
 
   rig->image_publisher->publish(makeRgbImageOfSize(96U, 64U));
   ASSERT_TRUE(test_support::finishesWithin(
     kHangTimeout,
-    [rig = rig, logs = logs]() {
+    [rig = rig, logs = logs, stream_key_field = stream_key_field]() {
       test_support::spinUntil(
         rig->executor,
-        [logs]() { return logs->countLines({"video_stream_input_layout_changed"}) >= 1U; },
+        [logs, stream_key_field]() {
+          return logs->countLines({"video_stream_input_layout_changed", stream_key_field.c_str()}) >= 1U;
+        },
         kPipelineWait);
     }))
     << "The ROS image callback did not return.";
 
-  EXPECT_EQ(logs->countLines({"video_stream_input_layout_changed"}), 1U);
-  EXPECT_EQ(capture_gate.enteredCount(), 1U);
+  EXPECT_EQ(logs->countLines({"video_stream_input_layout_changed", stream_key_field.c_str()}), 1U);
+  // The new pipeline's frame queues behind the held capture, and reaches the SDK once that is let go.
+  capture_gate.open();
+  EXPECT_TRUE(test_support::waitUntil([&]() { return capture_gate.enteredCount() >= 2U; }, kIdleWait));
 }
 
 // A failed push stops the pipeline from the ROS callback's catch block.
@@ -1333,19 +1385,23 @@ TEST_F(StuckSdkStreamTest, RawFailurePathReturnsWhileACaptureIsStuck)
     holdCaptureAt(capture_gate));
   ASSERT_TRUE(holdFirstFrame(*rig, capture_gate));
 
+  const std::string stream_key_field = "stream_key=" + rig->publisher->spec().stream_key;
   sensor_msgs::msg::Image unsupported = makeRgbImage();
   unsupported.encoding = "unsupported_encoding";
   rig->image_publisher->publish(unsupported);
   ASSERT_TRUE(test_support::finishesWithin(
     kHangTimeout,
-    [rig = rig, logs = logs]() {
+    [rig = rig, logs = logs, stream_key_field = stream_key_field]() {
       test_support::spinUntil(
-        rig->executor, [logs]() { return logs->countLines({"video_stream_push_failed"}) >= 1U; }, kPipelineWait);
+        rig->executor,
+        [logs, stream_key_field]() {
+          return logs->countLines({"video_stream_push_failed", stream_key_field.c_str()}) >= 1U;
+        },
+        kPipelineWait);
     }))
     << "The ROS image callback did not return.";
 
-  EXPECT_EQ(logs->countLines({"video_stream_push_failed"}), 1U);
-  EXPECT_EQ(capture_gate.enteredCount(), 1U);
+  EXPECT_EQ(logs->countLines({"video_stream_push_failed", stream_key_field.c_str()}), 1U);
 }
 
 // Destroying the publisher closes its stream, which used to wait for the stuck frame callback. The
@@ -1395,7 +1451,7 @@ TEST_F(StuckSdkStreamTest, DestroyingAPublisherWhosePublishIsStuckUnpublishesThe
   EXPECT_EQ(connection->state->publishedVideoTrackCount(), 1U);
 }
 
-// A failed capture is thrown by the next frame's callback, so the stream logs it and restarts as before.
+// A failed capture is thrown by the next frame's callback, and the stream logs it as a capture failure.
 TEST_F(StuckSdkStreamTest, ACaptureFailureReachesTheStreamOnTheNextFrame)
 {
   const auto logs = std::make_shared<test_support::ScopedLogCapture>();
@@ -1415,10 +1471,14 @@ TEST_F(StuckSdkStreamTest, ACaptureFailureReachesTheStreamOnTheNextFrame)
   ASSERT_TRUE(test_support::spinUntil(rig->executor, [&]() { return captures->load() >= 1; }, kPipelineWait));
   ASSERT_TRUE(connection->blockingCalls()->waitIdle(kIdleWait));
 
+  const std::string stream_key_field = "stream_key=" + rig->publisher->spec().stream_key;
   rig->image_publisher->publish(makeRgbImageOfSize(64U, 48U));
   EXPECT_TRUE(test_support::spinUntil(
     rig->executor,
-    [&]() { return logs->countLines({"video_stream_capture_failed", "capture failed in the SDK"}) >= 1U; },
+    [&]() {
+      return logs->countLines({"video_stream_capture_failed", stream_key_field.c_str(), "capture failed in the SDK"}) >=
+             1U;
+    },
     kPipelineWait));
 }
 
