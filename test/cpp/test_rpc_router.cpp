@@ -15,7 +15,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <functional>
+#include <future>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -39,9 +41,11 @@
 #include "rclcpp/serialization.hpp"
 #include "sensor_msgs/msg/battery_state.hpp"
 #include "std_srvs/srv/set_bool.hpp"
+#include "support/detached_task.hpp"
 #include "support/fake_room_connection.hpp"
 #include "support/ros_test_support.hpp"
 #include "support/scoped_log_capture.hpp"
+#include "utils/scope_exit.hpp"
 #include "utils/serialized_message.hpp"
 
 namespace livekit_ros2_bridge
@@ -465,6 +469,119 @@ TEST_F(RpcRouterTest, BeginShutdownUnregistersAndRejectsNewHandlerCalls)
     protocol::kInternalRpcCode,
     "Bridge is shutting down.");
   harness.router.waitForHandlers();
+}
+
+TEST_F(RpcRouterTest, WaitForHandlersBlocksUntilActiveHandlerCompletes)
+{
+  auto harness = std::make_shared<RpcRouterHarness>(makeServicePolicy({"*"}));
+  const auto call_service_entry = harness->connection.state->rpc_handlers.find(protocol::kCallServiceMethod);
+  ASSERT_NE(call_service_entry, harness->connection.state->rpc_handlers.end());
+  const livekit::LocalParticipant::RpcHandler call_service = call_service_entry->second;
+
+  const std::string service_name = "/rpc_router/wait_for_handlers_blocked_service";
+  auto request_received_promise = std::make_shared<std::promise<void>>();
+  auto request_received = request_received_promise->get_future();
+  auto request_received_once = std::make_shared<std::atomic<bool>>(false);
+  auto release_server_promise = std::make_shared<std::promise<void>>();
+  auto release_server = release_server_promise->get_future().share();
+
+  auto server_node = std::make_shared<rclcpp::Node>(nextNodeName("rpc_router_wait_for_handlers_server"));
+  [[maybe_unused]] const auto service = server_node->create_service<std_srvs::srv::SetBool>(
+    service_name,
+    [request_received_promise, request_received_once, release_server](
+      const std_srvs::srv::SetBool::Request::SharedPtr, std_srvs::srv::SetBool::Response::SharedPtr response) {
+      if (!request_received_once->exchange(true)) {
+        request_received_promise->set_value();
+      }
+      release_server.wait();
+      response->success = true;
+      response->message = "released";
+    });
+
+  auto executor = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
+  executor->add_node(harness->node);
+  executor->add_node(server_node);
+  ASSERT_TRUE(test_support::spinUntil(
+    *executor, [&]() { return harness->node->get_service_names_and_types().count(service_name) > 0U; }));
+
+  const auto invocation =
+    makeRpcInvocation("participant-1", makeSetBoolRequestPayload(service_name, true, 10000), "wait-for-handlers");
+  auto response_promise = std::make_shared<std::promise<std::optional<std::string>>>();
+  auto response_future = response_promise->get_future();
+  auto wait_done_promise = std::make_shared<std::promise<void>>();
+  auto wait_done_future = wait_done_promise->get_future();
+
+  test_support::DetachedTask executor_task([executor, harness, server_node]() {
+    (void)harness;
+    (void)server_node;
+    executor->spin();
+  });
+  test_support::DetachedTask handler_task([harness, call_service, invocation, response_promise]() {
+    (void)harness;
+    try {
+      response_promise->set_value(call_service(invocation));
+    } catch (...) {
+      response_promise->set_exception(std::current_exception());
+    }
+  });
+  std::unique_ptr<test_support::DetachedTask> wait_task;
+
+  bool server_released = false;
+  auto release_server_callback = [&]() {
+    if (server_released) {
+      return;
+    }
+    server_released = true;
+    release_server_promise->set_value();
+  };
+  const ScopeExit release_on_exit([&]() {
+    release_server_callback();
+    handler_task.waitFor(std::chrono::seconds(2));
+    if (wait_task) {
+      wait_task->waitFor(std::chrono::seconds(2));
+    }
+    executor->cancel();
+    executor_task.waitFor(std::chrono::seconds(2));
+  });
+
+  ASSERT_EQ(request_received.wait_for(std::chrono::seconds(2)), std::future_status::ready)
+    << "ROS service request was not received.";
+
+  harness->router.beginShutdown();
+  EXPECT_TRUE(harness->connection.state->rpc_handlers.empty());
+
+  wait_task = std::make_unique<test_support::DetachedTask>([harness, wait_done_promise]() {
+    harness->router.waitForHandlers();
+    wait_done_promise->set_value();
+  });
+  ASSERT_TRUE(wait_task->waitForStart(std::chrono::seconds(2))) << "waitForHandlers task did not start.";
+  EXPECT_EQ(wait_done_future.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout)
+    << "waitForHandlers returned while the active handler was still blocked.";
+  EXPECT_EQ(response_future.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout)
+    << "Active handler returned before the service response was released.";
+
+  release_server_callback();
+  ASSERT_TRUE(handler_task.waitFor(std::chrono::seconds(2))) << "Active handler did not finish after release.";
+  ASSERT_TRUE(wait_task->waitFor(std::chrono::seconds(2))) << "waitForHandlers did not finish after handler did.";
+  ASSERT_EQ(response_future.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+  EXPECT_EQ(wait_done_future.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+
+  const auto response = response_future.get();
+  ASSERT_TRUE(response.has_value());
+  const auto body = nlohmann::json::parse(*response);
+  EXPECT_EQ(body["service"].get<std::string>(), service_name);
+  const auto decoded = protocol::detail::base64::decode(body["response"]["payload_base64"].get<std::string>());
+  ASSERT_EQ(decoded.status, protocol::detail::base64::Status::Ok);
+  const auto response_message =
+    deserializeMessage<std_srvs::srv::SetBool::Response>(makeSerializedMessage(decoded.bytes));
+  EXPECT_TRUE(response_message.success);
+  EXPECT_EQ(response_message.message, "released");
+
+  handler_task.get();
+  wait_task->get();
+  executor->cancel();
+  EXPECT_TRUE(executor_task.waitFor(std::chrono::seconds(2))) << "Executor task did not finish within timeout.";
+  executor_task.get();
 }
 
 TEST_F(RpcRouterTest, ServiceCallRpcDispatchesAndReturnsResponse)
