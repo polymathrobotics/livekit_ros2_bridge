@@ -45,7 +45,7 @@ public:
     std::size_t warn_alive = 16;
     // A job whose lease was not touched for this long counts as stuck.
     std::chrono::milliseconds stuck_after{5000};
-    // Minimum time between warnings of the same kind.
+    // Minimum time between warnings of the same kind (Required calls are throttled apart).
     std::chrono::seconds warn_interval{5};
   };
 

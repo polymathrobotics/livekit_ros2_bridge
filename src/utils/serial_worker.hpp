@@ -36,8 +36,7 @@ namespace livekit_ros2_bridge::utils
 
 // Runs posted tasks one at a time, in order, on a BlockingCallRunner thread; post() never waits for a
 // running task (unless the spawn seam runs the drain inline). Over capacity the oldest Droppable task
-// is dropped, a Required one only when none is Droppable. A drain job holds shared state, not the
-// worker.
+// is dropped, a Required one only when none is Droppable.
 class SerialWorker
 {
 public:
@@ -86,22 +85,20 @@ public:
       start_drain = !state_->draining;
       state_->draining = true;
     }
-    state_->logRequiredOverflow(required_dropped);
+    state_->logRequiredDrop(required_dropped, DropReason::QueueOverflow);
     if (!start_drain) {
       return true;
     }
 
     const std::shared_ptr<State> state = state_;
-    bool started = false;
-    try {
-      started =
-        runner_->run(state->label, [state](BlockingCallRunner::Lease & lease) { drain(*state, lease); }, priority);
-    } catch (...) {
-      // The runner is not supposed to throw, but the worker must not be left without a drain job.
-      started = false;
-    }
-    if (started) {
+    if (startDrain(state, runner_, priority)) {
       return true;
+    }
+    // A Required task that queued behind this refused Droppable start gets one try at the headroom.
+    if (priority == BlockingCallRunner::Priority::Droppable && hasRequiredQueued(*state)) {
+      if (startDrain(state, runner_, BlockingCallRunner::Priority::Required)) {
+        return true;
+      }
     }
 
     // The tasks that queued behind this one while the runner refused are lost with it.
@@ -115,7 +112,7 @@ public:
         }
       }
     }
-    state->logRequiredOverflow(required_dropped_on_refusal);
+    state->logRequiredDrop(required_dropped_on_refusal, DropReason::DrainRefused);
     return false;
   }
 
@@ -148,7 +145,7 @@ public:
         }
       }
     }
-    state_->logRequiredOverflow(required_dropped);
+    state_->logRequiredDrop(required_dropped, DropReason::Closed);
   }
 
   // Tasks dropped unrun: queue overflow, a refused drain start (the post that returned false plus
@@ -180,7 +177,14 @@ public:
   }
 
 private:
-  static constexpr std::chrono::seconds kOverflowLogInterval{5};
+  static constexpr std::chrono::seconds kDropLogInterval{5};
+
+  enum class DropReason
+  {
+    QueueOverflow,
+    DrainRefused,
+    Closed
+  };
 
   struct Entry
   {
@@ -194,28 +198,56 @@ private:
     : label(std::move(label_in))
     , capacity(capacity_in)
     , priority(priority_in)
-    , overflow_throttle(kOverflowLogInterval)
+    , overflow_throttle(kDropLogInterval)
+    , refused_throttle(kDropLogInterval)
+    , closed_throttle(kDropLogInterval)
     {}
 
-    // Required tasks are dropped rarely and mean lost work, so they are logged, throttled.
+    // Required tasks are dropped rarely and mean lost work, so they are logged, throttled per reason.
     // Logging must never escape post() or close() or leave draining set.
-    void logRequiredOverflow(bool required_dropped) noexcept
+    void logRequiredDrop(bool required_dropped, DropReason reason) noexcept
     {
       try {
         if (!required_dropped) {
           return;
         }
-        const std::size_t folded = overflow_throttle.record();
+        const std::size_t folded = throttleFor(reason).record();
         if (folded == 0U) {
           return;
         }
         LogEvent(rclcpp::get_logger("livekit_ros2_bridge.serial_worker"), "blocking_call_dropped")
           .fieldOr("label", label)
-          .field("reason", "queue_overflow")
+          .field("reason", reasonName(reason))
           .field("count", folded)
           .warn();
       } catch (...) {
       }
+    }
+
+    EventThrottle & throttleFor(DropReason reason)
+    {
+      switch (reason) {
+        case DropReason::DrainRefused:
+          return refused_throttle;
+        case DropReason::Closed:
+          return closed_throttle;
+        case DropReason::QueueOverflow:
+          break;
+      }
+      return overflow_throttle;
+    }
+
+    static const char * reasonName(DropReason reason)
+    {
+      switch (reason) {
+        case DropReason::DrainRefused:
+          return "drain_refused";
+        case DropReason::Closed:
+          return "closed";
+        case DropReason::QueueOverflow:
+          break;
+      }
+      return "queue_overflow";
     }
 
     const std::string label;
@@ -231,6 +263,8 @@ private:
     std::size_t required_dropped = 0U;
 
     EventThrottle overflow_throttle;
+    EventThrottle refused_throttle;
+    EventThrottle closed_throttle;
   };
 
   // The caller holds the state mutex. Moves one queued task into `discarded` and counts it: the
@@ -257,18 +291,62 @@ private:
     return was_required;
   }
 
-  static void drain(State & state, BlockingCallRunner::Lease & lease)
+  static bool hasRequiredQueued(State & state)
+  {
+    const std::lock_guard<std::mutex> lock(state.mutex);
+    return std::any_of(state.queue.begin(), state.queue.end(), [](const Entry & entry) {
+      return entry.priority == BlockingCallRunner::Priority::Required;
+    });
+  }
+
+  // Asks the runner for a drain job at `priority`; false means refused. The job holds the state and
+  // the runner, never the worker.
+  static bool startDrain(
+    const std::shared_ptr<State> & state,
+    const std::shared_ptr<BlockingCallRunner> & runner,
+    BlockingCallRunner::Priority priority)
+  {
+    try {
+      return runner->run(
+        state->label,
+        [state, runner, priority](BlockingCallRunner::Lease & lease) { drain(state, runner, lease, priority); },
+        priority);
+    } catch (...) {
+      // The runner is not supposed to throw, but the worker must not be left without a drain job.
+      return false;
+    }
+  }
+
+  // A drain admitted as Required never runs a Droppable task: it hands the queue to a Droppable drain
+  // so a hung one cannot hold the reserved slot. If that is refused, only that task is dropped.
+  static void drain(
+    const std::shared_ptr<State> & state,
+    const std::shared_ptr<BlockingCallRunner> & runner,
+    BlockingCallRunner::Lease & lease,
+    BlockingCallRunner::Priority admitted_as)
   {
     while (true) {
       Task task;
+      bool hand_over = false;
       {
-        const std::lock_guard<std::mutex> lock(state.mutex);
-        if (state.queue.empty() || state.closed) {
-          state.draining = false;
+        const std::lock_guard<std::mutex> lock(state->mutex);
+        if (state->queue.empty() || state->closed) {
+          state->draining = false;
           return;
         }
-        task = std::move(state.queue.front().task);
-        state.queue.pop_front();
+        hand_over = admitted_as == BlockingCallRunner::Priority::Required &&
+                    state->queue.front().priority == BlockingCallRunner::Priority::Droppable;
+        if (!hand_over) {
+          task = std::move(state->queue.front().task);
+          state->queue.pop_front();
+        }
+      }
+      if (hand_over) {
+        if (startDrain(state, runner, BlockingCallRunner::Priority::Droppable)) {
+          return;
+        }
+        dropFrontIfDroppable(*state);
+        continue;
       }
       try {
         task();
@@ -279,6 +357,16 @@ private:
       task = nullptr;
       lease.touch();
     }
+  }
+
+  static void dropFrontIfDroppable(State & state)
+  {
+    std::vector<Task> discarded;
+    const std::lock_guard<std::mutex> lock(state.mutex);
+    if (state.queue.empty() || state.queue.front().priority != BlockingCallRunner::Priority::Droppable) {
+      return;
+    }
+    dropOneLocked(state, discarded, true);
   }
 
   std::shared_ptr<BlockingCallRunner> runner_;

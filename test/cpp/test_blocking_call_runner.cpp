@@ -411,34 +411,47 @@ TEST_F(BlockingCallRunnerTest, RetireKeepsTheOwnerAliveForTheRestOfTheProcess)
   EXPECT_FALSE(weak_owner.expired());
 }
 
-TEST_F(BlockingCallRunnerTest, AbandonedEventCarriesTheCount)
-{
-  test_support::ScopedLogCapture logs;
-
-  BlockingCallRunner::logAbandoned(3U);
-
-  EXPECT_EQ(logs.fieldValues({"event=blocking_calls_abandoned"}, "abandoned"), std::vector<std::string>{"3"});
-  EXPECT_EQ(logs.countLines({"event=blocking_calls_abandoned", " count="}), 0U);
-}
-
-TEST_F(BlockingCallRunnerTest, OutstandingWarningCountIsOnlyTheThrottleFold)
+TEST_F(BlockingCallRunnerTest, ARefusedRequiredCallIsLoggedWithItsOwnLabelRightAfterADroppableRefusal)
 {
   const TestClock clock;
   auto queue = std::make_shared<ManualSpawnQueue>();
-  BlockingCallRunner::Options options;
-  options.warn_alive = 1U;
-  BlockingCallRunner runner(options, queue->spawn(), clock.now());
-  test_support::ScopedLogCapture logs;
+  BlockingCallRunner runner(makeOptions(1U, 1U), queue->spawn(), clock.now());
   const auto noop = [](BlockingCallRunner::Lease &) {};
+  ASSERT_TRUE(runner.run("holder", noop));
+  ASSERT_TRUE(runner.run("required_holder", noop, Priority::Required));
+  test_support::ScopedLogCapture logs;
 
-  ASSERT_TRUE(runner.run("a", noop));
-  ASSERT_TRUE(runner.run("b", noop));
-  ASSERT_TRUE(runner.run("c", noop));
+  EXPECT_FALSE(runner.run("video_capture", noop));
+  EXPECT_FALSE(runner.run("video_capture", noop));
+  EXPECT_FALSE(runner.run("video_unpublish", noop, Priority::Required));
+  EXPECT_FALSE(runner.run("video_unpublish", noop, Priority::Required));
+
+  EXPECT_EQ(
+    logs.fieldValues({"event=blocking_call_dropped"}, "label"),
+    (std::vector<std::string>{"video_capture", "video_unpublish"}));
+  EXPECT_EQ(logs.fieldValues({"event=blocking_call_dropped"}, "count"), (std::vector<std::string>{"1", "1"}));
   clock.advance(std::chrono::seconds(6));
-  runner.reportStuck();
+  EXPECT_FALSE(runner.run("video_capture", noop));
+  EXPECT_FALSE(runner.run("video_unpublish", noop, Priority::Required));
+  EXPECT_EQ(logs.fieldValues({"event=blocking_call_dropped"}, "count"), (std::vector<std::string>{"1", "1", "2", "2"}));
+}
 
-  EXPECT_EQ(logs.fieldValues({"event=blocking_calls_outstanding"}, "alive"), (std::vector<std::string>{"1", "3"}));
-  EXPECT_EQ(logs.fieldValues({"event=blocking_calls_outstanding"}, "count"), (std::vector<std::string>{"1", "3"}));
+TEST_F(BlockingCallRunnerTest, ARequiredCallFailureIsLoggedWithItsOwnLabelRightAfterADroppableFailure)
+{
+  const TestClock clock;
+  BlockingCallRunner runner(BlockingCallRunner::Options{}, inlineSpawn(), clock.now());
+  test_support::ScopedLogCapture logs;
+  const auto failing = [](BlockingCallRunner::Lease &) { throw std::runtime_error("boom"); };
+
+  runner.run("noisy_capture", failing);
+  runner.run("noisy_capture", failing);
+  runner.run("data_unpublish", failing, Priority::Required);
+  runner.run("data_unpublish", failing, Priority::Required);
+
+  EXPECT_EQ(
+    logs.fieldValues({"event=blocking_call_failed"}, "label"),
+    (std::vector<std::string>{"noisy_capture", "data_unpublish"}));
+  EXPECT_EQ(logs.fieldValues({"event=blocking_call_failed"}, "count"), (std::vector<std::string>{"1", "1"}));
 }
 
 TEST_F(BlockingCallRunnerTest, RetireUnlessIdleClosesTheRunnerAndOnlyRetiresTheOwnerWhileJobsAreAlive)

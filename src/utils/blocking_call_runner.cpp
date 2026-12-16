@@ -35,7 +35,11 @@ namespace livekit_ros2_bridge::utils
 namespace
 {
 
-const auto kLogger = rclcpp::get_logger("livekit_ros2_bridge.blocking_call_runner");
+// Fetched at each log site: a namespace-scope Logger would be destroyed at exit under a zombie.
+rclcpp::Logger logger()
+{
+  return rclcpp::get_logger("livekit_ros2_bridge.blocking_call_runner");
+}
 
 }  // namespace
 
@@ -45,6 +49,7 @@ struct BlockingCallRunner::State
   {
     std::string label;
     Clock::time_point touched_at;
+    Priority priority = Priority::Droppable;
   };
 
   // What a warning reports about the ledger at one instant.
@@ -62,7 +67,9 @@ struct BlockingCallRunner::State
   , now(std::move(now_in))
   , outstanding_throttle(options_in.warn_interval)
   , dropped_throttle(options_in.warn_interval)
+  , required_dropped_throttle(options_in.warn_interval)
   , failed_throttle(options_in.warn_interval)
+  , required_failed_throttle(options_in.warn_interval)
   {}
 
   // The caller holds mutex.
@@ -105,7 +112,7 @@ struct BlockingCallRunner::State
     if (folded == 0U) {
       return;
     }
-    LogEvent(kLogger, "blocking_calls_outstanding")
+    LogEvent(logger(), "blocking_calls_outstanding")
       .field("alive", summary.alive)
       .field("stuck", summary.stuck)
       .fieldOr("oldest_label", summary.oldest_label)
@@ -114,14 +121,20 @@ struct BlockingCallRunner::State
       .warn();
   }
 
+  // Required calls have their own windows, so a noisy Droppable label cannot hide a Required one.
   void warnDropped(
-    const std::string & label, std::string_view reason, const Summary & summary, Clock::time_point current)
+    const std::string & label,
+    std::string_view reason,
+    Priority priority,
+    const Summary & summary,
+    Clock::time_point current)
   {
-    const std::size_t folded = dropped_throttle.record(current);
+    const std::size_t folded =
+      (priority == Priority::Required ? required_dropped_throttle : dropped_throttle).record(current);
     if (folded == 0U) {
       return;
     }
-    LogEvent(kLogger, "blocking_call_dropped")
+    LogEvent(logger(), "blocking_call_dropped")
       .fieldOr("label", label)
       .field("reason", reason)
       .field("alive", summary.alive)
@@ -132,7 +145,7 @@ struct BlockingCallRunner::State
   }
 
   // Logs the refusal and returns false, so run() can end with it; logging problems are swallowed.
-  bool refuse(const std::string & label, std::string_view reason, Clock::time_point current)
+  bool refuse(const std::string & label, std::string_view reason, Priority priority, Clock::time_point current)
   {
     try {
       Summary summary;
@@ -140,7 +153,7 @@ struct BlockingCallRunner::State
         const std::lock_guard<std::mutex> lock(mutex);
         summary = summarizeLocked(current);
       }
-      warnDropped(label, reason, summary, current);
+      warnDropped(label, reason, priority, summary, current);
     } catch (...) {
       // The refusal stands whether or not it could be logged.
     }
@@ -148,14 +161,15 @@ struct BlockingCallRunner::State
   }
 
   // Called from a job thread's catch and from Lease::logFailure; logging failures must not escape.
-  void warnFailed(const std::string & label, std::exception_ptr error) noexcept
+  void warnFailed(const std::string & label, Priority priority, std::exception_ptr error) noexcept
   {
     try {
-      const std::size_t folded = failed_throttle.record(now());
+      const std::size_t folded =
+        (priority == Priority::Required ? required_failed_throttle : failed_throttle).record(now());
       if (folded == 0U) {
         return;
       }
-      LogEvent(kLogger, "blocking_call_failed")
+      LogEvent(logger(), "blocking_call_failed")
         .fieldOr("label", label)
         .fieldException("error", error)
         .field("count", folded)
@@ -176,7 +190,9 @@ struct BlockingCallRunner::State
 
   EventThrottle outstanding_throttle;
   EventThrottle dropped_throttle;
+  EventThrottle required_dropped_throttle;
   EventThrottle failed_throttle;
+  EventThrottle required_failed_throttle;
 };
 
 BlockingCallRunner::Lease::Lease(std::shared_ptr<State> state, std::uint64_t id)
@@ -219,14 +235,16 @@ void BlockingCallRunner::Lease::logFailure(std::exception_ptr error)
       return;
     }
     std::string label;
+    Priority priority = Priority::Droppable;
     {
       const std::lock_guard<std::mutex> lock(state_->mutex);
       const auto entry = state_->entries.find(id_);
       if (entry != state_->entries.end()) {
         label = entry->second.label;
+        priority = entry->second.priority;
       }
     }
-    state_->warnFailed(label, error);
+    state_->warnFailed(label, priority, error);
   } catch (...) {
     // Logging a task failure must not escape the drain or skip its cleanup.
   }
@@ -259,7 +277,7 @@ bool BlockingCallRunner::run(std::string label, std::function<void(Lease &)> job
     at_cap = state->entries.size() >= limit;
     if (!at_cap) {
       id = state->next_id++;
-      state->entries.emplace(id, State::Entry{label, current});
+      state->entries.emplace(id, State::Entry{label, current, priority});
     }
   } catch (...) {
     // A failing clock or ledger allocation refuses the job; no inserted entry may stay behind.
@@ -273,7 +291,7 @@ bool BlockingCallRunner::run(std::string label, std::function<void(Lease &)> job
   }
 
   if (at_cap) {
-    return state->refuse(label, "cap", current);
+    return state->refuse(label, "cap", priority, current);
   }
 
   // The lease owns the ledger slot from here on, so anything thrown below frees it.
@@ -288,11 +306,11 @@ bool BlockingCallRunner::run(std::string label, std::function<void(Lease &)> job
     if (state->callsForWarning(summary)) {
       state->warnOutstanding(summary, current);
     }
-    state->spawn([state, lease, label, job = std::move(job)]() mutable {
+    state->spawn([state, lease, label, priority, job = std::move(job)]() mutable {
       try {
         job(*lease);
       } catch (...) {
-        state->warnFailed(label, std::current_exception());
+        state->warnFailed(label, priority, std::current_exception());
       }
       // The job's captures go first, so the slot is not freed while they are still alive.
       job = nullptr;
@@ -308,7 +326,7 @@ bool BlockingCallRunner::run(std::string label, std::function<void(Lease &)> job
     state->removeEntry(id);
   } catch (...) {
   }
-  return state->refuse(label, "spawn_failed", current);
+  return state->refuse(label, "spawn_failed", priority, current);
 }
 
 std::size_t BlockingCallRunner::aliveCount() const
@@ -358,7 +376,7 @@ void BlockingCallRunner::retire(std::shared_ptr<void> owner)
 
 void BlockingCallRunner::logAbandoned(std::size_t abandoned)
 {
-  LogEvent(kLogger, "blocking_calls_abandoned").field("abandoned", abandoned).warn();
+  LogEvent(logger(), "blocking_calls_abandoned").field("abandoned", abandoned).warn();
 }
 
 BlockingCallRunner::Spawn BlockingCallRunner::detachedThread()

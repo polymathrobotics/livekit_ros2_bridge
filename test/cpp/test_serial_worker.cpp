@@ -117,7 +117,27 @@ TEST_F(SerialWorkerTest, StartsOneDrainJobPerBurstAndExitsWhenTheQueueIsEmpty)
   EXPECT_EQ(queue_->pendingCount(), 1U);
 }
 
-TEST_F(SerialWorkerTest, KeepsOrderAndASingleConsumerAcrossSuccessiveSpawns)
+TEST_F(SerialWorkerTest, KeepsOrderAcrossSuccessiveDrainSpawnsWithOneConsumerAtATime)
+{
+  auto runner = makeManualRunner();
+  SerialWorker worker(runner, "worker", 8U);
+  auto recorder = std::make_shared<Recorder>();
+  int next_value = 0;
+
+  for (int burst = 0; burst < 3; ++burst) {
+    for (int post_index = 0; post_index < 3; ++post_index) {
+      const int value = next_value++;
+      ASSERT_TRUE(worker.post([recorder, value]() { recorder->add(value); }));
+    }
+    EXPECT_EQ(queue_->pendingCount(), 1U);
+    EXPECT_EQ(queue_->runAll(), 1U);
+    EXPECT_FALSE(worker.busy());
+  }
+
+  EXPECT_EQ(recorder->values(), (std::vector<int>{0, 1, 2, 3, 4, 5, 6, 7, 8}));
+}
+
+TEST_F(SerialWorkerTest, KeepsOrderAndASingleConsumerWhileAThreadKeepsPosting)
 {
   constexpr int kTaskCount = 400;
   auto runner = std::make_shared<BlockingCallRunner>();
@@ -209,7 +229,7 @@ TEST_F(SerialWorkerTest, CloseReturnsWhileATaskRunsAndDropsWhatIsQueued)
   EXPECT_EQ(worker->queuedCount(), 0U);
   EXPECT_EQ(worker->droppedCount(), 1U);
   EXPECT_EQ(worker->requiredDroppedCount(), 1U);
-  EXPECT_EQ(logs.countLines({"event=blocking_call_dropped", "label=worker", "reason=queue_overflow"}), 1U);
+  EXPECT_EQ(logs.countLines({"event=blocking_call_dropped", "label=worker", "reason=closed"}), 1U);
   auto late_token = std::make_shared<int>(0);
   std::weak_ptr<int> weak_late_token = late_token;
   EXPECT_FALSE(worker->post([recorder, late_token]() { recorder->add(2); }));
@@ -313,7 +333,7 @@ TEST_F(SerialWorkerTest, EachPostStartsItsDrainJobAtThatPostsPriority)
   EXPECT_EQ(worker.requiredDroppedCount(), 0U);
 }
 
-TEST_F(SerialWorkerTest, AWorkerBuiltWithRequiredPriorityStillAcceptsADroppablePostOverrideAtTheCap)
+TEST_F(SerialWorkerTest, ARequiredWorkerRefusesADroppablePostOverrideAtTheCapButAdmitsItsDefaultPost)
 {
   BlockingCallRunner::Options options;
   options.max_alive = 1U;
@@ -378,7 +398,7 @@ TEST_F(SerialWorkerTest, ARequiredTaskRefusedByTheRunnerIsCountedAndLoggedAsDrop
 
   EXPECT_EQ(worker.droppedCount(), 1U);
   EXPECT_EQ(worker.requiredDroppedCount(), 1U);
-  EXPECT_EQ(logs.countLines({"event=blocking_call_dropped", "label=worker", "reason=queue_overflow"}), 1U);
+  EXPECT_EQ(logs.countLines({"event=blocking_call_dropped", "label=worker", "reason=drain_refused"}), 1U);
 }
 
 TEST_F(SerialWorkerTest, ARefusedDrainStartLogsARequiredTaskAcceptedBehindIt)
@@ -414,9 +434,9 @@ TEST_F(SerialWorkerTest, ARefusedDrainStartLogsARequiredTaskAcceptedBehindIt)
   EXPECT_EQ(worker.droppedCount(), 2U);
   EXPECT_EQ(worker.requiredDroppedCount(), 1U);
   EXPECT_FALSE(worker.busy());
-  EXPECT_EQ(logs.countLines({"event=blocking_call_dropped", "label=worker", "reason=queue_overflow"}), 1U);
+  EXPECT_EQ(logs.countLines({"event=blocking_call_dropped", "label=worker", "reason=drain_refused"}), 1U);
   EXPECT_EQ(
-    logs.fieldValues({"event=blocking_call_dropped", "reason=queue_overflow"}, "count"), std::vector<std::string>{"1"});
+    logs.fieldValues({"event=blocking_call_dropped", "reason=drain_refused"}, "count"), std::vector<std::string>{"1"});
 }
 
 TEST_F(SerialWorkerTest, AThrowingFailureLogDoesNotEscapeTheDrainOrWedgeTheWorker)
@@ -494,6 +514,117 @@ TEST_F(SerialWorkerTest, ARunningTaskKeepsItsOwnerAliveUntilItReturns)
   hold.open();
   EXPECT_TRUE(runner->waitIdle(Gate::kDefaultWait));
   EXPECT_TRUE(weak_owner.expired());
+}
+
+TEST_F(SerialWorkerTest, ARequiredTaskQueuedBehindARefusedDroppableDrainStartGetsTheHeadroom)
+{
+  BlockingCallRunner::Options options;
+  options.max_alive = 1U;
+  options.required_headroom = 1U;
+  const Gate clock_reached = makeGate();
+  auto hold_next_clock_read = std::make_shared<std::atomic<bool>>(false);
+  const BlockingCallRunner::Now now = [clock_reached, hold_next_clock_read]() {
+    if (hold_next_clock_read->exchange(false)) {
+      clock_reached.pass();
+    }
+    return BlockingCallRunner::Clock::now();
+  };
+  auto runner = makeManualRunner(options, now);
+  ASSERT_TRUE(runner->run("occupier", [](BlockingCallRunner::Lease &) {}));
+  SerialWorker worker(runner, "worker", 4U);
+  auto recorder = std::make_shared<Recorder>();
+  test_support::ScopedLogCapture logs;
+  auto droppable_accepted = std::make_shared<std::atomic<bool>>(false);
+
+  hold_next_clock_read->store(true);
+  std::thread droppable_post([&worker, recorder, droppable_accepted]() {
+    droppable_accepted->store(worker.post([recorder]() { recorder->add(1); }, Priority::Droppable));
+  });
+  const bool run_started = clock_reached.waitEntered();
+  EXPECT_TRUE(run_started);
+  if (!run_started) {
+    clock_reached.open();
+    droppable_post.join();
+    return;
+  }
+  EXPECT_TRUE(worker.post([recorder]() { recorder->add(2); }, Priority::Required));
+  clock_reached.open();
+  droppable_post.join();
+  queue_->runAll();
+
+  EXPECT_TRUE(droppable_accepted->load());
+  EXPECT_EQ(recorder->values(), std::vector<int>{2});
+  EXPECT_EQ(worker.requiredDroppedCount(), 0U);
+  EXPECT_EQ(
+    logs.fieldValues({"event=blocking_call_dropped", "label=worker"}, "reason"), std::vector<std::string>{"cap"});
+}
+
+TEST_F(SerialWorkerTest, ARequiredDrainNeverRunsADroppableTaskSoAHungOneCannotHoldTheReservedSlot)
+{
+  BlockingCallRunner::Options options;
+  options.max_alive = 1U;
+  options.required_headroom = 1U;
+  auto runner = std::make_shared<BlockingCallRunner>(options);
+  const Gate occupier_hold = makeGate();
+  ASSERT_TRUE(runner->run("occupier", [occupier_hold](BlockingCallRunner::Lease &) { occupier_hold.pass(); }));
+  SerialWorker worker(runner, "worker", 4U);
+  const Gate required_hold = makeGate();
+  const Gate droppable_hold = makeGate();
+  ASSERT_TRUE(worker.post([required_hold]() { required_hold.pass(); }, Priority::Required));
+  ASSERT_TRUE(required_hold.waitEntered());
+  ASSERT_TRUE(worker.post([droppable_hold]() { droppable_hold.pass(); }, Priority::Droppable));
+
+  required_hold.open();
+  const bool drain_ended = test_support::waitUntil([&worker]() { return !worker.busy(); }, Gate::kDefaultWait);
+
+  EXPECT_TRUE(drain_ended);
+  EXPECT_TRUE(test_support::waitUntil([&runner]() { return runner->aliveCount() == 1U; }, Gate::kDefaultWait));
+  EXPECT_EQ(droppable_hold.enteredCount(), 0U);
+  EXPECT_EQ(worker.droppedCount(), 1U);
+  EXPECT_EQ(worker.requiredDroppedCount(), 0U);
+  const Gate other_lane_ran = makeGate();
+  other_lane_ran.open();
+  SerialWorker other_lane(runner, "other_lane", 4U);
+  EXPECT_TRUE(other_lane.post([other_lane_ran]() { other_lane_ran.pass(); }, Priority::Required));
+  EXPECT_TRUE(other_lane_ran.waitEntered());
+  occupier_hold.open();
+}
+
+TEST_F(SerialWorkerTest, ARequiredDrainHandsTheQueueToADroppableDrainAndKeepsTheOrder)
+{
+  auto runner = makeManualRunner();
+  SerialWorker worker(runner, "worker", 8U);
+  auto recorder = std::make_shared<Recorder>();
+
+  ASSERT_TRUE(worker.post([recorder]() { recorder->add(1); }, Priority::Required));
+  ASSERT_TRUE(worker.post([recorder]() { recorder->add(2); }, Priority::Droppable));
+  ASSERT_TRUE(worker.post([recorder]() { recorder->add(3); }, Priority::Required));
+
+  EXPECT_TRUE(queue_->runNext());
+  EXPECT_EQ(recorder->values(), std::vector<int>{1});
+  EXPECT_EQ(queue_->pendingCount(), 1U);
+  EXPECT_TRUE(worker.busy());
+  queue_->runAll();
+
+  EXPECT_EQ(recorder->values(), (std::vector<int>{1, 2, 3}));
+  EXPECT_FALSE(worker.busy());
+  EXPECT_EQ(worker.droppedCount(), 0U);
+}
+
+TEST_F(SerialWorkerTest, EachDropReasonIsLoggedInItsOwnWindow)
+{
+  auto runner = makeManualRunner();
+  SerialWorker worker(runner, "worker", 1U);
+  test_support::ScopedLogCapture logs;
+
+  ASSERT_TRUE(worker.post([]() {}, Priority::Required));
+  ASSERT_TRUE(worker.post([]() {}, Priority::Required));
+  ASSERT_TRUE(worker.post([]() {}, Priority::Required));
+  worker.close();
+
+  EXPECT_EQ(
+    logs.fieldValues({"event=blocking_call_dropped", "label=worker"}, "reason"),
+    (std::vector<std::string>{"queue_overflow", "closed"}));
 }
 
 }  // namespace
