@@ -879,6 +879,33 @@ TEST_F(RuntimeTest, AudioOutputCatchUpRunsOnRemoteTracksReadyNotOnStateChange)
     (std::pair<std::string, std::string>{"publisher-1", "PA_out"}));
 }
 
+TEST_F(RuntimeTest, AudioOutputCatchUpQueuesNoDuplicateWhileASubscribeIsPending)
+{
+  auto options = makeStaticTokenOptions();
+  options.append_parameter_override("audio.out.sink", "fakesink sync=false");
+  auto connection = std::make_shared<FakeRoomConnection>(FakeSpawnMode::Manual);
+  auto harness = makeRuntimeHarnessSharing(options, connection);
+  connection->setRemoteTrackSnapshot({RoomConnection::RemoteTrackSnapshotEntry{
+    "publisher-1", "PA_out", protocol::kAudioOutTrackName, livekit::TrackKind::KIND_AUDIO, false}});
+
+  // The subscribe job is still queued, so the snapshot reports the track unsubscribed and the
+  // next catch-up asks again; the connection must not queue a second job.
+  connection->emitConnected();
+  connection->emitReconnecting();
+  connection->emitReconnected();
+
+  EXPECT_EQ(harness.state->subscribe_remote_track_calls.size(), 2U);
+  EXPECT_EQ(connection->pendingJobCount(), 1U);
+  EXPECT_FALSE(connection->remoteTrackSnapshot().front().subscribed);
+
+  EXPECT_EQ(connection->runAll(), 1U);
+
+  EXPECT_TRUE(connection->remoteTrackSnapshot().front().subscribed);
+  connection->emitReconnecting();
+  connection->emitReconnected();
+  EXPECT_EQ(harness.state->subscribe_remote_track_calls.size(), 2U);
+}
+
 TEST_F(RuntimeTest, AudioOutputFullRestartResubscribesOnlyOnConnected)
 {
   auto options = makeStaticTokenOptions();
@@ -953,6 +980,18 @@ protected:
     return test_support::finishesWithin(kShutdownBound, [runtime = std::move(runtime)]() mutable { runtime.reset(); });
   }
 
+  // Starts destroying the runtime on a detached thread that owns it and the node, and returns when it is done.
+  static std::shared_future<void> destroyOnAnotherThread(RuntimeHarness & harness)
+  {
+    auto finished = std::make_shared<std::promise<void>>();
+    std::shared_future<void> finished_future = finished->get_future().share();
+    std::thread([runtime = std::move(harness.runtime), node = harness.node, finished]() mutable {
+      runtime.reset();
+      finished->set_value();
+    }).detach();
+    return finished_future;
+  }
+
 private:
   inline static std::optional<ScopedRclcppInit> rclcpp_init_;
 };
@@ -982,7 +1021,32 @@ TEST_F(RuntimeBlockingCallsTest, ShutdownRetiresTheConnectionWhileABlockingCallI
   EXPECT_TRUE(runner->waitIdle(Gate::kDefaultWait));
 }
 
-TEST_F(RuntimeBlockingCallsTest, ShutdownWaitsForRunningPublishTrackBeforeClearingSubscriptions)
+TEST_F(RuntimeBlockingCallsTest, AbandonedCallsAreLoggedBeforeAConnectionStopThatHangs)
+{
+  auto connection = std::make_shared<FakeRoomConnection>(FakeSpawnMode::Thread);
+  const auto state = connection->state;
+  const auto runner = connection->blockingCalls();
+  const auto stop_gate = makeGate();
+  state->stop_hook = [stop_gate](FakeRoomConnection &) { stop_gate.pass(); };
+  auto harness = makeRuntimeHarnessSharing(makeStaticTokenOptions(), std::move(connection));
+  const auto held_gate = makeGate();
+  ASSERT_TRUE(runner->run("held_call", [held_gate](utils::BlockingCallRunner::Lease &) { held_gate.pass(); }));
+  ASSERT_TRUE(held_gate.waitEntered());
+  const test_support::ScopedLogCapture log_capture;
+  const auto destroy_finished = destroyOnAnotherThread(harness);
+
+  ASSERT_TRUE(stop_gate.waitEntered());
+
+  // stop() is still running, so the event was written before it.
+  EXPECT_EQ(log_capture.countLines({"event=blocking_calls_abandoned", "abandoned=1"}), 1U);
+  EXPECT_NE(destroy_finished.wait_for(std::chrono::milliseconds(0)), std::future_status::ready);
+
+  stop_gate.open();
+  EXPECT_EQ(destroy_finished.wait_for(kShutdownBound), std::future_status::ready);
+  held_gate.open();
+}
+
+TEST_F(RuntimeBlockingCallsTest, ShutdownLetsARunningPublishTrackFinishAndUnpublishesTheLateTrack)
 {
   auto options = makeStaticTokenOptions();
   options.append_parameter_override("access.rules.subscribe.allow", std::vector<std::string>{"/battery"});
@@ -994,6 +1058,9 @@ TEST_F(RuntimeBlockingCallsTest, ShutdownWaitsForRunningPublishTrackBeforeCleari
     publish_gate.pass();
     return raw_connection->makeSyntheticDataTrack();
   };
+  // The publish is released only once shutdown has cleared the subscriptions and begun to unwind,
+  // so finishing it means the runtime waited for it rather than abandoning it.
+  state->unregister_rpc_hook = [publish_gate](const std::string &) { publish_gate.open(); };
   auto harness = makeRuntimeHarnessSharing(options, connection);
   const auto runner = connection->blockingCalls();
 
@@ -1014,31 +1081,16 @@ TEST_F(RuntimeBlockingCallsTest, ShutdownWaitsForRunningPublishTrackBeforeCleari
 
   const bool publish_started = publish_gate.waitEntered();
   EXPECT_TRUE(publish_started);
-  if (!publish_started) {
-    executor.cancel();
-    executor_thread.join();
-    return;
-  }
   EXPECT_GT(runner->aliveCount(), 0U);
   const test_support::ScopedLogCapture log_capture;
 
-  std::promise<void> destroy_finished_promise;
-  auto destroy_finished = destroy_finished_promise.get_future();
-  std::thread destroy_thread([&harness, &destroy_finished_promise]() {
-    harness.runtime.reset();
-    destroy_finished_promise.set_value();
-  });
-
-  EXPECT_EQ(destroy_finished.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout);
-
-  publish_gate.open();
-
-  EXPECT_EQ(destroy_finished.wait_for(kShutdownBound), std::future_status::ready);
-  destroy_thread.join();
+  const bool destroyed = destroysWithinBound(harness);
   executor.cancel();
   executor_thread.join();
 
-  EXPECT_EQ(state->published_data_track_names.size(), 1U);
+  EXPECT_TRUE(destroyed);
+  ASSERT_EQ(state->published_data_track_names.size(), 1U);
+  EXPECT_EQ(state->unpublished_data_track_names, state->published_data_track_names);
   EXPECT_TRUE(state->stopped);
   EXPECT_EQ(runner->aliveCount(), 0U);
   EXPECT_EQ(log_capture.countLines({"event=blocking_calls_abandoned"}), 0U);

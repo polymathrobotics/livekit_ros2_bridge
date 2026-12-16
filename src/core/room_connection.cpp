@@ -49,7 +49,14 @@ namespace livekit_ros2_bridge
 namespace
 {
 
-const auto kLogger = rclcpp::get_logger("livekit_ros2_bridge.room_connection");
+// Leaked, so a call that returns late can still log after static destruction.
+const rclcpp::Logger & roomConnectionLogger()
+{
+  static const rclcpp::Logger * const logger =
+    new rclcpp::Logger(rclcpp::get_logger("livekit_ros2_bridge.room_connection"));
+  return *logger;
+}
+
 constexpr char kLocalParticipantUnavailable[] = "LiveKit local participant unavailable.";
 
 struct ParticipantRef
@@ -212,7 +219,7 @@ public:
     try {
       participant->unregisterRpcMethod(method);
     } catch (const std::exception & exc) {
-      LogEvent(kLogger, "rpc_method_unregistration_failed")
+      LogEvent(roomConnectionLogger(), "rpc_method_unregistration_failed")
         .field("method", method)
         .fieldQuoted("error", exc.what())
         .error();
@@ -238,7 +245,7 @@ public:
   {
     const auto ref = participantRef();
     if (ref.participant == nullptr) {
-      LogEvent(kLogger, "data_track_publish_failed")
+      LogEvent(roomConnectionLogger(), "data_track_publish_failed")
         .fieldOr("track_name", name)
         .field("reason", "local_participant_unavailable")
         .warn();
@@ -248,7 +255,7 @@ public:
     auto result = callDataTrackPublish(name, [&ref, &name]() { return ref.participant->publishDataTrack(name); });
     if (!result) {
       const auto & error = result.error();
-      LogEvent(kLogger, "data_track_publish_failed")
+      LogEvent(roomConnectionLogger(), "data_track_publish_failed")
         .fieldOr("track_name", name)
         .fieldEnum("sdk_error_code", error.code)
         .fieldOrQuoted("error", error.message)
@@ -258,12 +265,18 @@ public:
 
     auto track = result.value();
     if (track == nullptr) {
-      LogEvent(kLogger, "data_track_publish_failed").fieldOr("track_name", name).field("reason", "null_track").warn();
+      LogEvent(roomConnectionLogger(), "data_track_publish_failed")
+        .fieldOr("track_name", name)
+        .field("reason", "null_track")
+        .warn();
       throw std::runtime_error("LiveKit returned a null data track.");
     }
 
     const auto & info = track->info();
-    LogEvent(kLogger, "data_track_published").fieldOr("track_name", info.name).fieldOr("track_sid", info.sid).info();
+    LogEvent(roomConnectionLogger(), "data_track_published")
+      .fieldOr("track_name", info.name)
+      .fieldOr("track_sid", info.sid)
+      .info();
     return track;
   }
 
@@ -288,14 +301,17 @@ public:
     try {
       ref.participant->unpublishDataTrack(track);
     } catch (...) {
-      LogEvent(kLogger, "data_track_unpublish_failed")
+      LogEvent(roomConnectionLogger(), "data_track_unpublish_failed")
         .fieldOr("track_name", info.name)
         .fieldOr("track_sid", info.sid)
         .fieldException("error", std::current_exception())
         .warn();
       throw;
     }
-    LogEvent(kLogger, "data_track_unpublished").fieldOr("track_name", info.name).fieldOr("track_sid", info.sid).info();
+    LogEvent(roomConnectionLogger(), "data_track_unpublished")
+      .fieldOr("track_name", info.name)
+      .fieldOr("track_sid", info.sid)
+      .info();
   }
 
   std::shared_ptr<livekit::LocalVideoTrack> publishVideoTrack(
@@ -330,7 +346,7 @@ public:
         throw std::runtime_error("Failed to publish video track '" + name + "'.");
       }
 
-      LogEvent(kLogger, "video_track_published")
+      LogEvent(roomConnectionLogger(), "video_track_published")
         .fieldOr("track_sid", publication->sid())
         .fieldOr("track_name", publication->name())
         .info();
@@ -338,7 +354,7 @@ public:
       recordTrackIfCurrent(name, track, ref.room_generation);
       return track;
     } catch (...) {
-      LogEvent(kLogger, "video_track_publish_failed")
+      LogEvent(roomConnectionLogger(), "video_track_publish_failed")
         .fieldOr("track_name", name)
         .field("track_width", source->width())
         .field("track_height", source->height())
@@ -359,7 +375,7 @@ public:
       unpublishVideoTrackIfCurrent(track);
     } catch (...) {
       try {
-        LogEvent(kLogger, "video_track_unpublish_failed")
+        LogEvent(roomConnectionLogger(), "video_track_unpublish_failed")
           .field("track_name", name)
           .fieldOr("track_sid", track->sid())
           .fieldException("error", std::current_exception())
@@ -401,7 +417,7 @@ public:
         throw std::runtime_error("Failed to publish audio track '" + name + "'.");
       }
 
-      LogEvent(kLogger, "audio_track_published")
+      LogEvent(roomConnectionLogger(), "audio_track_published")
         .fieldOr("track_sid", publication->sid())
         .fieldOr("track_name", publication->name())
         .info();
@@ -409,7 +425,7 @@ public:
       recordAudioTrackIfCurrent(name, track, ref.room_generation);
       return track;
     } catch (...) {
-      LogEvent(kLogger, "audio_track_publish_failed")
+      LogEvent(roomConnectionLogger(), "audio_track_publish_failed")
         .fieldOr("track_name", name)
         .field("track_sample_rate", source->sampleRate())
         .field("track_channels", source->numChannels())
@@ -430,7 +446,7 @@ public:
       unpublishAudioTrackIfCurrent(track);
     } catch (...) {
       try {
-        LogEvent(kLogger, "audio_track_unpublish_failed")
+        LogEvent(roomConnectionLogger(), "audio_track_unpublish_failed")
           .field("track_name", name)
           .fieldOr("track_sid", track->sid())
           .fieldException("error", std::current_exception())
@@ -446,7 +462,7 @@ public:
       return false;
     }
     if (current_event_room == nullptr) {
-      LogEvent(kLogger, "remote_track_subscribe_failed")
+      LogEvent(roomConnectionLogger(), "remote_track_subscribe_failed")
         .field("reason", "outside_room_event")
         .fieldOr("participant_identity", participant_identity)
         .fieldOr("track_sid", track_sid)
@@ -456,16 +472,16 @@ public:
 
     const auto publication = findRemotePublication(*current_event_room, participant_identity, track_sid);
     if (publication == nullptr) {
-      LogEvent(kLogger, "remote_track_subscribe_failed")
+      LogEvent(roomConnectionLogger(), "remote_track_subscribe_failed")
         .field("reason", "publication_unavailable")
         .fieldOr("participant_identity", participant_identity)
         .fieldOr("track_sid", track_sid)
         .warn();
       return false;
     }
-    // A pending job owns this track: subscribed() is not read, because the SDK writes that plain bool
-    // from the runner thread, a known race. A reconnect snapshot must not stack duplicate jobs.
-    if (!pending_subscribes_->contains(track_sid) && publication->subscribed()) {
+    // A reconnect snapshot must not stack duplicate jobs for a track that is already subscribed.
+    if (remoteTrackSubscribed(*pending_subscribes_, track_sid, [&publication]() { return publication->subscribed(); }))
+    {
       return true;
     }
 
@@ -481,7 +497,7 @@ public:
   {
     std::vector<RoomConnection::RemoteTrackSnapshotEntry> entries;
     if (current_event_room == nullptr) {
-      LogEvent(kLogger, "remote_track_snapshot_failed").field("reason", "outside_room_event").error();
+      LogEvent(roomConnectionLogger(), "remote_track_snapshot_failed").field("reason", "outside_room_event").error();
       return entries;
     }
 
@@ -494,8 +510,10 @@ public:
         if (publication == nullptr || track_sid.empty()) {
           continue;
         }
+        const bool subscribed = remoteTrackSubscribed(
+          *pending_subscribes_, track_sid, [&publication]() { return publication->subscribed(); });
         entries.push_back(RoomConnection::RemoteTrackSnapshotEntry{
-          participant->identity(), track_sid, publication->name(), publication->kind(), publication->subscribed()});
+          participant->identity(), track_sid, publication->name(), publication->kind(), subscribed});
       }
     }
     return entries;
@@ -532,7 +550,7 @@ public:
         try {
           auto participant = lockedLocalParticipant(room);
           if (participant == nullptr) {
-            LogEvent(kLogger, "byte_stream_send_skipped")
+            LogEvent(roomConnectionLogger(), "byte_stream_send_skipped")
               .field("topic", topic)
               .field("reason", "local_participant_unavailable")
               .warn();
@@ -554,7 +572,7 @@ public:
             throw;
           }
         } catch (...) {
-          LogEvent(kLogger, "byte_stream_send_failed")
+          LogEvent(roomConnectionLogger(), "byte_stream_send_failed")
             .field("topic", topic)
             .field("destination_identity", destination_identity)
             .fieldException("error", std::current_exception())
@@ -610,7 +628,7 @@ private:
     }
 
     ref.participant->unpublishTrack(publication->sid());
-    LogEvent(kLogger, "video_track_unpublished")
+    LogEvent(roomConnectionLogger(), "video_track_unpublished")
       .fieldOr("track_name", publication->name())
       .fieldOr("track_sid", publication->sid())
       .info();
@@ -622,7 +640,7 @@ private:
     std::lock_guard<std::mutex> lock(mutex_);
     if (room_generation != room_generation_) {
       // The room changed while publishTrack() was in flight; leave this stale track untracked.
-      LogEvent(kLogger, "video_track_publish_stale")
+      LogEvent(roomConnectionLogger(), "video_track_publish_stale")
         .field("track_name", name)
         .fieldOr("track_sid", track->sid())
         .warn();
@@ -659,7 +677,7 @@ private:
     }
 
     ref.participant->unpublishTrack(publication->sid());
-    LogEvent(kLogger, "audio_track_unpublished")
+    LogEvent(roomConnectionLogger(), "audio_track_unpublished")
       .fieldOr("track_name", publication->name())
       .fieldOr("track_sid", publication->sid())
       .info();
@@ -671,7 +689,7 @@ private:
     std::lock_guard<std::mutex> lock(mutex_);
     if (room_generation != room_generation_) {
       // The room changed while publishTrack() was in flight; leave this stale track untracked.
-      LogEvent(kLogger, "audio_track_publish_stale")
+      LogEvent(roomConnectionLogger(), "audio_track_publish_stale")
         .field("track_name", name)
         .fieldOr("track_sid", track->sid())
         .warn();
@@ -683,7 +701,7 @@ private:
   void run()
   {
     if (!livekit::initialize()) {
-      LogEvent(kLogger, "livekit_initialize_failed").error();
+      LogEvent(roomConnectionLogger(), "livekit_initialize_failed").error();
       return;
     }
 
@@ -728,7 +746,7 @@ private:
       return false;
     }
 
-    LogEvent(kLogger, "room_connected")
+    LogEvent(roomConnectionLogger(), "room_connected")
       .fieldOr("url", config.url)
       .fieldOr("room_sid", active_room->roomInfo().sid)
       .fieldOr("room_name", active_room->roomInfo().name)
@@ -760,14 +778,14 @@ private:
     try {
       connected = room->connect(config.url, config.access_token, options);
       if (!connected) {
-        LogEvent(kLogger, "room_connect_failed")
+        LogEvent(roomConnectionLogger(), "room_connect_failed")
           .field("reason", "connect_returned_false")
           .fieldOr("url", config.url)
           .field("token_present", !config.access_token.empty())
           .error();
       }
     } catch (...) {
-      LogEvent(kLogger, "room_connect_failed")
+      LogEvent(roomConnectionLogger(), "room_connect_failed")
         .field("reason", "exception")
         .fieldOr("url", config.url)
         .field("token_present", !config.access_token.empty())
@@ -781,7 +799,7 @@ private:
     }
 
     if (room->localParticipant().lock() == nullptr) {
-      LogEvent(kLogger, "room_connect_failed")
+      LogEvent(roomConnectionLogger(), "room_connect_failed")
         .field("reason", "local_participant_unavailable")
         .fieldOr("url", config.url)
         .field("token_present", !config.access_token.empty())
@@ -1019,12 +1037,12 @@ private:
       }
     }
 
-    LogEvent(kLogger, "room_sid_changed").fieldOr("room_sid", event.sid).info();
+    LogEvent(roomConnectionLogger(), "room_sid_changed").fieldOr("room_sid", event.sid).info();
   }
 
   void onRoomMoved(livekit::Room &, const livekit::RoomMovedEvent & event) override
   {
-    LogEvent(kLogger, "room_moved").fieldOr("room_sid", event.info.sid).info();
+    LogEvent(roomConnectionLogger(), "room_moved").fieldOr("room_sid", event.info.sid).info();
   }
 
   void onUserPacketReceived(livekit::Room &, const livekit::UserDataPacketEvent & event) override
@@ -1050,25 +1068,25 @@ private:
 
   void onDisconnected(livekit::Room & room, const livekit::DisconnectedEvent & event) override
   {
-    LogEvent(kLogger, "room_disconnected").fieldEnum("disconnect_reason", event.reason).warn();
+    LogEvent(roomConnectionLogger(), "room_disconnected").fieldEnum("disconnect_reason", event.reason).warn();
     updateSdkState(room, livekit::ConnectionState::Disconnected);
   }
 
   void onReconnecting(livekit::Room & room, const livekit::ReconnectingEvent &) override
   {
-    LogEvent(kLogger, "room_reconnecting").fieldOr("room_sid", room.roomInfo().sid).warn();
+    LogEvent(roomConnectionLogger(), "room_reconnecting").fieldOr("room_sid", room.roomInfo().sid).warn();
     updateSdkState(room, livekit::ConnectionState::Reconnecting);
   }
 
   void onReconnected(livekit::Room & room, const livekit::ReconnectedEvent &) override
   {
-    LogEvent(kLogger, "room_reconnected").fieldOr("room_sid", room.roomInfo().sid).info();
+    LogEvent(roomConnectionLogger(), "room_reconnected").fieldOr("room_sid", room.roomInfo().sid).info();
     updateSdkState(room, livekit::ConnectionState::Connected);
   }
 
   void onRoomEos(livekit::Room & room, const livekit::RoomEosEvent &) override
   {
-    LogEvent(kLogger, "room_eos").warn();
+    LogEvent(roomConnectionLogger(), "room_eos").warn();
     updateSdkState(room, livekit::ConnectionState::Disconnected);
   }
 
@@ -1096,7 +1114,7 @@ private:
           } catch (const livekit::RpcError &) {
             throw;
           } catch (...) {
-            LogEvent(kLogger, "rpc_request_failed")
+            LogEvent(roomConnectionLogger(), "rpc_request_failed")
               .field("method", method)
               .fieldOr("request_id", invocation.request_id)
               .fieldOr("requester_identity", invocation.caller_identity)
@@ -1106,7 +1124,7 @@ private:
           }
         });
     } catch (const std::exception & exc) {
-      LogEvent(kLogger, "rpc_method_registration_failed")
+      LogEvent(roomConnectionLogger(), "rpc_method_registration_failed")
         .field("method", method)
         .fieldQuoted("error", exc.what())
         .error();
@@ -1218,7 +1236,7 @@ DataTrackPublishResult callDataTrackPublish(
   try {
     return publish_call();
   } catch (const std::runtime_error &) {
-    LogEvent(kLogger, "data_track_publish_failed")
+    LogEvent(roomConnectionLogger(), "data_track_publish_failed")
       .fieldOr("track_name", track_name)
       .fieldException("error", std::current_exception())
       .warn();
@@ -1264,6 +1282,12 @@ void PendingRemoteSubscribes::remove(const std::string & track_sid)
   track_sids_.erase(track_sid);
 }
 
+bool remoteTrackSubscribed(
+  const PendingRemoteSubscribes & pending, const std::string & track_sid, const std::function<bool()> & read_subscribed)
+{
+  return !pending.contains(track_sid) && read_subscribed();
+}
+
 bool queueRemoteTrackSubscribe(
   utils::BlockingCallRunner & runner,
   const std::shared_ptr<PendingRemoteSubscribes> & pending,
@@ -1284,7 +1308,8 @@ bool queueRemoteTrackSubscribe(
       try {
         subscribe();
       } catch (...) {
-        LogEvent(kLogger, "remote_track_subscribe_failed")
+        LogEvent(roomConnectionLogger(), "remote_track_subscribe_failed")
+          .field("reason", "subscribe_call_failed")
           .fieldOr("participant_identity", participant_identity)
           .fieldOr("track_sid", track_sid)
           .fieldException("error", std::current_exception())

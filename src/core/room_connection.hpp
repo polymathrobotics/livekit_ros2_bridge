@@ -224,6 +224,13 @@ private:
   std::unordered_set<std::string> track_sids_;
 };
 
+// Whether a track counts as subscribed. A track with a subscribe job pending is reported not
+// subscribed without calling `read_subscribed`: the SDK writes that flag from the job.
+bool remoteTrackSubscribed(
+  const PendingRemoteSubscribes & pending,
+  const std::string & track_sid,
+  const std::function<bool()> & read_subscribed);
+
 // Runs `subscribe` as a droppable runner job and logs its failure as remote_track_subscribe_failed.
 // Returns true when queued or when `track_sid` is already pending (nothing is queued then), and
 // false when the runner refuses the job.

@@ -113,6 +113,8 @@ struct FakeRoomConnectionState
   std::vector<std::pair<std::string, std::string>> subscribe_remote_track_calls;
 
   std::function<void(FakeRoomConnection & connection)> stop_hook;
+  // Run outside the fake's lock when an RPC method is unregistered, as shutdown begins.
+  std::function<void(const std::string & method)> unregister_rpc_hook;
   std::function<std::shared_ptr<livekit::LocalDataTrack>(const std::string & name)> publish_data_track_handler;
   std::function<livekit::Result<void, livekit::LocalDataTrackTryPushError>(
     const std::string & name, const livekit::DataTrackFrame & frame)>
@@ -221,10 +223,17 @@ public:
 
   bool unregisterRpc(const std::string & method) override
   {
-    std::lock_guard<std::mutex> lock(mutex_);
-    state->event_log.push_back("unregister:" + method);
-    state->unregistered_rpc_methods.push_back(method);
-    state->rpc_handlers.erase(method);
+    std::function<void(const std::string & method)> hook;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      state->event_log.push_back("unregister:" + method);
+      state->unregistered_rpc_methods.push_back(method);
+      state->rpc_handlers.erase(method);
+      hook = state->unregister_rpc_hook;
+    }
+    if (hook) {
+      hook(method);
+    }
     return true;
   }
 
@@ -434,25 +443,41 @@ public:
     }
   }
 
+  // Like the SDK connection: true means queued (or already subscribed or pending), and the entry is
+  // marked subscribed only when the queued job runs.
   bool subscribeRemoteTrack(const std::string & participant_identity, const std::string & track_sid) override
   {
-    std::lock_guard<std::mutex> lock(mutex_);
-    state->subscribe_remote_track_calls.push_back({participant_identity, track_sid});
-    const auto configured = remote_subscribable_.find(participant_identity + ":" + track_sid);
-    const bool subscribable = configured != remote_subscribable_.end() ? configured->second : true;
-    if (subscribable) {
-      setSnapshotSubscribedLocked(track_sid, true);
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      state->subscribe_remote_track_calls.push_back({participant_identity, track_sid});
+      const auto configured = remote_subscribable_.find(participant_identity + ":" + track_sid);
+      if (configured != remote_subscribable_.end() && !configured->second) {
+        return false;
+      }
+      if (snapshotEntrySubscribedLocked(track_sid)) {
+        return true;
+      }
     }
-    return subscribable;
+    return queueRemoteTrackSubscribe(
+      *blocking_calls_, pending_subscribes_, participant_identity, track_sid, [this, track_sid]() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        setSnapshotSubscribedLocked(track_sid, true);
+      });
   }
 
-  // The snapshot models the SDK's publication state: a successful subscribeRemoteTrack()
-  // or a subscribed event marks an entry subscribed, an unsubscribe clears it, a published event
-  // adds it (forwarded only while Connected), and an unpublish or participant disconnect removes it.
+  // The snapshot models the SDK's publication state: a subscribe job that ran or a subscribed event
+  // marks an entry subscribed (reported false while a job is pending), an unsubscribe clears it, a
+  // published event adds it (forwarded only while Connected), and an unpublish or disconnect removes it.
   std::vector<RoomConnection::RemoteTrackSnapshotEntry> remoteTrackSnapshot() override
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    return remote_track_snapshot_;
+    auto entries = remote_track_snapshot_;
+    for (auto & entry : entries) {
+      const bool subscribed = entry.subscribed;
+      entry.subscribed =
+        remoteTrackSubscribed(*pending_subscribes_, entry.track_sid, [subscribed]() { return subscribed; });
+    }
+    return entries;
   }
 
   void setRemoteTrackSnapshot(std::vector<RoomConnection::RemoteTrackSnapshotEntry> snapshot)
@@ -822,6 +847,18 @@ private:
     return remote_track_snapshot_.back();
   }
 
+  bool snapshotEntrySubscribedLocked(const std::string & track_sid) const
+  {
+    for (const auto & entry : remote_track_snapshot_) {
+      if (entry.track_sid != track_sid) {
+        continue;
+      }
+      const bool subscribed = entry.subscribed;
+      return remoteTrackSubscribed(*pending_subscribes_, track_sid, [subscribed]() { return subscribed; });
+    }
+    return false;
+  }
+
   void setSnapshotSubscribedLocked(const std::string & track_sid, bool subscribed)
   {
     for (auto & entry : remote_track_snapshot_) {
@@ -882,6 +919,7 @@ private:
   std::map<const livekit::LocalVideoTrack *, std::string> video_track_names_;
   std::map<const livekit::LocalAudioTrack *, std::string> audio_track_names_;
   std::map<std::string, bool> remote_subscribable_;
+  const std::shared_ptr<PendingRemoteSubscribes> pending_subscribes_ = std::make_shared<PendingRemoteSubscribes>();
   std::vector<RoomConnection::RemoteTrackSnapshotEntry> remote_track_snapshot_;
 };
 

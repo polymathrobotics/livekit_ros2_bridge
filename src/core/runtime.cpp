@@ -162,12 +162,15 @@ Runtime::~Runtime()
   (void)blocking_calls->waitIdle(kBlockingCallShutdownGrace);
   blocking_calls->close();
   const std::size_t abandoned_calls = blocking_calls->aliveCount();
+  // Logged before stop(), which can itself hang on a stuck call.
+  if (abandoned_calls > 0U) {
+    utils::BlockingCallRunner::logAbandoned(abandoned_calls);
+  }
   room_connection_->stop();
   if (abandoned_calls == 0U) {
     return;
   }
   utils::BlockingCallRunner::retire(std::move(room_connection_));
-  utils::BlockingCallRunner::logAbandoned(abandoned_calls);
 }
 
 RoomEventCallbacks Runtime::makeRoomCallbacks()

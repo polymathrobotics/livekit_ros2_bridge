@@ -36,11 +36,9 @@ namespace livekit_ros2_bridge
 namespace
 {
 
-// The runner-job body of sendByteStream (construct/write/close against the LiveKit SDK) needs a
-// live room and is exercised by integration, like the rest of SdkRoomConnection. These tests cover
-// the synchronous guards that run before any job is queued, on a connection that was never
-// started: payload validation and the local-participant precondition. The latter is the exact
-// synchronous throw SubscriptionLeaseManager::dispatchEchoOnce catches to report "none".
+// The sendByteStream job body needs a live room and is exercised by integration. These tests cover
+// the synchronous guards before any job is queued, on a connection that was never started: payload
+// validation and the local-participant throw that SubscriptionLeaseManager::dispatchEchoOnce catches.
 
 std::shared_ptr<const std::vector<std::uint8_t>> makeCdr()
 {
@@ -71,6 +69,30 @@ TEST(RoomConnectionRemoteTrackTest, SubscribeAndSnapshotRefuseOutsideARoomEvent)
   const auto connection = createRoomConnection();
   EXPECT_FALSE(connection->subscribeRemoteTrack("participant-1", "TR_a"));
   EXPECT_TRUE(connection->remoteTrackSnapshot().empty());
+}
+
+TEST(RoomConnectionRemoteTrackTest, ATrackWithAPendingSubscribeIsNotSubscribedAndItsFlagIsNotRead)
+{
+  PendingRemoteSubscribes pending;
+  ASSERT_TRUE(pending.tryAdd("TR_a"));
+  int reads = 0;
+
+  const bool subscribed = remoteTrackSubscribed(pending, "TR_a", [&reads]() {
+    ++reads;
+    return true;
+  });
+
+  EXPECT_FALSE(subscribed);
+  EXPECT_EQ(reads, 0);
+}
+
+TEST(RoomConnectionRemoteTrackTest, ATrackWithoutAPendingSubscribeReportsItsOwnFlag)
+{
+  PendingRemoteSubscribes pending;
+  ASSERT_TRUE(pending.tryAdd("TR_other"));
+
+  EXPECT_TRUE(remoteTrackSubscribed(pending, "TR_a", []() { return true; }));
+  EXPECT_FALSE(remoteTrackSubscribed(pending, "TR_a", []() { return false; }));
 }
 
 TEST(RoomConnectionDataTrackTest, DirectSdkPublishThrowIsLoggedOnceAndRethrown)
@@ -108,7 +130,7 @@ TEST(RoomConnectionDataTrackTest, ReturnedSdkPublishErrorIsLeftForTheCallerToLog
   ASSERT_FALSE(result);
   EXPECT_EQ(result.error().code, livekit::PublishDataTrackErrorCode::DISCONNECTED);
   EXPECT_EQ(result.error().message, "not connected");
-  EXPECT_EQ(logs.countLines({"event=data_track_publish_failed"}), 0U);
+  EXPECT_EQ(logs.countLines({"event=data_track_publish_failed", "track_name=lkros.data.test"}), 0U);
 }
 
 // Runs the helpers the SDK connection queues its blocking calls through (and the fake sends through)
@@ -197,9 +219,10 @@ TEST_F(QueuedBlockingCallTest, SubscribeFailureIsLoggedAsRemoteTrackSubscribeFai
       {"event=remote_track_subscribe_failed",
        "participant_identity=participant-1",
        "track_sid=TR_a",
+       "reason=subscribe_call_failed",
        "subscribe exploded"}),
     1U);
-  EXPECT_EQ(log_capture.countLines({"event=blocking_call_failed"}), 0U);
+  EXPECT_EQ(log_capture.countLines({"event=blocking_call_failed", "label=remote_track_subscribe"}), 0U);
 }
 
 TEST_F(QueuedBlockingCallTest, SubscribeReturnsFalseWhenTheRunnerRefusesTheJob)
@@ -289,6 +312,43 @@ TEST_F(QueuedBlockingCallTest, SubscribeDiscardedUnrunReleasesItsSid)
   connection->discardPendingJobs();
 
   EXPECT_FALSE(pending->contains("TR_a"));
+}
+
+TEST_F(QueuedBlockingCallTest, FakeSubscribeReturnsQueuedAndMarksTheTrackSubscribedOnlyWhenTheJobRuns)
+{
+  const auto connection = makeConnection(FakeSpawnMode::Manual);
+  connection->setRemoteTrackSnapshot({RoomConnection::RemoteTrackSnapshotEntry{
+    "participant-1", "TR_a", "track", livekit::TrackKind::KIND_AUDIO, false}});
+
+  EXPECT_TRUE(connection->subscribeRemoteTrack("participant-1", "TR_a"));
+
+  EXPECT_EQ(connection->pendingJobCount(), 1U);
+  ASSERT_EQ(connection->remoteTrackSnapshot().size(), 1U);
+  EXPECT_FALSE(connection->remoteTrackSnapshot().front().subscribed);
+
+  // The SDK flag can flip before the job returns; the snapshot still reports the pending track unsubscribed.
+  connection->emitRemoteTrackSubscribed(
+    "participant-1", connection->makeSyntheticRemoteTrack(livekit::TrackKind::KIND_AUDIO, "TR_a"), "track");
+  EXPECT_FALSE(connection->remoteTrackSnapshot().front().subscribed);
+
+  EXPECT_EQ(connection->runAll(), 1U);
+
+  EXPECT_TRUE(connection->remoteTrackSnapshot().front().subscribed);
+  EXPECT_TRUE(connection->subscribeRemoteTrack("participant-1", "TR_a"));
+  EXPECT_EQ(connection->pendingJobCount(), 0U);
+}
+
+TEST_F(QueuedBlockingCallTest, FakeSubscribeForAPendingTrackQueuesNoSecondJob)
+{
+  const auto connection = makeConnection(FakeSpawnMode::Manual);
+  connection->setRemoteTrackSnapshot({RoomConnection::RemoteTrackSnapshotEntry{
+    "participant-1", "TR_a", "track", livekit::TrackKind::KIND_AUDIO, false}});
+
+  EXPECT_TRUE(connection->subscribeRemoteTrack("participant-1", "TR_a"));
+  EXPECT_TRUE(connection->subscribeRemoteTrack("participant-1", "TR_a"));
+
+  EXPECT_EQ(connection->state->subscribe_remote_track_calls.size(), 2U);
+  EXPECT_EQ(connection->pendingJobCount(), 1U);
 }
 
 TEST_F(QueuedBlockingCallTest, ByteStreamSendRunsOffTheCallingThread)
