@@ -611,7 +611,7 @@ TEST_F(SubscriptionLeaseManagerHeartbeatTest, ForwardingUsesLiveRequesterInterva
     callback_ran = true;
     return now;
   });
-  sendHeartbeat(manager, *state_, "alice", makeHeartbeat({fast}), now);
+  sendHeartbeat(manager, *state_, "alice", makeHeartbeat({makeTopicDemand("/battery", 5)}), now);
   now = first + std::chrono::seconds(30);
   sendHeartbeat(manager, *state_, "bob", makeHeartbeat({slow}), now);
   ASSERT_TRUE(spinUntil(executor, [&]() { return battery->get_subscription_count() == 1U; }));
@@ -627,7 +627,7 @@ TEST_F(SubscriptionLeaseManagerHeartbeatTest, ForwardingUsesLiveRequesterInterva
   ASSERT_TRUE(publish());
   ASSERT_EQ(frames.size(), 1U);
 
-  // The worker prunes before reaching the battery renewal behind a slow publication.
+  // Alice relaxes her interval from 5 to 10 ms. Pruning runs before the worker processes her renewal.
   auto renewal =
     manager.admitHeartbeat("alice", heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand("/slow"), fast})), now);
   ASSERT_TRUE(renewal);
