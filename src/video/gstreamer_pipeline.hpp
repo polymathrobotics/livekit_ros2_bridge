@@ -21,6 +21,8 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
 
 #include "livekit/encoded_video_source.h"
@@ -81,14 +83,23 @@ public:
   GstAppSrc * appsrc() const noexcept;
 
   void start(const std::string & description, bool require_appsrc);
+  // Waits for pipeline callbacks and GStreamer's state change, which can block on a device source.
+  // It does not wait for an in-flight requestKeyFrame(): the request keeps its own references.
   void stop();
 
-  // Safe from any thread; stop() waits for it before releasing the pad. The event runs on the
-  // calling thread, so a source element holding its stream lock can block it.
+  // Safe from any thread. A request keeps its pad and pipeline alive, so stop() does not wait for
+  // it; an in-flight request finishes against those retained objects. A source element holding
+  // its stream lock can still block the calling thread.
   void requestKeyFrame();
 
 private:
   friend struct GStreamerPipelineTestAccess;
+
+  struct KeyFrameTarget
+  {
+    GstElementPtr pipeline;
+    GstObjectPtr<GstPad> pad;
+  };
 
   bool beginCallback();
   void endCallback();
@@ -106,8 +117,10 @@ private:
   std::atomic<std::size_t> callback_state_{0};
   GstElementPtr pipeline_;
   GstAppSrcPtr appsrc_;
-  // Atomic: requestKeyFrame() can run on any thread.
-  std::atomic<GstPad *> key_frame_pad_{nullptr};
+  std::mutex key_frame_mutex_;
+  std::shared_ptr<KeyFrameTarget> key_frame_target_;
+  // Shared so an in-flight request can decrement it after this object is gone.
+  std::shared_ptr<std::atomic<std::size_t>> key_frame_requests_active_ = std::make_shared<std::atomic<std::size_t>>(0U);
 };
 
 }  // namespace livekit_ros2_bridge::video

@@ -58,7 +58,7 @@
 namespace livekit_ros2_bridge::video
 {
 
-// Reaches the pipeline's callback counter, which a real start can't be made to race on demand.
+// Reaches the pipeline's callback and key-frame request counters, which a real start can't race.
 struct GStreamerPipelineTestAccess
 {
   static bool beginCallback(GStreamerPipeline & pipeline)
@@ -78,7 +78,8 @@ struct GStreamerPipelineTestAccess
 
   static std::size_t callbackState(const GStreamerPipeline & pipeline)
   {
-    return pipeline.callback_state_.load();
+    return (pipeline.callback_state_.load() & GStreamerPipeline::kCallbackCountMask) +
+           pipeline.key_frame_requests_active_->load();
   }
 };
 
@@ -429,6 +430,25 @@ GstPadProbeReturn countForceKeyUnitEvent(GstPad *, GstPadProbeInfo * info, gpoin
   {
     ++counts->received_with_callback_registered;
   }
+  return GST_PAD_PROBE_OK;
+}
+
+struct BlockingKeyFrameProbe
+{
+  test_support::Gate gate;
+  std::atomic<int> events{0};
+};
+
+GstPadProbeReturn blockForceKeyUnitEvent(GstPad *, GstPadProbeInfo * info, gpointer user_data)
+{
+  GstEvent * event = GST_PAD_PROBE_INFO_EVENT(info);
+  if (!gst_video_event_is_force_key_unit(event)) {
+    return GST_PAD_PROBE_OK;
+  }
+
+  auto * probe = static_cast<BlockingKeyFrameProbe *>(user_data);
+  ++probe->events;
+  probe->gate.pass();
   return GST_PAD_PROBE_OK;
 }
 
@@ -1089,8 +1109,7 @@ TEST_F(StreamTest, RosImageWithFailingTransformThrottlesItsWarning)
 }
 
 // A request from outside a pipeline callback must reach the source while the pipeline runs, and only
-// inside a registered callback, which is what makes a concurrent stop() wait for it; once the pipeline
-// has stopped it must do nothing.
+// inside an active request; once the pipeline has stopped it must do nothing.
 TEST_F(StreamTest, KeyFrameRequestFromAnyThreadReachesTheSourceOnlyWhileRunning)
 {
   GStreamerPipeline pipeline(test_support::makeNoOpVideoPipelineCallbacks(), PipelineOutput::EncodedVideo);
@@ -1108,6 +1127,54 @@ TEST_F(StreamTest, KeyFrameRequestFromAnyThreadReachesTheSourceOnlyWhileRunning)
   pipeline.stop();
   pipeline.requestKeyFrame();
   EXPECT_EQ(force_key_units.received.load(), 1);
+}
+
+// A source that holds its stream lock in a force-key-unit handler must not block stop() or
+// destruction, which run on the executor when a publisher closes.
+TEST_F(StreamTest, StoppingAndDestroyingAPipelineDoesNotWaitForAStuckKeyFrameRequest)
+{
+  auto pipeline =
+    std::make_unique<GStreamerPipeline>(test_support::makeNoOpVideoPipelineCallbacks(), PipelineOutput::EncodedVideo);
+  pipeline->start(buildPassthroughPipelineDescription(kH264AppSrc), true);
+  BlockingKeyFrameProbe probe;
+  {
+    const GstObjectPtr<GstPad> source_pad(gst_element_get_static_pad(GST_ELEMENT(pipeline->appsrc()), "src"));
+    gst_pad_add_probe(source_pad.get(), GST_PAD_PROBE_TYPE_EVENT_UPSTREAM, &blockForceKeyUnitEvent, &probe, nullptr);
+  }
+  const ScopeExit open_probe([&probe]() { probe.gate.open(); });
+
+  GStreamerPipeline * const pipeline_handle = pipeline.get();
+  std::atomic<bool> request_finished{false};
+  std::thread request_thread([pipeline_handle, &request_finished]() {
+    pipeline_handle->requestKeyFrame();
+    request_finished.store(true, std::memory_order_release);
+  });
+  const bool request_blocked = probe.gate.waitEntered(1U, kPipelineWait);
+  std::atomic<bool> stop_finished{false};
+  std::thread stop_thread([pipeline_handle, &stop_finished]() {
+    pipeline_handle->stop();
+    stop_finished.store(true, std::memory_order_release);
+  });
+  const bool stop_returned =
+    test_support::waitUntil([&stop_finished]() { return stop_finished.load(std::memory_order_acquire); }, kHangTimeout);
+
+  std::atomic<bool> destroy_finished{false};
+  std::thread destroy_thread([pipeline = std::move(pipeline), &destroy_finished]() mutable {
+    pipeline.reset();
+    destroy_finished.store(true, std::memory_order_release);
+  });
+  const bool destroy_returned = test_support::waitUntil(
+    [&destroy_finished]() { return destroy_finished.load(std::memory_order_acquire); }, kHangTimeout);
+  probe.gate.open();
+  request_thread.join();
+  stop_thread.join();
+  destroy_thread.join();
+
+  EXPECT_TRUE(request_blocked) << "the key-frame request never reached the probe";
+  EXPECT_TRUE(stop_returned) << "stop() waited for the stuck key-frame request";
+  EXPECT_TRUE(destroy_returned) << "destroying the pipeline waited for the stuck key-frame request";
+  EXPECT_TRUE(request_finished.load(std::memory_order_acquire));
+  EXPECT_EQ(probe.events.load(), 1);
 }
 
 sensor_msgs::msg::Image makeRgbImageOfSize(std::uint32_t width, std::uint32_t height)
