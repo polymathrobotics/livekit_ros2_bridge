@@ -213,7 +213,7 @@ TEST_F(AudioStreamTest, PipelineContainsNonStandardCallbackExceptions)
       const std::lock_guard<std::mutex> lock(error_mutex);
       return !failure_reason.empty();
     },
-    std::chrono::seconds(10));
+    kHangTimeout);
   pipeline.stop();
 
   EXPECT_EQ(capture_error, std::string(kUnknownExceptionValue));
@@ -414,7 +414,8 @@ protected:
   void TearDown() override
   {
     // Release every held call before the publisher goes, so a failed test cannot hang here.
-    GateFixture::TearDown();
+    publish_gate_.open();
+    capture_gate_.open();
     publisher_.reset();
     ZombieSafeFixture::TearDown();
   }

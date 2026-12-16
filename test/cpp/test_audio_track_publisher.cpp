@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <atomic>
 #include <chrono>
 #include <cstdarg>
 #include <cstddef>
@@ -41,6 +42,18 @@ namespace livekit_ros2_bridge::audio
 
 namespace
 {
+
+// How long a positive wait on another thread gets. Only a failing run pays for it.
+constexpr auto kPositiveWait = std::chrono::seconds(10);
+
+// How long a call that must stay blocked is watched. A short window can only miss a bug, never fail.
+constexpr auto kBlockedWindow = std::chrono::milliseconds(200);
+
+struct CloseProgress
+{
+  std::atomic<bool> started{false};
+  std::atomic<bool> returned{false};
+};
 
 // Records each log line with its severity, which ScopedLogCapture does not keep.
 class SeverityLogCapture final
@@ -82,6 +95,36 @@ public:
       }
     }
     return count;
+  }
+
+  // The value of the last ` key=` field, up to the next space, in each line that has the severity
+  // and every fragment; empty when the line lacks it.
+  std::vector<std::string> fieldValues(
+    int severity, std::initializer_list<const char *> fragments, const std::string & key) const
+  {
+    const std::lock_guard<std::mutex> lock(mutex());
+    const std::string field_prefix = " " + key + "=";
+    std::vector<std::string> values;
+    for (const auto & record : records()) {
+      if (record.severity != severity) {
+        continue;
+      }
+      bool matches = true;
+      for (const char * fragment : fragments) {
+        matches = matches && record.line.find(fragment) != std::string::npos;
+      }
+      if (!matches) {
+        continue;
+      }
+      const std::size_t field_start = record.line.rfind(field_prefix);
+      if (field_start == std::string::npos) {
+        values.emplace_back();
+        continue;
+      }
+      const std::size_t value_start = field_start + field_prefix.size();
+      values.push_back(record.line.substr(value_start, record.line.find(' ', value_start) - value_start));
+    }
+    return values;
   }
 
 private:
@@ -324,14 +367,14 @@ TEST_F(AudioTrackPublisherQueueTest, QueueIsBoundedByTheDurationOfTheAudioItHold
     std::move(seams));
 
   publisher.submitFrame(makeTwentyMillisecondMarkedFrame(1));
-  ASSERT_TRUE(first_capture_gate.waitEntered()) << "the first capture never started";
+  ASSERT_TRUE(first_capture_gate.waitEntered(1U, kPositiveWait)) << "the first capture never started";
   constexpr int kLastMarker = 15;
   for (int marker = 2; marker <= kLastMarker; ++marker) {
     publisher.submitFrame(makeTwentyMillisecondMarkedFrame(marker));
   }
 
   first_capture_gate.open();
-  ASSERT_TRUE(connection->blockingCalls()->waitIdle(std::chrono::seconds(5)));
+  ASSERT_TRUE(connection->blockingCalls()->waitIdle(kPositiveWait));
   std::vector<int> expected{1};
   for (int marker = kLastMarker - kQueuedFrames + 1; marker <= kLastMarker; ++marker) {
     expected.push_back(marker);
@@ -361,24 +404,27 @@ TEST_F(AudioTrackPublisherQueueTest, DropsDuringTheFirstPublishAreNotWarnedAbout
     TrackPublisher::kDefaultPublishRetryInterval,
     std::move(seams));
   constexpr int kBurstFrames = 15;
+  constexpr const char * kStartupStream = "stream_key=other_audio:startup_drops";
 
   publisher.submitFrame(makeTwentyMillisecondMarkedFrame(1));
-  ASSERT_TRUE(publish_gate.waitEntered()) << "the first publish never started";
+  ASSERT_TRUE(publish_gate.waitEntered(1U, kPositiveWait)) << "the first publish never started";
   for (int marker = 2; marker <= kBurstFrames; ++marker) {
     publisher.submitFrame(makeTwentyMillisecondMarkedFrame(marker));
   }
-  EXPECT_EQ(logs.countLines(RCUTILS_LOG_SEVERITY_WARN, {"event=audio_stream_frames_dropped"}), 0U);
-  EXPECT_EQ(logs.countLines(RCUTILS_LOG_SEVERITY_INFO, {"event=audio_stream_frames_dropped", "count=1"}), 1U);
+  EXPECT_EQ(logs.countLines(RCUTILS_LOG_SEVERITY_WARN, {"event=audio_stream_frames_dropped", kStartupStream}), 0U);
+  EXPECT_EQ(
+    logs.fieldValues(RCUTILS_LOG_SEVERITY_INFO, {"event=audio_stream_frames_dropped", kStartupStream}, "count"),
+    std::vector<std::string>{"1"});
 
   publish_gate.open();
-  ASSERT_TRUE(connection->blockingCalls()->waitIdle(std::chrono::seconds(5)));
+  ASSERT_TRUE(connection->blockingCalls()->waitIdle(kPositiveWait));
   publisher.submitFrame(makeTwentyMillisecondMarkedFrame(100));
-  ASSERT_TRUE(capture_gate.waitEntered()) << "the capture after the publish never started";
+  ASSERT_TRUE(capture_gate.waitEntered(1U, kPositiveWait)) << "the capture after the publish never started";
   for (int marker = 2; marker <= kBurstFrames; ++marker) {
     publisher.submitFrame(makeTwentyMillisecondMarkedFrame(marker));
   }
 
-  EXPECT_EQ(logs.countLines(RCUTILS_LOG_SEVERITY_WARN, {"event=audio_stream_frames_dropped"}), 1U);
+  EXPECT_EQ(logs.countLines(RCUTILS_LOG_SEVERITY_WARN, {"event=audio_stream_frames_dropped", kStartupStream}), 1U);
 }
 
 // A throwing capture_frame (the sink is backpressured) costs only that frame. It is a drop, not a
@@ -407,25 +453,31 @@ TEST_F(AudioTrackPublisherQueueTest, AFailingCaptureDropsTheFrameLogsItAndKeepsC
     std::move(seams));
   const auto submit_and_drain = [&publisher, &connection](int marker) {
     EXPECT_NO_THROW(publisher.submitFrame(makeMarkedFrame(marker)));
-    return connection->blockingCalls()->waitIdle(test_support::Gate::kDefaultWait);
+    return connection->blockingCalls()->waitIdle(kPositiveWait);
   };
 
   ASSERT_TRUE(submit_and_drain(1));
   ASSERT_TRUE(submit_and_drain(2));
-  EXPECT_EQ(logs.countLines({"event=audio_stream_capture_failed_drop", "sink backpressured"}), 1U);
+  EXPECT_EQ(
+    logs.countLines(
+      {"event=audio_stream_capture_failed_drop", "stream_key=other_audio:capture_failure", "sink backpressured"}),
+    1U);
 
   test_clock.advance(std::chrono::seconds(1));
   ASSERT_TRUE(submit_and_drain(3));
-  EXPECT_EQ(logs.countLines({"event=audio_stream_capture_failed_drop", "sink backpressured"}), 2U);
+  EXPECT_EQ(
+    logs.countLines(
+      {"event=audio_stream_capture_failed_drop", "stream_key=other_audio:capture_failure", "sink backpressured"}),
+    2U);
 
   ASSERT_TRUE(submit_and_drain(4));
-  EXPECT_EQ(logs.countLines({"event=audio_stream_capture_failed "}), 0U);
+  EXPECT_EQ(logs.countLines({"event=audio_stream_capture_failed ", "stream_key=other_audio:capture_failure"}), 0U);
   const std::lock_guard<std::mutex> lock(captured_->mutex);
   EXPECT_EQ(captured_->markers, (std::vector<int>{1, 2, 3, 4}));
 }
 
-// A frame racing close must not disappear between the queue push and the refused drain post: the
-// queued frame it drops is counted. This does not prove close waited on the submit mutex.
+// A frame queued while close() starts must be counted: close() waits for the submit holding the
+// submit mutex, then drops the frame it queued. The wait is observed over a short window.
 TEST_F(AudioTrackPublisherQueueTest, FrameQueuedWhileCloseRunsIsCountedAsDropped)
 {
   test_support::ScopedLogCapture logs;
@@ -443,20 +495,34 @@ TEST_F(AudioTrackPublisherQueueTest, FrameQueuedWhileCloseRunsIsCountedAsDropped
   std::thread submit_thread(
     [raw_publisher, frame = std::move(frame)]() mutable { raw_publisher->submitFrame(std::move(frame)); });
 
-  const bool queued_frame = queued_gate.waitEntered(1U, test_support::Gate::kDefaultWait);
+  const bool queued_frame = queued_gate.waitEntered(1U, kPositiveWait);
   if (!queued_frame) {
     queued_gate.open();
     submit_thread.join();
     publisher.reset();
     FAIL() << "submitFrame never reached the seam";
   }
-  std::thread close_thread([owned = std::move(publisher)]() mutable { owned.reset(); });
+  const auto close_progress = std::make_shared<CloseProgress>();
+  std::thread close_thread([owned = std::move(publisher), close_progress]() mutable {
+    close_progress->started = true;
+    owned.reset();
+    close_progress->returned = true;
+  });
+  const bool close_started = test_support::waitUntil([&]() { return close_progress->started.load(); }, kPositiveWait);
+  const bool returned_while_submit_held =
+    test_support::waitUntil([&]() { return close_progress->returned.load(); }, kBlockedWindow);
   queued_gate.open();
+  const bool closed = test_support::waitUntil([&]() { return close_progress->returned.load(); }, kPositiveWait);
   submit_thread.join();
   close_thread.join();
   (void)connection->runAll();
 
-  EXPECT_EQ(logs.countLines({"event=audio_stream_frames_dropped", "count=1"}), 1U);
+  EXPECT_TRUE(close_started);
+  EXPECT_FALSE(returned_while_submit_held) << "close() returned while a submit held the submit mutex";
+  EXPECT_TRUE(closed);
+  EXPECT_EQ(
+    logs.fieldValues({"event=audio_stream_frames_dropped", "stream_key=other_audio:queued_close"}, "count"),
+    std::vector<std::string>{"1"});
   const std::lock_guard<std::mutex> lock(captured_->mutex);
   EXPECT_TRUE(captured_->markers.empty());
 }
@@ -500,7 +566,9 @@ TEST_F(RefusedSdkCallAudioTrackPublisherTest, ARefusedDrainDropsTheFrameLogsItAn
   EXPECT_NO_THROW(publisher.submitFrame(makeMarkedFrame(1)));
   EXPECT_EQ(connection->runAll(), 1U);
 
-  EXPECT_EQ(logs.countLines({"event=audio_stream_frames_dropped", "count=1"}), 1U);
+  EXPECT_EQ(
+    logs.fieldValues({"event=audio_stream_frames_dropped", "stream_key=other_audio:refused_drain"}, "count"),
+    std::vector<std::string>{"1"});
   EXPECT_EQ(logs.countLines({"event=blocking_call_dropped", "label=audio_capture:other_audio:refused_drain"}), 1U);
   {
     const std::lock_guard<std::mutex> lock(captured_->mutex);

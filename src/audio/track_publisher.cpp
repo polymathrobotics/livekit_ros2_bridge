@@ -173,9 +173,6 @@ TrackPublisher::Core::Core(
 void TrackPublisher::Core::attachStream(std::unique_ptr<GStreamerStream> stream)
 {
   const std::lock_guard<std::mutex> lock(mutex_);
-  if (closed_) {
-    return;
-  }
   gstreamer_stream_ = std::move(stream);
 }
 
