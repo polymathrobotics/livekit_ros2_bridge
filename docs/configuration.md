@@ -77,7 +77,7 @@ LiveKit SDK calls that can block no longer run on the ROS executor or on SDK cal
 Some blocking work is unchanged in this release:
 
 - a `captureFrame` call that never returns wedges only that publisher's worker, which drops frames until the track is unpublished when its lease expires
-- a key frame request can wait inside a user-supplied GStreamer element
+- a key frame request can still wait inside a user-supplied GStreamer element, blocking the requesting thread until it returns, but stopping or destroying the pipeline no longer waits for it
 - setting a device-backed GStreamer source to `PLAYING` still runs on the executor while the subscription is created
 - tearing down a device-backed GStreamer source with `set_state(NULL)` during pipeline stop or close can still block the executor
 - RPC method registration and unregistration (unregistration runs during shutdown), `stop()` and `connect()` on the connection, and the audio-output reader threads still call the SDK as before
@@ -102,13 +102,14 @@ Behavior to expect:
 Related log events:
 
 - `blocking_calls_outstanding`: 16 or more calls are running, or one has made no progress for 5 s; carries `alive`, `stuck`, the oldest call, and `count`, the number of events folded by the 5 s throttle
-- `blocking_call_dropped`: a call or task was dropped and not run, with a `reason` of `cap` (at the limit), `spawn_failed` (the thread could not start), or `queue_overflow` (a full worker queue dropped a queued unpublish or other required task); throttled to every 5 s with a folded `count`
+- `blocking_call_dropped`: a call or task was dropped and not run, with a `reason` of `cap` (at the limit), `spawn_failed` (the thread could not start), or `queue_overflow` (a worker dropped a required task on queue overflow, a refused drain start, or `close()`); throttled to every 5 s with a folded `count`
 - `blocking_call_failed`: a call or worker task threw an error nothing else handled; throttled to every 5 s with a folded `count`
 - `blocking_calls_abandoned`: shutdown waited 1 s and left `abandoned` calls running
 - `status_send_dropped`: an `lkros.status` packet was not sent because the call limit was reached (at most every 5 s, with a folded `count`); while a send to one client session is still running, only its newest pending packet is kept
 - `remote_track_subscribe_failed`: subscribing to a remote track failed, either when it could not be started or inside the SDK call
-- `audio_stream_frames_dropped`: audio frames were dropped, either because more than 100 ms of audio was waiting for the SDK or because the call limit refused them; logged at info until the first audio publish succeeded and at warn after, at most every 5 s with a folded `count`
+- `audio_stream_frames_dropped`: audio frames were dropped, because more than 100 ms of audio was waiting for the SDK, because the call limit refused them, or because `close()` discarded frames still queued; logged at info until the first audio publish succeeded and at warn after, at most every 5 s with a folded `count`
 - `data_track_publish_failed`: creating a data track failed; logged once per failed create (errors that do not come from the SDK are throttled to every 5 s with a folded `count`)
+- `data_track_unpublish_dropped`: a required data-track unpublish could not be queued because the worker was closed or refused it; carries `resource`, `track_name`, `reason` (`refused`), and `count`, folded at most every 5 s
 
 ### Service calls
 
