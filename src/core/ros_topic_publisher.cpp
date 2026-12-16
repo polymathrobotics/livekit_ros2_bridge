@@ -14,6 +14,7 @@
 
 #include "core/ros_topic_publisher.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <exception>
 #include <functional>
@@ -25,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "protocol/constants.hpp"
 #include "protocol/topic_publish_json.hpp"
 #include "protocol/validation_error.hpp"
 #include "rclcpp/create_generic_publisher.hpp"
@@ -42,7 +44,21 @@ namespace
 
 constexpr std::size_t kPublisherDepth = 10U;
 constexpr std::size_t kDefaultMaxTopics = 50U;
+constexpr std::size_t kMaxPendingPackets = 64U;
+constexpr auto kMaxQueueAge = std::chrono::seconds(1);
 const auto kLogger = rclcpp::get_logger("livekit_ros2_bridge.ros_topic_publisher");
+
+void logDroppedPacket(EventThrottle & throttle, std::string_view reason, const std::string & requester_identity)
+{
+  if (const std::size_t pending = throttle.record(); pending > 0U) {
+    LogEvent(kLogger, "livekit_packet_dropped")
+      .field("reason", reason)
+      .field("topic", protocol::kPublishRequestTopic)
+      .fieldOr("requester_identity", requester_identity)
+      .field("count", pending)
+      .warn();
+  }
+}
 
 }  // namespace
 
@@ -58,12 +74,15 @@ RosTopicPublisher::RosTopicPublisher(
   rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
   AccessPolicy policy,
   std::size_t max_topics,
-  std::function<void()> before_publish_hook)
+  std::function<void()> before_publish_hook,
+  std::function<Clock::time_point()> now)
 : topics_(std::move(topics))
 , graph_(std::move(graph))
 , policy_(std::move(policy))
 , max_topics_(max_topics)
+, now_(std::move(now))
 , before_publish_hook_(std::move(before_publish_hook))
+, worker_([this]() { processPackets(); })
 {}
 
 RosTopicPublisher::~RosTopicPublisher()
@@ -72,6 +91,53 @@ RosTopicPublisher::~RosTopicPublisher()
 }
 
 void RosTopicPublisher::handlePayload(const std::string & requester_identity, const std::vector<std::uint8_t> & payload)
+{
+  {
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    if (stopping_) {
+      return;
+    }
+    if (packets_.size() < kMaxPendingPackets) {
+      packets_.push_back({now_(), requester_identity, payload});
+      ready_.notify_one();
+      return;
+    }
+  }
+  logDroppedPacket(queue_full_throttle_, "publish_queue_full", requester_identity);
+}
+
+void RosTopicPublisher::processPackets()
+{
+  while (true) {
+    std::unique_lock<std::mutex> lock(queue_mutex_);
+    ready_.wait(lock, [this]() { return stopping_ || !packets_.empty(); });
+    if (stopping_) {
+      return;
+    }
+    auto packet = std::move(packets_.front());
+    packets_.pop_front();
+    lock.unlock();
+
+    try {
+      // A stalled DDS write must not be followed by a burst of stale commands.
+      if (now_() - packet.received_at >= kMaxQueueAge) {
+        logDroppedPacket(queue_expired_throttle_, "publish_queue_expired", packet.requester_identity);
+        continue;
+      }
+      processPayload(packet.requester_identity, packet.payload);
+    } catch (...) {
+      if (const std::size_t pending = packet_handler_failed_throttle_.record(); pending > 0U) {
+        LogEvent(kLogger, "livekit_packet_handler_failed")
+          .fieldException("error", std::current_exception())
+          .field("count", pending)
+          .error();
+      }
+    }
+  }
+}
+
+void RosTopicPublisher::processPayload(
+  const std::string & requester_identity, const std::vector<std::uint8_t> & payload)
 {
   if (requester_identity.empty()) {
     if (const std::size_t pending = missing_requester_identity_throttle_.record(); pending > 0U) {
@@ -105,8 +171,8 @@ void RosTopicPublisher::handlePayload(const std::string & requester_identity, co
 void RosTopicPublisher::publish(const std::string & requester_identity, const RosPublishRequest & request)
 {
   // One critical section keeps create-and-publish atomic and preserves message order.
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (is_shutdown_) {
+  std::lock_guard<std::mutex> lock(publish_mutex_);
+  if (stopping_) {
     return;
   }
 
@@ -207,27 +273,33 @@ void RosTopicPublisher::publish(const std::string & requester_identity, const Ro
   }
 }
 
+void RosTopicPublisher::beginShutdown()
+{
+  {
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    stopping_ = true;
+    packets_.clear();
+  }
+  ready_.notify_one();
+}
+
 void RosTopicPublisher::shutdown()
 {
+  beginShutdown();
+  std::call_once(shutdown_once_, [this]() { worker_.join(); });
   std::size_t count = 0U;
   {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (is_shutdown_) {
-      return;
-    }
-    is_shutdown_ = true;
+    std::lock_guard<std::mutex> lock(publish_mutex_);
     count = publishers_.size();
     publishers_.clear();
   }
 
-  if (count == 0U) {
-    return;
+  if (count > 0U) {
+    LogEvent(kLogger, "topic_publisher_state_changed")
+      .field("reason", "shutdown")
+      .field("cached_publishers", count)
+      .info();
   }
-
-  LogEvent(kLogger, "topic_publisher_state_changed")
-    .field("reason", "shutdown")
-    .field("cached_publishers", count)
-    .info();
 }
 
 }  // namespace livekit_ros2_bridge

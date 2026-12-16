@@ -48,6 +48,7 @@ namespace
 {
 
 using test_support::DetachedTask;
+using Clock = RosTopicPublisher::Clock;
 
 template <typename MessageT>
 rclcpp::SerializedMessage serializeMessage(const MessageT & message)
@@ -230,14 +231,18 @@ public:
   }
 
   RosTopicPublisher makePublisher(
-    AccessPolicy access_policy, std::size_t max_topics, std::function<void()> before_publish_hook = {}) const
+    AccessPolicy access_policy,
+    std::size_t max_topics,
+    std::function<void()> before_publish_hook = {},
+    std::function<Clock::time_point()> now = Clock::now) const
   {
     return RosTopicPublisher(
       publisher_node_->get_node_topics_interface(),
       publisher_node_->get_node_graph_interface(),
       std::move(access_policy),
       max_topics,
-      std::move(before_publish_hook));
+      std::move(before_publish_hook),
+      std::move(now));
   }
 
   bool spinUntil(const std::function<bool()> & predicate, std::chrono::milliseconds timeout = std::chrono::seconds(2))
@@ -667,6 +672,10 @@ TEST(TopicPublisherTest, RejectedPayloadsAreLoggedOncePerReasonWithCount)
   publisher.handlePayload("alice", payloadBytes("{"));
   publisher.handlePayload("", valid_payload);
 
+  // A final missing-topic rejection means the worker has processed both repeats.
+  publisher.handlePayload("alice", valid_payload);
+  ASSERT_TRUE(harness.spinUntil(
+    [&]() { return logs.countLines({"topic_publish_request_rejected", "topic=/battery/throttle_payload"}) == 1U; }));
   EXPECT_EQ(
     logs.fieldValues({"livekit_packet_rejected", "reason=invalid_publish_request"}, "count"),
     std::vector<std::string>{"1"});
@@ -677,12 +686,13 @@ TEST(TopicPublisherTest, RejectedPayloadsAreLoggedOncePerReasonWithCount)
 
 struct PausedPublishState final
 {
-  explicit PausedPublishState(const std::string & topic)
+  explicit PausedPublishState(const std::string & topic, std::function<Clock::time_point()> now = Clock::now)
   : subscription(harness.observerNode().create_subscription<sensor_msgs::msg::BatteryState>(
       topic,
       rclcpp::QoS(10),
       [this](const sensor_msgs::msg::BatteryState & message) { received_voltages.push_back(message.voltage); }))
-  , publisher(harness.makePublisher(makeAccessPolicy({topic}), 50U, [this]() { pause_hook.pauseFirstPublish(); }))
+  , publisher(harness.makePublisher(
+      makeAccessPolicy({topic}), 50U, [this]() { pause_hook.pauseFirstPublish(); }, std::move(now)))
   {}
 
   RosTopicPublisherHarness harness;
@@ -691,6 +701,128 @@ struct PausedPublishState final
   rclcpp::Subscription<sensor_msgs::msg::BatteryState>::SharedPtr subscription;
   RosTopicPublisher publisher;
 };
+
+TEST(TopicPublisherTest, PayloadCallbacksReturnDuringBlockedPublishAndDeliverInOrder)
+{
+  const std::string topic = "/battery/ordered_payloads";
+  auto state = std::make_shared<PausedPublishState>(topic);
+  ASSERT_TRUE(state->harness.waitForTopicType<sensor_msgs::msg::BatteryState>(topic));
+  const ScopeExit release_pause_hook([state]() { state->pause_hook.release(); });
+
+  DetachedTask first([state, topic]() {
+    sensor_msgs::msg::BatteryState message;
+    message.voltage = 48.5F;
+    state->publisher.handlePayload("alice", makePayload(topic, message));
+  });
+  ASSERT_TRUE(state->pause_hook.waitUntilPaused(kHangTimeout));
+  ASSERT_TRUE(first.waitFor(std::chrono::seconds(1))) << "first packet blocked the SDK callback";
+  first.get();
+  ASSERT_TRUE(state->harness.waitForPublisherSubscriberMatch(topic));
+
+  ASSERT_TRUE(test_support::finishesWithin(
+    std::chrono::seconds(1),
+    [state, topic]() {
+      sensor_msgs::msg::BatteryState message;
+      message.voltage = 49.5F;
+      state->publisher.handlePayload("alice", makePayload(topic, message));
+      message.voltage = 50.5F;
+      state->publisher.handlePayload("alice", makePayload(topic, message));
+    }))
+    << "later packets blocked behind the in-flight publish";
+
+  state->pause_hook.release();
+  ASSERT_TRUE(state->harness.spinUntil([&]() { return state->received_voltages.size() >= 3U; }));
+  EXPECT_EQ(state->received_voltages, (std::vector<float>{48.5F, 49.5F, 50.5F}));
+}
+
+TEST(TopicPublisherTest, FullQueueDropsNewPacketsAndDoesNotReplayStaleCommands)
+{
+  const std::string topic = "/battery/backlog";
+  const Clock::time_point start{};
+  std::atomic<Clock::time_point> now{start};
+  PausedPublishState state(topic, [&]() { return now.load(); });
+  ASSERT_TRUE(state.harness.waitForTopicType<sensor_msgs::msg::BatteryState>(topic));
+  test_support::ScopedLogCapture logs;
+  const ScopeExit release_pause_hook([&]() { state.pause_hook.release(); });
+
+  sensor_msgs::msg::BatteryState message;
+  message.voltage = 48.5F;
+  state.publisher.handlePayload("alice", makePayload(topic, message));
+  ASSERT_TRUE(state.pause_hook.waitUntilPaused(kHangTimeout));
+  ASSERT_TRUE(state.harness.waitForPublisherSubscriberMatch(topic));
+
+  message.voltage = 49.5F;
+  const auto queued = makePayload(topic, message);
+  for (int i = 0; i < 63; ++i) {
+    state.publisher.handlePayload("waiting", queued);
+  }
+  // The last available slot carries a command just inside the age limit.
+  now.store(start + std::chrono::milliseconds(1));
+  message.voltage = 50.5F;
+  state.publisher.handlePayload("alice", makePayload(topic, message));
+  state.publisher.handlePayload("overflow", queued);
+  state.publisher.handlePayload("another", queued);
+  EXPECT_EQ(
+    logs.fieldValues({"livekit_packet_dropped", "reason=publish_queue_full"}, "requester_identity"),
+    std::vector<std::string>{"overflow"});
+
+  now.store(start + std::chrono::seconds(1));
+  state.pause_hook.release();
+  ASSERT_TRUE(state.harness.spinUntil(
+    [&]() { return logs.countLines({"livekit_packet_dropped", "reason=publish_queue_expired"}) == 1U; }));
+  message.voltage = 51.5F;
+  state.publisher.handlePayload("alice", makePayload(topic, message));
+  ASSERT_TRUE(state.harness.spinUntil([&]() { return state.received_voltages.size() >= 3U; }));
+  EXPECT_EQ(state.received_voltages, (std::vector<float>{48.5F, 50.5F, 51.5F}));
+}
+
+TEST(TopicPublisherTest, ShutdownDiscardsPendingPacketsAndWaitsForTheActivePublish)
+{
+  const std::string topic = "/battery/stop_payloads";
+  auto state = std::make_shared<PausedPublishState>(topic);
+  ASSERT_TRUE(state->harness.waitForTopicType<sensor_msgs::msg::BatteryState>(topic));
+  test_support::ScopedLogCapture logs;
+  const ScopeExit release_pause_hook([state]() { state->pause_hook.release(); });
+
+  state->publisher.handlePayload("alice", makePayload(topic, sensor_msgs::msg::BatteryState{}));
+  ASSERT_TRUE(state->pause_hook.waitUntilPaused(kHangTimeout));
+  // Each malformed packet would log a rejection if the worker processed it.
+  state->publisher.handlePayload("waiting", payloadBytes("{"));
+  ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(1), [state]() { state->publisher.beginShutdown(); }));
+  state->publisher.handlePayload("late", payloadBytes("{"));
+
+  DetachedTask first([state]() { state->publisher.shutdown(); });
+  DetachedTask second([state]() { state->publisher.shutdown(); });
+  ASSERT_TRUE(first.waitForStart(kHangTimeout));
+  ASSERT_TRUE(second.waitForStart(kHangTimeout));
+  EXPECT_FALSE(first.waitFor(kBlockedObservationWindow));
+  EXPECT_FALSE(second.ready());
+
+  state->pause_hook.release();
+  ASSERT_TRUE(first.waitFor(kHangTimeout));
+  ASSERT_TRUE(second.waitFor(kHangTimeout));
+  first.get();
+  second.get();
+  EXPECT_EQ(logs.countLines({"livekit_packet_rejected"}), 0U);
+  EXPECT_EQ(logs.countLines({"topic_publisher_state_changed", "reason=shutdown", "cached_publishers=1"}), 1U);
+}
+
+TEST(TopicPublisherTest, UnexpectedPublishExceptionDoesNotStopPacketProcessing)
+{
+  RosTopicPublisherHarness harness;
+  const std::string topic = "/battery/failed_publish";
+  [[maybe_unused]] const auto subscription = harness.observerNode().create_subscription<sensor_msgs::msg::BatteryState>(
+    topic, rclcpp::QoS(10), [](const sensor_msgs::msg::BatteryState &) {});
+  ASSERT_TRUE(harness.waitForTopicType<sensor_msgs::msg::BatteryState>(topic));
+  test_support::ScopedLogCapture logs;
+  auto publisher = harness.makePublisher(makeAccessPolicy({topic}), 50U, []() { throw 42; });
+
+  publisher.handlePayload("alice", makePayload(topic, sensor_msgs::msg::BatteryState{}));
+  publisher.handlePayload("bob", payloadBytes("{"));
+  ASSERT_TRUE(
+    harness.spinUntil([&]() { return logs.countLines({"livekit_packet_rejected", "requester_identity=bob"}) == 1U; }));
+  EXPECT_EQ(logs.countLines({"livekit_packet_handler_failed", "error=unknown_exception"}), 1U);
+}
 
 TEST(TopicPublisherTest, ConcurrentFirstPublishesCreateOnePublisherAndPreserveOrder)
 {
