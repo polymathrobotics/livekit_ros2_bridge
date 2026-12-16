@@ -15,10 +15,12 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -601,6 +603,210 @@ TEST(SubscriptionLeaseManagerTest, HeartbeatReturnsDeterministicDataTrackForNonV
     session.state->published_data_track_names,
     (std::vector<std::string>{first["delivery"]["track_name"].get<std::string>()}));
   EXPECT_TRUE(session.state->unpublished_data_track_names.empty());
+}
+
+TEST(SubscriptionLeaseManagerTest, ConcurrentHeartbeatsForOneNewTopicCreateOneSubscription)
+{
+  ScopedRclcppInit init;
+  auto node = std::make_shared<rclcpp::Node>("subscription_registry_concurrent_create_test");
+  FakeRoomConnection session;
+  const std::string topic = "/battery/concurrent_create";
+  auto publisher = node->create_publisher<sensor_msgs::msg::BatteryState>(topic, rclcpp::QoS(10));
+  (void)publisher;
+
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node);
+  ASSERT_TRUE(waitForTopic<sensor_msgs::msg::BatteryState>(executor, node, topic));
+
+  std::mutex handler_mutex;
+  std::condition_variable handler_changed;
+  int publish_calls = 0;
+  std::promise<void> first_call_entered;
+  auto first_call_entered_future = first_call_entered.get_future();
+  std::promise<void> release_first_call;
+  auto release_first_call_future = release_first_call.get_future().share();
+  session.state->publish_data_track_handler = [&](const std::string &) -> std::shared_ptr<livekit::LocalDataTrack> {
+    bool entered_first = false;
+    {
+      std::lock_guard<std::mutex> lock(handler_mutex);
+      ++publish_calls;
+      entered_first = publish_calls == 1;
+      handler_changed.notify_all();
+    }
+    if (entered_first) {
+      first_call_entered.set_value();
+    }
+    release_first_call_future.wait();
+    return session.makeSyntheticDataTrack();
+  };
+
+  auto registry = makeLeaseManager(*node, session);
+  const auto alice_payload = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand(topic, 100)}));
+  const auto bob_payload = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand(topic, 50)}));
+  std::atomic<bool> alice_finished{false};
+  std::thread alice([&]() {
+    registry.handleHeartbeatPayload("alice", alice_payload);
+    alice_finished.store(true);
+  });
+
+  if (first_call_entered_future.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+    release_first_call.set_value();
+    alice.join();
+    FAIL() << "First heartbeat never entered publishDataTrack";
+  }
+
+  std::promise<void> bob_started;
+  auto bob_started_future = bob_started.get_future();
+  std::atomic<bool> bob_finished{false};
+  std::thread bob([&]() {
+    bob_started.set_value();
+    registry.handleHeartbeatPayload("bob", bob_payload);
+    bob_finished.store(true);
+  });
+  ASSERT_EQ(bob_started_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+
+  {
+    std::unique_lock<std::mutex> lock(handler_mutex);
+    const bool entered_again =
+      handler_changed.wait_for(lock, std::chrono::milliseconds(100), [&]() { return publish_calls > 1; });
+    EXPECT_FALSE(entered_again);
+  }
+
+  release_first_call.set_value();
+  alice.join();
+  bob.join();
+  EXPECT_TRUE(alice_finished.load());
+  EXPECT_TRUE(bob_finished.load());
+
+  const auto renewed =
+    sendHeartbeatAndExtractStatus(registry, *session.state, "alice", makeHeartbeat({makeTopicDemand(topic, 100)}));
+  expectStatusEntry(renewed, "topic", topic.c_str(), "active");
+  EXPECT_EQ(renewed["delivery"]["interval_ms"], 50);
+  EXPECT_EQ(session.state->published_data_track_names.size(), 1U);
+  EXPECT_TRUE(session.state->unpublished_data_track_names.empty());
+}
+
+TEST(SubscriptionLeaseManagerTest, PruneDestroysOutsideLockAndBlocksOnlySameKeyRecreation)
+{
+  ScopedRclcppInit init;
+  auto node = std::make_shared<rclcpp::Node>("subscription_registry_prune_destroy_order_test");
+  FakeRoomConnection session;
+  const std::string topic = "/battery/prune_destroy_order";
+  const std::string other_topic = "/battery/prune_other_topic";
+  auto publisher = node->create_publisher<sensor_msgs::msg::BatteryState>(topic, rclcpp::QoS(10));
+  auto other_publisher = node->create_publisher<sensor_msgs::msg::BatteryState>(other_topic, rclcpp::QoS(10));
+  (void)other_publisher;
+
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node);
+  ASSERT_TRUE(waitForTopic<sensor_msgs::msg::BatteryState>(executor, node, topic));
+  ASSERT_TRUE(waitForTopic<sensor_msgs::msg::BatteryState>(executor, node, other_topic));
+
+  auto registry = makeLeaseManager(*node, session, nullptr, nullptr, kShortHeartbeatLeaseDuration);
+  const auto status =
+    sendHeartbeatAndExtractStatus(registry, *session.state, "alice", makeHeartbeat({makeTopicDemand(topic, 0)}));
+  const std::string track_name = status["delivery"]["track_name"].get<std::string>();
+
+  std::promise<void> push_entered;
+  auto push_entered_future = push_entered.get_future();
+  std::promise<void> release_push;
+  auto release_push_future = release_push.get_future().share();
+  std::atomic<bool> push_handler_entered{false};
+  session.state->try_push_data_track_handler = [&](const std::string &, const livekit::DataTrackFrame &) {
+    if (!push_handler_entered.exchange(true)) {
+      push_entered.set_value();
+    }
+    release_push_future.wait();
+    return livekit::Result<void, livekit::LocalDataTrackTryPushError>::success();
+  };
+
+  std::mutex handler_mutex;
+  std::condition_variable handler_changed;
+  int same_topic_publish_calls = 0;
+  session.state->publish_data_track_handler =
+    [&](const std::string & published_name) -> std::shared_ptr<livekit::LocalDataTrack> {
+    if (published_name == track_name) {
+      std::lock_guard<std::mutex> lock(handler_mutex);
+      ++same_topic_publish_calls;
+      handler_changed.notify_all();
+    }
+    return session.makeSyntheticDataTrack();
+  };
+
+  std::thread spin_thread([&executor]() { executor.spin(); });
+  publisher->publish(makeBatteryState());
+  if (push_entered_future.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+    release_push.set_value();
+    executor.cancel();
+    spin_thread.join();
+    FAIL() << "Data push callback never started";
+  }
+
+  std::this_thread::sleep_for(kShortHeartbeatLeaseDuration + kLeaseWaitBuffer);
+  test_support::ScopedLogCapture logs;
+  std::atomic<bool> prune_finished{false};
+  std::thread prune_thread([&]() {
+    registry.pruneExpiredLeases();
+    prune_finished.store(true);
+  });
+  if (!waitUntil([&]() { return logs.countLines({"event=subscription_pruned", topic.c_str()}) > 0U; })) {
+    release_push.set_value();
+    prune_thread.join();
+    executor.cancel();
+    spin_thread.join();
+    FAIL() << "Prune never reached destruction";
+  }
+
+  std::promise<void> other_finished;
+  auto other_finished_future = other_finished.get_future();
+  const auto other_payload = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand(other_topic, 0)}));
+  std::thread other_thread([&]() {
+    registry.handleHeartbeatPayload("bob", other_payload);
+    other_finished.set_value();
+  });
+  EXPECT_EQ(other_finished_future.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+
+  std::promise<void> recreate_started;
+  auto recreate_started_future = recreate_started.get_future();
+  std::promise<void> recreate_finished;
+  auto recreate_finished_future = recreate_finished.get_future();
+  const auto recreate_payload = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand(topic, 0)}));
+  std::thread recreate_thread([&]() {
+    recreate_started.set_value();
+    registry.handleHeartbeatPayload("alice", recreate_payload);
+    recreate_finished.set_value();
+  });
+  ASSERT_EQ(recreate_started_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  {
+    std::unique_lock<std::mutex> lock(handler_mutex);
+    const bool published_while_old_alive =
+      handler_changed.wait_for(lock, std::chrono::milliseconds(100), [&]() { return same_topic_publish_calls > 0; });
+    EXPECT_FALSE(published_while_old_alive);
+  }
+  EXPECT_EQ(recreate_finished_future.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
+
+  release_push.set_value();
+  prune_thread.join();
+  other_thread.join();
+  recreate_thread.join();
+  executor.cancel();
+  spin_thread.join();
+
+  EXPECT_TRUE(prune_finished.load());
+  EXPECT_EQ(recreate_finished_future.wait_for(std::chrono::seconds(0)), std::future_status::ready);
+  EXPECT_EQ(same_topic_publish_calls, 1);
+  EXPECT_EQ(session.state->unpublished_data_track_names, std::vector<std::string>{track_name});
+
+  std::vector<std::string> same_topic_events;
+  for (const auto & event : session.state->event_log) {
+    if (event == "publish_data_track:" + track_name || event == "unpublish_data_track") {
+      same_topic_events.push_back(event);
+    }
+  }
+  EXPECT_EQ(
+    same_topic_events,
+    (std::vector<std::string>{
+      "publish_data_track:" + track_name, "unpublish_data_track", "publish_data_track:" + track_name}));
 }
 
 TEST(SubscriptionLeaseManagerTest, PushesRawCdrFramesForDataSubscriptions)

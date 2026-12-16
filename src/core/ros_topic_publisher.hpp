@@ -14,7 +14,6 @@
 
 #pragma once
 
-#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -70,15 +69,14 @@ private:
   rclcpp::node_interfaces::NodeTopicsInterface::SharedPtr topics_;
   rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph_;
   AccessPolicy policy_;
-  std::atomic<bool> is_shutdown_{false};
   std::size_t max_topics_;
 
+  // Serializes the whole resolve-create-publish sequence and shutdown.
   std::mutex mutex_;
-  // shared_ptr lets an in-flight publish finish after shutdown() clears the map.
+  bool is_shutdown_ = false;
   std::unordered_map<std::string, Entry> publishers_;
 
   // One throttle per rejection site, so a repeated reason is counted on its own and never hides another.
-  // Sites run on the ROS executor through RosExecutorQueue.
   EventThrottle missing_requester_identity_throttle_{kLogThrottle};
   EventThrottle invalid_publish_request_throttle_{kLogThrottle};
   EventThrottle unresolvable_topic_throttle_{kLogThrottle};

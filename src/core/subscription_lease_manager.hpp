@@ -14,12 +14,13 @@
 
 #pragma once
 
-#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -64,7 +65,7 @@ class SubscriptionLeaseManager final
 
 public:
   using Clock = std::chrono::steady_clock;
-  using ExecutorSubmitter = std::function<void(std::function<void()> work)>;
+  using WorkRunner = std::function<void(std::function<void()> work)>;
 
   SubscriptionLeaseManager(
     rclcpp::node_interfaces::NodeParametersInterface::SharedPtr parameters,
@@ -78,11 +79,11 @@ public:
     Clock::duration heartbeat_lease_duration = std::chrono::seconds(45));
   ~SubscriptionLeaseManager();
 
-  // Runs lease expiry through the executor path shared with heartbeat handling.
+  // Runs lease expiry through the same runner as other callbacks; safe to call from any thread.
   void startPruneTimer(
     rclcpp::node_interfaces::NodeBaseInterface::SharedPtr base,
     rclcpp::node_interfaces::NodeTimersInterface::SharedPtr timers,
-    ExecutorSubmitter submit_to_executor);
+    WorkRunner run_work);
   void handleHeartbeatPayload(const std::string & requester_identity, const std::vector<std::uint8_t> & payload);
   void pruneExpiredLeases();
   void shutdown();
@@ -90,9 +91,8 @@ public:
   // Answers a client's "request a topic's last message" by dispatching the cached last
   // message to that one requester via a targeted byte stream. Returns Sent when a cached value
   // existed and was handed to the (non-blocking) sender, None otherwise (no subscription, no cache,
-  // or a non-data delivery such as video). Must run on the ROS executor: it reads the shared
-  // subscription map. The requester's own access is the RPC handler's responsibility, not this
-  // method's — see RpcRouter::requestEchoOnce.
+  // or a non-data delivery such as video). The requester's own access is the RPC handler's
+  // responsibility, not this method's — see RpcRouter::requestEchoOnce.
   EchoOnceResult dispatchEchoOnce(
     SubscriptionTargetKind kind, const std::string & name, const std::string & requester_identity);
 
@@ -123,6 +123,28 @@ private:
     Runtime runtime;
   };
 
+  enum class SlotPhase
+  {
+    Creating,
+    Publishing,
+    Ready,
+    Retiring,
+    Failed,
+  };
+
+  struct SubscriptionSlot
+  {
+    SlotPhase phase = SlotPhase::Creating;
+    std::optional<Subscription> subscription;
+  };
+
+  struct RetiredSubscription
+  {
+    std::string key;
+    std::shared_ptr<SubscriptionSlot> slot;
+    Subscription subscription;
+  };
+
   struct ResolvedDemand
   {
     SubscriptionTargetKind kind = SubscriptionTargetKind::Topic;
@@ -134,7 +156,7 @@ private:
     std::optional<audio::StreamSpec> audio_spec;
   };
 
-  using Subscriptions = std::unordered_map<std::string, Subscription>;
+  using Subscriptions = std::unordered_map<std::string, std::shared_ptr<SubscriptionSlot>>;
 
   static constexpr auto kLogThrottle = std::chrono::seconds(5);
   static int minimumIntervalMs(const std::map<std::string, Lease> & leases);
@@ -151,17 +173,23 @@ private:
   const audio::StreamConfig * audio_stream_config_;
   Clock::duration heartbeat_lease_duration_;
 
-  std::atomic<bool> is_shutdown_{false};
+  // Guards the maps, slot phases, and shutdown flags.
+  mutable std::mutex mutex_;
+  std::condition_variable state_changed_;
+  std::condition_variable shutdown_changed_;
+  bool is_shutdown_ = false;
+  bool shutdown_started_ = false;
+  bool shutdown_complete_ = false;
+  std::size_t active_calls_ = 0U;
   rclcpp::TimerBase::SharedPtr prune_timer_;
 
   // Browser-tab scoped leases resolve anonymous heartbeats when LiveKit omits identity.
   std::unordered_map<std::string, SessionLease> session_leases_;
 
-  // Canonical target (`kind:name`) to the data or video runtime shared by live requesters.
+  // Canonical target (`kind:name`) slots; creating and retiring slots are placeholders.
   Subscriptions subscriptions_;
 
-  // One throttle per log site, so a flood of one failure never hides another. Every site runs on the ROS
-  // executor through RosExecutorQueue, one drain at a time.
+  // One throttle per log site, so a flood of one failure never hides another.
   EventThrottle invalid_heartbeat_throttle_{kLogThrottle};
   EventThrottle anonymous_heartbeat_throttle_{kLogThrottle};
   EventThrottle conflict_throttle_{kLogThrottle};
@@ -169,6 +197,8 @@ private:
   EventThrottle echo_once_send_failed_throttle_{kLogThrottle};
   EventThrottle status_publish_failed_throttle_{kLogThrottle};
 
+  void beginActiveCall();
+  void endActiveCall();
   void handleHeartbeat(const std::string & requester_identity, const SubscriptionHeartbeat & heartbeat);
   std::optional<std::string> resolveIdentity(
     const std::string & requester_identity, const std::optional<std::string> & session_id);
@@ -182,8 +212,8 @@ private:
   audio::StreamSpec resolveAudioSpec(SubscriptionTargetKind kind, const std::string & name) const;
   ResolvedDemand resolveDemand(const SubscriptionDemand & demand) const;
   void resolveDemandDelivery(ResolvedDemand & demand) const;
-  SubscriptionStatus create(const ResolvedDemand & demand, const std::string & requester_identity, const Lease & lease);
-  SubscriptionStatus renew(Subscription & subscription, const std::string & requester_identity, const Lease & lease);
+  Subscription createSubscription(
+    const ResolvedDemand & demand, const std::string & requester_identity, const Lease & lease);
   SubscriptionStatus ensure(
     const std::string & requester_identity, const ResolvedDemand & demand, Clock::time_point expiry);
   SubscriptionStatus status(const Subscription & subscription) const;
@@ -203,7 +233,7 @@ private:
     const std::optional<std::string> & session_id,
     const SubscriptionStatusReport & report);
 
-  void pruneLeases(Clock::time_point now);
+  std::vector<RetiredSubscription> pruneLeases(Clock::time_point now);
 };
 
 }  // namespace livekit_ros2_bridge
