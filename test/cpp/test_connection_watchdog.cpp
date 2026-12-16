@@ -21,6 +21,7 @@
 #include "gtest/gtest.h"
 #include "livekit/room_event_types.h"
 #include "rclcpp/logger.hpp"
+#include "support/scoped_log_capture.hpp"
 
 #define private public
 #include "core/connection_watchdog.hpp"
@@ -65,6 +66,20 @@ TEST(ConnectionWatchdogTest, ExitsWhenReconnectOutageOutlivesBlockedCaller)
     },
     ::testing::ExitedWithCode(EXIT_FAILURE),
     ".*");
+}
+
+TEST(ConnectionWatchdogTest, IgnoresLateReconnectAfterStop)
+{
+  auto config = makeWatchdogConfig();
+  config.recovery_timeout = std::chrono::minutes(5);
+  ConnectionWatchdog watchdog(config, rclcpp::get_logger("test_connection_watchdog"));
+  watchdog.stop();
+
+  test_support::ScopedLogCapture logs;
+  watchdog.onStateChanged(livekit::ConnectionState::Reconnecting);
+
+  EXPECT_FALSE(watchdog.outage_.has_value());
+  EXPECT_EQ(logs.countLines({"event=connection_watchdog_unhealthy"}), 0U);
 }
 
 TEST(ConnectionWatchdogTest, RestartedOutageGetsFullRecoveryTimeout)

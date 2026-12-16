@@ -31,6 +31,7 @@
 #include "rclcpp/qos.hpp"
 #include "rclcpp/serialized_message.hpp"
 #include "ros_interfaces/graph_lookup.hpp"
+#include "ros_interfaces/topic_creation.hpp"
 #include "utils/log_event.hpp"
 
 namespace livekit_ros2_bridge
@@ -56,11 +57,13 @@ RosTopicPublisher::RosTopicPublisher(
   rclcpp::node_interfaces::NodeTopicsInterface::SharedPtr topics,
   rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
   AccessPolicy policy,
-  std::size_t max_topics)
+  std::size_t max_topics,
+  BeforePublishHook before_publish_hook)
 : topics_(std::move(topics))
 , graph_(std::move(graph))
 , policy_(std::move(policy))
 , max_topics_(max_topics)
+, before_publish_hook_(std::move(before_publish_hook))
 {}
 
 RosTopicPublisher::~RosTopicPublisher()
@@ -101,7 +104,9 @@ void RosTopicPublisher::handlePayload(const std::string & requester_identity, co
 
 void RosTopicPublisher::publish(const std::string & requester_identity, const RosPublishRequest & request)
 {
-  if (is_shutdown_.load()) {
+  // One critical section keeps create-and-publish atomic and preserves message order.
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (is_shutdown_) {
     return;
   }
 
@@ -135,31 +140,29 @@ void RosTopicPublisher::publish(const std::string & requester_identity, const Ro
     return;
   }
 
+  const auto entry = publishers_.find(topic);
+  const bool was_cached = entry != publishers_.end();
+  if (!was_cached && publishers_.size() >= max_topics_) {
+    if (const std::size_t pending = cache_full_throttle_.record(); pending > 0U) {
+      LogEvent(kLogger, "topic_publish_request_rejected")
+        .field("reason", "publisher_cache_full")
+        .fieldOr("topic", topic)
+        .fieldOr("requester_identity", requester_identity)
+        .field("max_topics", max_topics_)
+        .field("count", pending)
+        .warn();
+    }
+    return;
+  }
+
   std::string type;
   std::shared_ptr<rclcpp::GenericPublisher> publisher;
 
   try {
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      const auto entry = publishers_.find(topic);
-      if (entry != publishers_.end()) {
-        type = entry->second.type;
-        publisher = entry->second.publisher;
-      } else if (publishers_.size() >= max_topics_) {
-        if (const std::size_t pending = cache_full_throttle_.record(); pending > 0U) {
-          LogEvent(kLogger, "topic_publish_request_rejected")
-            .field("reason", "publisher_cache_full")
-            .fieldOr("topic", topic)
-            .fieldOr("requester_identity", requester_identity)
-            .field("max_topics", max_topics_)
-            .field("count", pending)
-            .warn();
-        }
-        return;
-      }
-    }
-
-    if (!publisher) {
+    if (was_cached) {
+      type = entry->second.type;
+      publisher = entry->second.publisher;
+    } else {
       type = ros_interfaces::requireSingleType(graph_->get_topic_names_and_types(), topic, "topic");
     }
 
@@ -181,33 +184,19 @@ void RosTopicPublisher::publish(const std::string & requester_identity, const Ro
     return;
   }
 
-  const bool was_cached = static_cast<bool>(publisher);
-
   try {
-    if (!publisher) {
+    if (!was_cached) {
       const rclcpp::QoS qos(kPublisherDepth);
+      std::lock_guard<std::mutex> creation_lock(ros_interfaces::topic_creation_mutex);
       publisher = rclcpp::create_generic_publisher(topics_, topic, type, qos);
     }
 
-    // Honor concurrent shutdown before publishing and before first cache insertion.
-    if (is_shutdown_.load()) {
-      return;
+    if (before_publish_hook_) {
+      before_publish_hook_(publisher);
     }
-
     publisher->publish(request.message);
-    if (is_shutdown_.load()) {
-      return;
-    }
-
     if (!was_cached) {
-      std::lock_guard<std::mutex> lock(mutex_);
-      if (is_shutdown_.load()) {
-        return;
-      }
-
-      if (publishers_.size() < max_topics_) {
-        publishers_.emplace(topic, Entry{type, std::move(publisher)});
-      }
+      publishers_.emplace(topic, Entry{type, std::move(publisher)});
     }
   } catch (const std::exception & exc) {
     LogEvent(kLogger, "topic_publish_request_failed")
@@ -221,15 +210,13 @@ void RosTopicPublisher::publish(const std::string & requester_identity, const Ro
 
 void RosTopicPublisher::shutdown()
 {
-  // Set the terminal bit before clearing cached handles so in-flight publish()
-  // calls cannot repopulate bridge-owned cache state.
-  if (is_shutdown_.exchange(true)) {
-    return;
-  }
-
   std::size_t count = 0U;
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (is_shutdown_) {
+      return;
+    }
+    is_shutdown_ = true;
     count = publishers_.size();
     publishers_.clear();
   }

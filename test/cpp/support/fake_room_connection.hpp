@@ -71,6 +71,7 @@ struct FakeRoomConnectionState
   RoomEventCallbacks callbacks;
   livekit::ConnectionState connection_state = livekit::ConnectionState::Disconnected;
   bool started = false;
+  bool throw_on_start = false;
   bool stopped = false;
   std::string access_token;
 
@@ -100,6 +101,7 @@ struct FakeRoomConnectionState
   std::vector<std::pair<std::string, std::string>> subscribe_remote_track_calls;
 
   std::function<void(FakeRoomConnection & connection)> stop_hook;
+  std::function<void(const std::string & method)> unregister_rpc_hook;
   std::function<std::shared_ptr<livekit::LocalDataTrack>(const std::string & name)> publish_data_track_handler;
   std::function<livekit::Result<void, livekit::LocalDataTrackTryPushError>(
     const std::string & name, const livekit::DataTrackFrame & frame)>
@@ -147,6 +149,9 @@ public:
     state->access_token = std::move(config.access_token);
     state->callbacks = std::move(callbacks);
     state->connection_state = livekit::ConnectionState::Disconnected;
+    if (state->throw_on_start) {
+      throw std::runtime_error("simulated room start failure");
+    }
   }
 
   bool registerRpc(const std::string & method, livekit::LocalParticipant::RpcHandler handler) override
@@ -163,13 +168,19 @@ public:
     return true;
   }
 
-  bool unregisterRpc(const std::string & method) override
+  void unregisterRpc(const std::string & method) override
   {
-    std::lock_guard<std::mutex> lock(mutex_);
-    state->event_log.push_back("unregister:" + method);
-    state->unregistered_rpc_methods.push_back(method);
-    state->rpc_handlers.erase(method);
-    return true;
+    std::function<void(const std::string & method)> hook;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      state->event_log.push_back("unregister:" + method);
+      state->unregistered_rpc_methods.push_back(method);
+      state->rpc_handlers.erase(method);
+      hook = state->unregister_rpc_hook;
+    }
+    if (hook) {
+      hook(method);
+    }
   }
 
   void publishData(

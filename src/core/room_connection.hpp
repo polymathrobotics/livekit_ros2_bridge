@@ -110,7 +110,8 @@ public:
   // A false return means active SDK registration failed; the handler remains saved for the next connection.
   virtual bool registerRpc(const std::string & method, livekit::LocalParticipant::RpcHandler handler) = 0;
 
-  virtual bool unregisterRpc(const std::string & method) = 0;
+  // Forgets the saved registration. The SDK may still invoke a retained handler until stop().
+  virtual void unregisterRpc(const std::string & method) = 0;
 
   // Publish calls require an active local participant and may throw while disconnected.
   virtual void publishData(

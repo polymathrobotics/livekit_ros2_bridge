@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -21,11 +22,11 @@
 #include "core/access_policy.hpp"
 #include "core/room_connection.hpp"
 #include "rclcpp/node_interfaces/node_graph_interface.hpp"
+#include "utils/callback_gate.hpp"
 
 namespace livekit_ros2_bridge
 {
 
-class RosExecutorQueue;
 class RosServiceCaller;
 class SubscriptionLeaseManager;
 
@@ -45,7 +46,6 @@ public:
   RpcRouter(
     rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
     const AccessPolicy & policy,
-    RosExecutorQueue & queue,
     RosServiceCaller & caller,
     SubscriptionLeaseManager & lease_manager,
     CapabilityFeatures features = {});
@@ -56,21 +56,38 @@ public:
   RpcRouter(RpcRouter &&) = delete;
   RpcRouter & operator=(RpcRouter &&) = delete;
 
-  // Handlers borrow this router until unregistration/destruction; false means any method failed.
+  // False means at least one method failed to register.
   bool registerRpcs(RoomConnection & connection);
 
-  // Idempotently unregisters methods from the most recent connection.
-  void unregisterRpcs() noexcept;
+  // Rejects new handler invocations before unregistering the methods.
+  void beginShutdown() noexcept;
+
+  // Waits for active registered handlers to finish.
+  void waitForHandlers();
 
 private:
+  using HandlerMethod = std::optional<std::string> (RpcRouter::*)(const livekit::RpcInvocationData &);
+
+  struct Method
+  {
+    const char * name;
+    HandlerMethod handler;
+  };
+
+  static const Method kMethods[];
+
+  bool registerHandler(RoomConnection & connection, const Method & method);
+  void unregisterRpcs() noexcept;
+
   rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph_;
   // Registered callbacks must not depend on caller-owned config.
   AccessPolicy policy_;
   // Borrowed by registered callbacks; must outlive this router.
-  RosExecutorQueue & queue_;
   RosServiceCaller & caller_;
   SubscriptionLeaseManager & lease_manager_;
-  // Borrowed only for unregistration; must outlive unregisterRpcs()/destruction.
+  // The SDK can retain a handler past this router's lifetime. Each copy owns the gate.
+  const std::shared_ptr<CallbackGate> handler_gate_ = std::make_shared<CallbackGate>();
+  // Borrowed only for unregistration; must outlive beginShutdown()/destruction.
   RoomConnection * registered_connection_ = nullptr;
 
   std::optional<std::string> callService(const livekit::RpcInvocationData & invocation);
