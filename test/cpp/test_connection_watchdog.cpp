@@ -70,12 +70,15 @@ TEST(ConnectionWatchdogTest, ExitsWhenReconnectOutageOutlivesBlockedCaller)
 
 TEST(ConnectionWatchdogTest, IgnoresLateReconnectAfterStop)
 {
-  ConnectionWatchdog watchdog(makeWatchdogConfig(), rclcpp::get_logger("test_connection_watchdog"));
+  auto config = makeWatchdogConfig();
+  config.recovery_timeout = std::chrono::minutes(5);
+  ConnectionWatchdog watchdog(config, rclcpp::get_logger("test_connection_watchdog"));
   watchdog.stop();
 
   test_support::ScopedLogCapture logs;
   watchdog.onStateChanged(livekit::ConnectionState::Reconnecting);
 
+  EXPECT_FALSE(watchdog.outage_.has_value());
   EXPECT_EQ(logs.countLines({"event=connection_watchdog_unhealthy"}), 0U);
 }
 

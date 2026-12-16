@@ -560,11 +560,11 @@ TEST_F(SubscriptionLeaseManagerHeartbeatTest, QueuedRenewalPreservesTrackAcrossS
         EXPECT_TRUE(session.state->published_data_calls.empty());
         EXPECT_TRUE(session.state->unpublished_data_track_names.empty());
 
-        manager.pruneExpiredLeases(queued->received_at);
+        manager.pruneExpiredLeases(now);
         manager.processHeartbeat(std::move(*queued));
         const auto status = extractPublishedStatusEntry(*session.state, "bob");
-        EXPECT_EQ(status["delivery"]["interval_ms"], 500);
-        EXPECT_EQ(status["delivery"]["track_name"], "lkros.data.battery");
+        EXPECT_EQ(status.at("delivery").at("interval_ms"), 500);
+        EXPECT_EQ(status.at("delivery").at("track_name"), "lkros.data.battery");
         EXPECT_EQ(session.state->published_data_track_names.size(), retry ? 2U : 1U);
         EXPECT_TRUE(session.state->unpublished_data_track_names.empty());
       }))
@@ -629,7 +629,7 @@ TEST_F(SubscriptionLeaseManagerHeartbeatTest, SlowProcessingCannotCarryAnExpired
     }
     manager.processHeartbeat(std::move(*queued));
     const auto status = extractPublishedStatusEntry(*state_, "bob");
-    EXPECT_EQ(status["delivery"]["interval_ms"], 500);
+    EXPECT_EQ(status.at("delivery").at("interval_ms"), 500);
     EXPECT_EQ(state_->published_data_track_names.size(), retry ? 2U : 1U);
     state_->publish_data_track_handler = nullptr;
   }
@@ -655,8 +655,8 @@ TEST_F(SubscriptionLeaseManagerHeartbeatTest, ExpiryDuringRetryKeepsOnlyTheLiveR
   EXPECT_TRUE(state_->published_data_calls.empty());
 
   const auto status = sendHeartbeatAndExtractStatus(manager, *state_, "bob", bob, now);
-  EXPECT_EQ(status["delivery"]["interval_ms"], 500);
-  EXPECT_EQ(status["delivery"]["track_name"], "lkros.data.battery");
+  EXPECT_EQ(status.at("delivery").at("interval_ms"), 500);
+  EXPECT_EQ(status.at("delivery").at("track_name"), "lkros.data.battery");
   EXPECT_EQ(state_->published_data_track_names.size(), 2U);
   EXPECT_TRUE(state_->unpublished_data_track_names.empty());
 }
