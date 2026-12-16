@@ -763,6 +763,7 @@ TEST(SubscriptionLeaseManagerTest, PruneDestroysOutsideLockAndBlocksOnlySameKeyR
   };
   DetachedTask spin_task([executor, node, publisher, other_publisher]() { executor->spin(); });
   ScopeExit cancel([executor]() { executor->cancel(); });
+  ASSERT_TRUE(waitUntil([&publisher]() { return publisher->get_subscription_count() >= 1U; }));
   publisher->publish(makeBatteryState());
   ASSERT_EQ(entered->get_future().wait_for(kConcurrencyTimeout), std::future_status::ready);
 
@@ -2025,8 +2026,13 @@ TEST_F(SubscriptionLeaseManagerEchoOnceTest, TimelyQueuedRenewalKeepsCacheUntilR
   manager.pruneExpiredLeases(renewal);
   manager.handleHeartbeatPayload("", heartbeat, renewal);
   const auto envelope = extractPublishedStatusEnvelope(*state_, "requester-1");
-  EXPECT_LE(envelope.at("lease_expires_in_ms").get<std::int64_t>(), 42000);
+  const auto reported_ms = envelope.at("lease_expires_in_ms").get<std::int64_t>();
   const auto expiry = renewal + std::chrono::seconds(45);
+  const auto remaining_ms =
+    std::chrono::duration_cast<std::chrono::milliseconds>(expiry - SubscriptionLeaseManager::Clock::now()).count();
+  EXPECT_GE(reported_ms, remaining_ms);
+  EXPECT_LE(reported_ms, 42000);
+
   manager.pruneExpiredLeases(expiry - std::chrono::milliseconds(1));
   EXPECT_EQ(manager.dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "requester-1"), EchoOnceResult::Sent);
   state_->sent_byte_streams.clear();
