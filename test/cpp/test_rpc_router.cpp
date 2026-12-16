@@ -673,7 +673,6 @@ TEST_F(RpcRouterTest, TopicsListRpcMatchesInterfaceTypeQueryAndAppliesLimitAfter
     return topics.count("/rpc_router/a_blocked_topic") > 0U && topics.count("/rpc_router/visible_topic") > 0U;
   }));
 
-  ScopedExecutorThread executor_thread(executor);
   const auto response = harness.invokeRpc(
     protocol::kListTopicsMethod, makeRpcInvocation("participant-1", R"({"query":"BatteryState","limit":1})"));
   ASSERT_TRUE(response.has_value());
@@ -705,7 +704,6 @@ TEST_F(RpcRouterTest, TopicEchoOnceRpcSendsStreamToCallerForCachedTransientLocal
     return !harness.connection.state->pushed_data_track_frames.empty();
   }));
 
-  ScopedExecutorThread executor_thread(executor);
   const auto response = harness.invokeRpc(
     protocol::kTopicEchoOnceMethod, makeRpcInvocation("participant-1", makeEchoOnceRequest("topic", topic)));
   ASSERT_TRUE(response.has_value());
@@ -726,10 +724,6 @@ TEST_F(RpcRouterTest, TopicEchoOnceRpcReturnsNoneWhenNothingCached)
 {
   RpcRouterHarness harness(makeSubscribePolicy({"*"}));
 
-  rclcpp::executors::SingleThreadedExecutor executor;
-  executor.add_node(harness.node);
-
-  ScopedExecutorThread executor_thread(executor);
   const auto response = harness.invokeRpc(
     protocol::kTopicEchoOnceMethod,
     makeRpcInvocation("participant-1", makeEchoOnceRequest("topic", "/rpc_router/echo_once_uncached")));

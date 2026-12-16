@@ -141,30 +141,23 @@ TEST(CallbackGateTest, CloseAndWaitClosesAdmissionAndDrainsActiveCallbacks)
   harness.startWorker();
   ASSERT_TRUE(harness.waitForEntered()) << "Active callback did not start.";
 
-  auto close_started = std::make_shared<std::promise<void>>();
-  auto close_started_future = close_started->get_future();
-  auto close_result = std::make_shared<std::promise<bool>>();
-  auto close_result_future = close_result->get_future();
   const auto gate = harness.gate;
-  std::thread([gate, close_started, close_result]() {
-    close_started->set_value();
-    close_result->set_value(gate->closeAndWait());
-  }).detach();
-
-  ASSERT_EQ(close_started_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-  ASSERT_TRUE(waitForCondition([&gate]() { return gate->isClosed(); }, std::chrono::seconds(2)))
-    << "closeAndWait did not close admission.";
-
-  EXPECT_EQ(close_result_future.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout)
+  test_support::DetachedTask close([gate]() { EXPECT_TRUE(gate->closeAndWait()); });
+  ASSERT_TRUE(close.waitForStart(std::chrono::seconds(2)));
+  ASSERT_TRUE(test_support::finishesWithin(
+    std::chrono::seconds(3),
+    [gate]() {
+      ASSERT_TRUE(waitForCondition([&gate]() { return gate->isClosed(); }, std::chrono::seconds(2)));
+      EXPECT_FALSE(gate->run([]() { ADD_FAILURE() << "Callback ran after admission closed."; }));
+    }))
+    << "Probing a closed gate blocked on the active callback.";
+  EXPECT_FALSE(close.waitFor(std::chrono::milliseconds(50)))
     << "closeAndWait returned while an active callback was still running.";
-  bool ran = false;
-  EXPECT_FALSE(gate->run([&ran]() { ran = true; }));
-  EXPECT_FALSE(ran);
 
   harness.releaseCallback();
 
-  ASSERT_EQ(close_result_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-  EXPECT_TRUE(close_result_future.get());
+  ASSERT_TRUE(close.waitFor(std::chrono::seconds(2)));
+  close.get();
   EXPECT_FALSE(gate->closeAndWait());
 
   ASSERT_EQ(harness.worker_result_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);

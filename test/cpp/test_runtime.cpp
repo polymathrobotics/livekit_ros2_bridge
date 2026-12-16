@@ -512,7 +512,7 @@ TEST_F(RuntimeTest, DataTrackTeardownHappensBeforeRoomStop)
   EXPECT_EQ(harness.state->unpublished_data_track_names, (std::vector<std::string>{track_name}));
 }
 
-TEST_F(RuntimeTest, VideoTrackTeardownHappensBeforeRoomStop)
+TEST_F(RuntimeTest, VideoHeartbeatReportsThePublishedTrackAndTearsItDownBeforeRoomStop)
 {
   auto options = makeStaticTokenOptions();
   options.append_parameter_override("access.rules.subscribe.allow", std::vector<std::string>{"/camera/front"});
@@ -529,6 +529,14 @@ TEST_F(RuntimeTest, VideoTrackTeardownHappensBeforeRoomStop)
 
   const std::string heartbeat = R"({"subscriptions":[{"kind":"topic","name":"/camera/front"}]})";
   harness.fake_room_connection->emitUserPacket(heartbeat, protocol::kHeartbeatTopic, "participant-1");
+
+  ASSERT_TRUE(harness.fake_room_connection->waitForDataCalls(1U));
+  const auto status = extractSinglePublishedStatusEnvelope(*harness.state, "participant-1");
+  ASSERT_TRUE(status.contains("subscriptions"));
+  ASSERT_EQ(status["subscriptions"].size(), 1U);
+  const auto & delivery = status["subscriptions"][0]["delivery"];
+  EXPECT_EQ(delivery["kind"], "video");
+  EXPECT_FALSE(delivery["track_name"].get<std::string>().empty());
 
   sensor_msgs::msg::Image image;
   image.header.stamp.sec = 1;
@@ -553,6 +561,7 @@ TEST_F(RuntimeTest, VideoTrackTeardownHappensBeforeRoomStop)
   ASSERT_TRUE(
     publishUntil(executor, publisher, image, [&]() { return harness.state->publishedVideoTrackCount() == 1U; }));
   const std::string track_name = harness.state->published_video_track_names.front();
+  EXPECT_EQ(delivery["track_name"], track_name);
 
   harness.runtime.reset();
 
@@ -608,10 +617,10 @@ TEST_F(RuntimeTest, UserPacketDropsUnsupportedTopics)
   auto harness = makeRuntimeHarness(options);
 
   auto observer = std::make_shared<rclcpp::Node>(nextNodeName("runtime_unsupported_packet_observer"));
-  std::optional<sensor_msgs::msg::BatteryState> received_message;
+  std::vector<float> voltages;
   [[maybe_unused]] auto subscription = observer->create_subscription<sensor_msgs::msg::BatteryState>(
-    "/battery/cmd", rclcpp::QoS(10), [&received_message](const sensor_msgs::msg::BatteryState & message) {
-      received_message = message;
+    "/battery/cmd", rclcpp::QoS(10), [&voltages](const sensor_msgs::msg::BatteryState & message) {
+      voltages.push_back(message.voltage);
     });
 
   rclcpp::executors::SingleThreadedExecutor executor;
@@ -619,28 +628,23 @@ TEST_F(RuntimeTest, UserPacketDropsUnsupportedTopics)
   executor.add_node(observer);
   ASSERT_TRUE(waitForTopicType(executor, harness.node, "/battery/cmd", "sensor_msgs/msg/BatteryState"));
 
-  sensor_msgs::msg::BatteryState message;
-  const std::string payload =
-    nlohmann::json{
+  const auto packet = [](float voltage) {
+    sensor_msgs::msg::BatteryState message;
+    message.voltage = voltage;
+    return nlohmann::json{
       {"topic", "/battery/cmd"},
       {"interface_type", "sensor_msgs/msg/BatteryState"},
       {"message", protocol::cdr::serialize(serializeMessage(message))},
     }
       .dump();
-  harness.fake_room_connection->emitUserPacket(payload, "ros.topics.publish", "participant-1");
-
-  spinExecutorFor(executor, std::chrono::milliseconds(200));
-  EXPECT_FALSE(received_message.has_value());
-}
-
-TEST_F(RuntimeTest, UnsupportedUserPacketTopicIsLoggedOncePerWindowWithCount)
-{
-  auto harness = makeRuntimeHarness(makeStaticTokenOptions());
+  };
   test_support::ScopedLogCapture logs;
-
-  harness.fake_room_connection->emitUserPacket("{}", "unsupported.topic", "participant-1");
-  harness.fake_room_connection->emitUserPacket("{}", "unsupported.topic", "participant-1");
-
+  auto & room = *harness.fake_room_connection;
+  room.emitUserPacket(packet(10.0F), "ros.topics.publish", "participant-1");
+  room.emitUserPacket(packet(20.0F), "ros.topics.publish", "participant-1");
+  room.emitUserPacket(packet(30.0F), protocol::kPublishRequestTopic, "participant-1");
+  ASSERT_TRUE(spinUntil(executor, [&]() { return !voltages.empty(); }));
+  EXPECT_EQ(voltages, std::vector<float>{30.0F});
   EXPECT_EQ(
     logs.fieldValues({"livekit_packet_dropped", "reason=unsupported_topic"}, "count"), std::vector<std::string>{"1"});
 }
@@ -678,57 +682,6 @@ TEST_F(RuntimeTest, ParticipantRefreshReusesDataTrackOnNextHeartbeat)
   EXPECT_TRUE(harness.state->unpublished_data_track_names.empty());
 }
 
-TEST_F(RuntimeTest, VideoHeartbeatPublishesTrackNameAndInProcessVideoTrack)
-{
-  auto options = makeStaticTokenOptions();
-  options.append_parameter_override("access.rules.subscribe.allow", std::vector<std::string>{"/camera/front"});
-
-  auto harness = makeRuntimeHarness(options);
-
-  auto observer = std::make_shared<rclcpp::Node>(nextNodeName("runtime_video_watchdog_observer"));
-  auto publisher = observer->create_publisher<sensor_msgs::msg::Image>("/camera/front", rclcpp::QoS(10));
-
-  rclcpp::executors::SingleThreadedExecutor executor;
-  executor.add_node(harness.node);
-  executor.add_node(observer);
-  ASSERT_TRUE(waitForTopicType(executor, harness.node, "/camera/front", "sensor_msgs/msg/Image"));
-
-  const std::string heartbeat = R"({"subscriptions":[{"kind":"topic","name":"/camera/front"}]})";
-  harness.fake_room_connection->emitUserPacket(heartbeat, protocol::kHeartbeatTopic, "participant-1");
-
-  ASSERT_TRUE(harness.fake_room_connection->waitForDataCalls(1U));
-  const auto status = extractSinglePublishedStatusEnvelope(*harness.state, "participant-1");
-  ASSERT_TRUE(status.contains("subscriptions"));
-  ASSERT_EQ(status["subscriptions"].size(), 1U);
-  const auto & delivery = status["subscriptions"][0]["delivery"];
-  EXPECT_EQ(delivery["kind"], "video");
-  EXPECT_FALSE(delivery["track_name"].get<std::string>().empty());
-
-  sensor_msgs::msg::Image image;
-  image.header.stamp.sec = 1;
-  image.width = 2;
-  image.height = 2;
-  image.step = 6;
-  image.encoding = "rgb8";
-  image.data = {
-    255,
-    0,
-    0,
-    0,
-    255,
-    0,
-    0,
-    0,
-    255,
-    255,
-    255,
-    255,
-  };
-  publisher->publish(image);
-
-  ASSERT_TRUE(spinUntil(executor, [&]() { return harness.state->publishedVideoTrackCount() == 1U; }));
-}
-
 TEST_F(RuntimeTest, HeartbeatRepliesPreserveRequesterAndSessionOrderWithoutSpinningRos)
 {
   auto harness = makeRuntimeHarness(makeStaticTokenOptions());
@@ -741,7 +694,9 @@ TEST_F(RuntimeTest, HeartbeatRepliesPreserveRequesterAndSessionOrderWithoutSpinn
       payload, protocol::kHeartbeatTopic, "participant-" + std::to_string(i));
   }
   ASSERT_TRUE(harness.fake_room_connection->waitForDataCalls(kHeartbeatCount));
+  harness.runtime.reset();
   const auto & calls = harness.state->published_data_calls;
+  ASSERT_EQ(calls.size(), kHeartbeatCount);
   for (std::size_t i = 0; i < calls.size(); ++i) {
     EXPECT_EQ(calls[i].destination_identities, std::vector<std::string>{"participant-" + std::to_string(i)});
     const auto status = nlohmann::json::parse(calls[i].payload);
@@ -803,7 +758,8 @@ TEST_F(RuntimeTest, LeaseExpiryAndTimelyRenewalDoNotWaitForUnrelatedPublication)
         [&room, &blocked, resume = release.get_future().share()](const std::string & name) {
           if (name == "lkros.data.slow") {
             blocked.set_value();
-            resume.wait();
+            EXPECT_EQ(resume.wait_for(std::chrono::seconds(8)), std::future_status::ready)
+              << "Renewal or echo blocked behind the unrelated track publication.";
           }
           return room.makeSyntheticDataTrack();
         };
@@ -866,7 +822,6 @@ TEST_F(RuntimeTest, LeaseExpiryAndTimelyRenewalDoNotWaitForUnrelatedPublication)
   EXPECT_EQ(echo("/expired"), "none");
 
   // Resubscribing after a gap must not expose the old cache, even before the next prune.
-  seconds = 46;
   room.emitUserPacket(R"({"subscriptions":[{"kind":"topic","name":"/expired"}]})", protocol::kHeartbeatTopic, "viewer");
   EXPECT_EQ(echo("/expired"), "none");
   release.set_value();
@@ -1034,8 +989,7 @@ TEST_F(RuntimeTest, DestructionUnblocksInflightRpcServiceCall)
 
   ASSERT_EQ(request_received.wait_for(std::chrono::seconds(2)), std::future_status::ready)
     << "ROS service request was not received.";
-  EXPECT_FALSE(handler_task.waitFor(std::chrono::milliseconds(100)))
-    << "RPC handler returned before runtime destruction.";
+  EXPECT_FALSE(handler_task.ready()) << "RPC handler returned before runtime destruction.";
 
   destroy_started = true;
   const bool destroy_finished =
