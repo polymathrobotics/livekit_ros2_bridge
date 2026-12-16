@@ -160,6 +160,8 @@ Runtime::~Runtime()
 void Runtime::shutdown()
 {
   callback_gate_->close();
+  // Recovery callbacks are closed. Teardown can block past the watchdog deadline.
+  watchdog_.stop();
   ros_topic_publisher_.beginShutdown();
   {
     std::lock_guard<std::mutex> lock(heartbeat_mutex_);
@@ -172,7 +174,6 @@ void Runtime::shutdown()
   LogEvent(logger_, "node_shutdown_start").info();
   ros_service_caller_.shutdown();
   diagnostics_timer_.reset();
-  watchdog_.stop();
   callback_gate_->waitForIdle();
   rpc_router_.waitForHandlers();
   if (heartbeat_thread_.joinable()) {

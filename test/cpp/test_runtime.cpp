@@ -404,7 +404,7 @@ TEST_F(RuntimeTest, WatchdogDisabledNeverExitsForDisconnectedConnection)
     ".*");
 }
 
-TEST_F(RuntimeTest, ShutdownPreventsPendingWatchdogExit)
+TEST_F(RuntimeTest, ShutdownPreventsPendingWatchdogExitDuringSlowRpcUnregistration)
 {
   ::testing::FLAGS_gtest_death_test_style = "threadsafe";
 
@@ -412,11 +412,15 @@ TEST_F(RuntimeTest, ShutdownPreventsPendingWatchdogExit)
     {
       auto options = makeStaticTokenOptions();
       options.append_parameter_override("health.watchdog.recovery_timeout_seconds", 0.3);
-      runRuntimeScenario(
-        options,
-        [](RuntimeHarness & harness) { harness.runtime.reset(); },
-        kHealthyConnectionObservationWindow,
-        kRuntimeScenarioCompleted);
+      auto harness = makeRuntimeHarness(options);
+      bool delayed_unregister = false;
+      harness.state->unregister_rpc_hook = [&](const std::string &) {
+        if (!std::exchange(delayed_unregister, true)) {
+          std::this_thread::sleep_for(kHealthyConnectionObservationWindow);
+        }
+      };
+      harness.runtime.reset();
+      std::_Exit(delayed_unregister ? kRuntimeScenarioCompleted : EXIT_FAILURE);
     },
     ::testing::ExitedWithCode(kRuntimeScenarioCompleted),
     ".*");

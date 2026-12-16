@@ -102,6 +102,7 @@ struct FakeRoomConnectionState
   std::vector<std::pair<std::string, std::string>> subscribe_remote_track_calls;
 
   std::function<void(FakeRoomConnection & connection)> stop_hook;
+  std::function<void(const std::string & method)> unregister_rpc_hook;
   std::function<std::shared_ptr<livekit::LocalDataTrack>(const std::string & name)> publish_data_track_handler;
   std::function<livekit::Result<void, livekit::LocalDataTrackTryPushError>(
     const std::string & name, const livekit::DataTrackFrame & frame)>
@@ -170,10 +171,17 @@ public:
 
   void unregisterRpc(const std::string & method) override
   {
-    std::lock_guard<std::mutex> lock(mutex_);
-    state->event_log.push_back("unregister:" + method);
-    state->unregistered_rpc_methods.push_back(method);
-    state->rpc_handlers.erase(method);
+    std::function<void(const std::string & method)> hook;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      state->event_log.push_back("unregister:" + method);
+      state->unregistered_rpc_methods.push_back(method);
+      state->rpc_handlers.erase(method);
+      hook = state->unregister_rpc_hook;
+    }
+    if (hook) {
+      hook(method);
+    }
   }
 
   void publishData(
