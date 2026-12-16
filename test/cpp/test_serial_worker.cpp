@@ -85,38 +85,6 @@ protected:
   test_support::ScopedRclcppInit rclcpp_init_;
 };
 
-TEST_F(SerialWorkerTest, RunsTasksInTheOrderTheyWerePosted)
-{
-  auto runner = makeManualRunner();
-  SerialWorker worker(runner, "worker", 8U);
-  auto recorder = std::make_shared<Recorder>();
-
-  for (int value = 1; value <= 3; ++value) {
-    ASSERT_TRUE(worker.post([recorder, value]() { recorder->add(value); }));
-  }
-  queue_->runAll();
-
-  EXPECT_EQ(recorder->values(), (std::vector<int>{1, 2, 3}));
-}
-
-TEST_F(SerialWorkerTest, StartsOneDrainJobPerBurstAndExitsWhenTheQueueIsEmpty)
-{
-  auto runner = makeManualRunner();
-  SerialWorker worker(runner, "worker", 8U);
-
-  ASSERT_TRUE(worker.post([]() {}));
-  ASSERT_TRUE(worker.post([]() {}));
-  EXPECT_EQ(queue_->pendingCount(), 1U);
-  EXPECT_TRUE(worker.busy());
-
-  queue_->runAll();
-
-  EXPECT_EQ(runner->aliveCount(), 0U);
-  EXPECT_FALSE(worker.busy());
-  ASSERT_TRUE(worker.post([]() {}));
-  EXPECT_EQ(queue_->pendingCount(), 1U);
-}
-
 TEST_F(SerialWorkerTest, KeepsOrderAcrossSuccessiveDrainSpawnsWithOneConsumerAtATime)
 {
   auto runner = makeManualRunner();
@@ -129,8 +97,10 @@ TEST_F(SerialWorkerTest, KeepsOrderAcrossSuccessiveDrainSpawnsWithOneConsumerAtA
       const int value = next_value++;
       ASSERT_TRUE(worker.post([recorder, value]() { recorder->add(value); }));
     }
+    EXPECT_TRUE(worker.busy());
     EXPECT_EQ(queue_->pendingCount(), 1U);
     EXPECT_EQ(queue_->runAll(), 1U);
+    EXPECT_EQ(runner->aliveCount(), 0U);
     EXPECT_FALSE(worker.busy());
   }
 
@@ -235,27 +205,11 @@ TEST_F(SerialWorkerTest, CloseReturnsWhileATaskRunsAndDropsWhatIsQueued)
   EXPECT_FALSE(worker->post([recorder, late_token]() { recorder->add(2); }));
   late_token.reset();
   EXPECT_TRUE(weak_late_token.expired());
+  EXPECT_EQ(worker->droppedCount(), 1U);
+  EXPECT_EQ(worker->requiredDroppedCount(), 1U);
   hold.open();
   EXPECT_TRUE(runner->waitIdle(Gate::kDefaultWait));
   EXPECT_TRUE(recorder->values().empty());
-}
-
-TEST_F(SerialWorkerTest, PostReturnsFalseAndDestroysTheTaskWhenTheRunnerRefuses)
-{
-  auto runner = makeManualRunner();
-  runner->close();
-  SerialWorker worker(runner, "worker", 4U);
-  auto token = std::make_shared<int>(0);
-  std::weak_ptr<int> weak_token = token;
-
-  const bool accepted = worker.post([token]() {});
-  token.reset();
-
-  EXPECT_FALSE(accepted);
-  EXPECT_TRUE(weak_token.expired());
-  EXPECT_EQ(worker.queuedCount(), 0U);
-  EXPECT_FALSE(worker.busy());
-  EXPECT_EQ(worker.droppedCount(), 1U);
 }
 
 TEST_F(SerialWorkerTest, ARefusedDrainStartLeavesTheWorkerUsableForLaterPosts)
@@ -387,16 +341,29 @@ TEST_F(SerialWorkerTest, OverflowDropsTheOldestRequiredTaskOnlyWhenNoDroppableOn
     logs.fieldValues({"event=blocking_call_dropped", "reason=queue_overflow"}, "count"), std::vector<std::string>{"1"});
 }
 
-TEST_F(SerialWorkerTest, ARequiredTaskRefusedByTheRunnerIsCountedAndLoggedAsDropped)
+TEST_F(SerialWorkerTest, ARefusedDrainStartDestroysTheTaskAndOnlyLogsRequiredDrops)
 {
   auto runner = makeManualRunner();
   runner->close();
   SerialWorker worker(runner, "worker", 4U);
   test_support::ScopedLogCapture logs;
+  auto token = std::make_shared<int>(0);
+  std::weak_ptr<int> weak_token = token;
+
+  const bool droppable_accepted = worker.post([token]() {}, Priority::Droppable);
+  token.reset();
+
+  EXPECT_FALSE(droppable_accepted);
+  EXPECT_TRUE(weak_token.expired());
+  EXPECT_EQ(worker.queuedCount(), 0U);
+  EXPECT_FALSE(worker.busy());
+  EXPECT_EQ(worker.droppedCount(), 1U);
+  EXPECT_EQ(worker.requiredDroppedCount(), 0U);
+  EXPECT_EQ(logs.countLines({"event=blocking_call_dropped", "reason=drain_refused"}), 0U);
 
   EXPECT_FALSE(worker.post([]() {}, Priority::Required));
 
-  EXPECT_EQ(worker.droppedCount(), 1U);
+  EXPECT_EQ(worker.droppedCount(), 2U);
   EXPECT_EQ(worker.requiredDroppedCount(), 1U);
   EXPECT_EQ(logs.countLines({"event=blocking_call_dropped", "label=worker", "reason=drain_refused"}), 1U);
 }
@@ -465,15 +432,24 @@ TEST_F(SerialWorkerTest, ATaskMayPostAFollowUpTaskToItsOwnWorker)
 {
   auto runner =
     std::make_shared<BlockingCallRunner>(BlockingCallRunner::Options{}, [](std::function<void()> job) { job(); });
-  SerialWorker worker(runner, "worker", 4U);
+  auto worker = std::make_shared<SerialWorker>(runner, "worker", 4U);
   auto recorder = std::make_shared<Recorder>();
+  auto outer_accepted = std::make_shared<std::atomic<bool>>(false);
 
-  ASSERT_TRUE(worker.post([&worker, recorder]() {
-    recorder->add(1);
-    worker.post([recorder]() { recorder->add(2); });
-    recorder->add(3);
-  }));
+  const bool returned = test_support::finishesWithin(
+    Gate::kDefaultWait, [worker, recorder, outer_accepted, weak_worker = std::weak_ptr<SerialWorker>(worker)]() {
+      outer_accepted->store(worker->post([weak_worker, recorder]() {
+        recorder->add(1);
+        const auto own_worker = weak_worker.lock();
+        if (own_worker != nullptr) {
+          own_worker->post([recorder]() { recorder->add(2); });
+        }
+        recorder->add(3);
+      }));
+    });
 
+  ASSERT_TRUE(returned);
+  EXPECT_TRUE(outer_accepted->load());
   EXPECT_EQ(recorder->values(), (std::vector<int>{1, 3, 2}));
 }
 
@@ -523,11 +499,12 @@ TEST_F(SerialWorkerTest, ARequiredTaskQueuedBehindARefusedDroppableDrainStartGet
   options.required_headroom = 1U;
   const Gate clock_reached = makeGate();
   auto hold_next_clock_read = std::make_shared<std::atomic<bool>>(false);
-  const BlockingCallRunner::Now now = [clock_reached, hold_next_clock_read]() {
+  const TestClock clock;
+  const BlockingCallRunner::Now now = [clock_reached, hold_next_clock_read, test_now = clock.now()]() {
     if (hold_next_clock_read->exchange(false)) {
       clock_reached.pass();
     }
-    return BlockingCallRunner::Clock::now();
+    return test_now();
   };
   auto runner = makeManualRunner(options, now);
   ASSERT_TRUE(runner->run("occupier", [](BlockingCallRunner::Lease &) {}));

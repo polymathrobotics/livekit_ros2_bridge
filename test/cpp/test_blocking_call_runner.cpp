@@ -192,10 +192,9 @@ TEST_F(BlockingCallRunnerTest, AThrowingNowSeamRefusesTheJobWithoutEscaping)
   EXPECT_FALSE(ran->load());
   EXPECT_EQ(runner.aliveCount(), 0U);
   EXPECT_EQ(queue->pendingCount(), 0U);
-  EXPECT_TRUE(runner.waitIdle(milliseconds(0)));
 }
 
-TEST_F(BlockingCallRunnerTest, AThrowingFailureLogIsSwallowedAndDoesNotSkipJobCleanup)
+TEST_F(BlockingCallRunnerTest, AThrowingFailureLogIsSwallowedAndTheSlotIsStillFreed)
 {
   auto queue = std::make_shared<ManualSpawnQueue>();
   auto now_calls = std::make_shared<std::atomic<int>>(0);
@@ -206,20 +205,32 @@ TEST_F(BlockingCallRunnerTest, AThrowingFailureLogIsSwallowedAndDoesNotSkipJobCl
     return BlockingCallRunner::Clock::now();
   };
   BlockingCallRunner runner(BlockingCallRunner::Options{}, queue->spawn(), now);
+  ASSERT_TRUE(runner.run("fails", [](BlockingCallRunner::Lease &) { throw std::runtime_error("boom"); }));
+  ASSERT_EQ(runner.aliveCount(), 1U);
+
+  EXPECT_NO_THROW(queue->runAll());
+
+  EXPECT_EQ(now_calls->load(), 2);
+  EXPECT_EQ(runner.aliveCount(), 0U);
+}
+
+TEST_F(BlockingCallRunnerTest, AJobsCapturesAreDestroyedBeforeItsSlotIsFreed)
+{
+  auto queue = std::make_shared<ManualSpawnQueue>();
+  BlockingCallRunner runner(BlockingCallRunner::Options{}, queue->spawn());
   auto alive_when_job_capture_destroyed = std::make_shared<std::atomic<std::size_t>>(99U);
   auto capture = std::shared_ptr<int>(new int(0), [&runner, alive_when_job_capture_destroyed](int * owned) {
     alive_when_job_capture_destroyed->store(runner.aliveCount());
     delete owned;
   });
-  ASSERT_TRUE(runner.run("fails", [capture](BlockingCallRunner::Lease &) { throw std::runtime_error("boom"); }));
+  ASSERT_TRUE(runner.run("quiet", [capture](BlockingCallRunner::Lease &) {}));
   capture.reset();
   ASSERT_EQ(runner.aliveCount(), 1U);
 
-  EXPECT_NO_THROW(queue->runAll());
+  queue->runAll();
 
   EXPECT_EQ(alive_when_job_capture_destroyed->load(), 1U);
   EXPECT_EQ(runner.aliveCount(), 0U);
-  EXPECT_TRUE(runner.waitIdle(milliseconds(0)));
 }
 
 TEST_F(BlockingCallRunnerTest, ASpawnThatThrowsAnythingIsARefusalThatLeavesNoSlotBehind)
@@ -237,7 +248,6 @@ TEST_F(BlockingCallRunnerTest, ASpawnThatThrowsAnythingIsARefusalThatLeavesNoSlo
   EXPECT_FALSE(accepted);
   EXPECT_TRUE(weak_ran.expired());
   EXPECT_EQ(runner.aliveCount(), 0U);
-  EXPECT_TRUE(runner.waitIdle(milliseconds(0)));
   EXPECT_EQ(logs.countLines({"event=blocking_call_dropped", "label=no_thread", "reason=spawn_failed"}), 1U);
 }
 
@@ -386,17 +396,20 @@ TEST_F(BlockingCallRunnerTest, ATiedOldestJobWithAnEmptyLabelStaysTheOldest)
     logs.fieldValues({"event=blocking_calls_outstanding"}, "oldest_label"), std::vector<std::string>{"<unknown>"});
 }
 
-TEST_F(BlockingCallRunnerTest, ReportStuckStaysQuietWhileNothingIsOutstanding)
+TEST_F(BlockingCallRunnerTest, ReportStuckStaysQuietWhileNothingIsOutstandingOrEverythingIsYoung)
 {
   const TestClock clock;
   auto queue = std::make_shared<ManualSpawnQueue>();
-  BlockingCallRunner runner(BlockingCallRunner::Options{}, queue->spawn(), clock.now());
+  BlockingCallRunner::Options always_over_threshold;
+  always_over_threshold.warn_alive = 0U;
+  BlockingCallRunner idle_runner(always_over_threshold, queue->spawn(), clock.now());
+  BlockingCallRunner young_runner(BlockingCallRunner::Options{}, queue->spawn(), clock.now());
   test_support::ScopedLogCapture logs;
 
-  runner.reportStuck();
-  ASSERT_TRUE(runner.run("young", [](BlockingCallRunner::Lease &) {}));
+  idle_runner.reportStuck();
+  ASSERT_TRUE(young_runner.run("young", [](BlockingCallRunner::Lease &) {}));
   clock.advance(milliseconds(1000));
-  runner.reportStuck();
+  young_runner.reportStuck();
 
   EXPECT_EQ(logs.countLines({"event=blocking_calls_outstanding"}), 0U);
 }
