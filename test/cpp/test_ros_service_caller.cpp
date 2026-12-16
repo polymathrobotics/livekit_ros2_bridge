@@ -28,6 +28,7 @@
 #include "core/ros_service_caller.hpp"
 #include "gtest/gtest.h"
 #include "protocol/services.hpp"
+#include "rcl/client.h"
 #include "rclcpp/executors/single_threaded_executor.hpp"
 #include "rclcpp/node_interfaces/node_base.hpp"
 #include "rclcpp/node_interfaces/node_graph.hpp"
@@ -551,6 +552,45 @@ TEST_F(RosServiceCallerTest, CancelForRequesterOnlySettlesMatchingCalls)
   caller.shutdown();
 }
 
+void expectDisconnectDuringDispatch(RosServiceCaller & caller, std::function<void()> & pause_dispatch)
+{
+  auto pending = caller.call("requester-1", makeSetBoolRequest("/pending", kStandardRequestTimeoutMs));
+  expectFuturePending(pending);
+
+  std::promise<void> paused;
+  std::promise<void> release;
+  pause_dispatch = [&paused, resume = release.get_future().share()]() {
+    paused.set_value();
+    EXPECT_EQ(resume.wait_for(kSpinTimeout), std::future_status::ready);
+  };
+  auto sending = std::async(std::launch::async, [&caller]() {
+    return caller.call("requester-2", makeSetBoolRequest("/new_client", kStandardRequestTimeoutMs));
+  });
+  EXPECT_EQ(paused.get_future().wait_for(kShutdownCoordinationTimeout), std::future_status::ready);
+  auto disconnect = std::async(std::launch::async, [&caller]() {
+    caller.cancelForRequester("requester-1");
+    caller.cancelForRequester("requester-2");
+  });
+  const auto disconnected = disconnect.wait_for(kShutdownCoordinationTimeout);
+  const auto settled = pending.wait_for(std::chrono::milliseconds(0));
+  release.set_value();
+  disconnect.get();
+  auto interrupted = sending.get();
+  pause_dispatch = nullptr;
+  EXPECT_EQ(disconnected, std::future_status::ready);
+  ASSERT_EQ(settled, std::future_status::ready);
+  EXPECT_EQ(expectRuntimeErrorMessage(pending), "Requester identity disconnected.");
+  ASSERT_EQ(interrupted.wait_for(std::chrono::milliseconds(0)), std::future_status::ready);
+  EXPECT_EQ(expectRuntimeErrorMessage(interrupted), "Requester identity disconnected.");
+}
+
+void expectInterruptedCallReleasedQuota(RosServiceCaller & caller)
+{
+  const auto request = makeSetBoolRequest("/new_client", kStandardRequestTimeoutMs);
+  saturateInflightQuota(caller, "requester-2", request, kMaxInflightPerRequester - 1);
+  expectReleasedInflightSlot(caller, "requester-2", request);
+}
+
 TEST_F(RosServiceCallerTest, DisconnectSettlesInflightCallWhileAnotherClientIsBeingCreated)
 {
   class BlockingNodeBase final : public rclcpp::node_interfaces::NodeBase
@@ -581,42 +621,41 @@ TEST_F(RosServiceCallerTest, DisconnectSettlesInflightCallWhileAnotherClientIsBe
 
   ASSERT_TRUE(test_support::finishesWithin(2 * kSpinTimeout + kShutdownCoordinationTimeout, []() {
     auto base = std::make_shared<BlockingNodeBase>();
+    int sent = 0;
     RosServiceCaller caller(
       base,
       std::make_shared<rclcpp::node_interfaces::NodeGraph>(base.get()),
-      std::make_shared<rclcpp::node_interfaces::NodeWaitables>(base.get()));
-    auto pending = caller.call("requester-1", makeSetBoolRequest("/pending", kStandardRequestTimeoutMs));
-    expectFuturePending(pending);
+      std::make_shared<rclcpp::node_interfaces::NodeWaitables>(base.get()),
+      RosServiceCaller::kDefaultTimeout,
+      [&sent](const auto * client, const void * request, std::int64_t * sequence_number) {
+        ++sent;
+        return rcl_send_request(client, request, sequence_number);
+      });
+    expectDisconnectDuringDispatch(caller, base->on_create);
+    EXPECT_EQ(sent, 1);  // Only requester-1 reached ROS.
+    expectInterruptedCallReleasedQuota(caller);
+  }));
+}
 
-    std::promise<void> creating;
-    std::promise<void> release;
-    base->on_create = [&creating, resume = release.get_future().share()]() {
-      creating.set_value();
-      EXPECT_EQ(resume.wait_for(kSpinTimeout), std::future_status::ready);
-    };
-    auto sending = std::async(std::launch::async, [&caller]() {
-      return caller.call("requester-2", makeSetBoolRequest("/new_client", kStandardRequestTimeoutMs));
-    });
-    EXPECT_EQ(creating.get_future().wait_for(kShutdownCoordinationTimeout), std::future_status::ready);
-    auto disconnect = std::async(std::launch::async, [&caller]() {
-      caller.cancelForRequester("requester-1");
-      caller.cancelForRequester("requester-2");
-    });
-    const auto disconnected = disconnect.wait_for(kShutdownCoordinationTimeout);
-    const auto settled = pending.wait_for(std::chrono::milliseconds(0));
-    release.set_value();
-    disconnect.get();
-    EXPECT_EQ(disconnected, std::future_status::ready);
-    ASSERT_EQ(settled, std::future_status::ready);
-    EXPECT_EQ(expectRuntimeErrorMessage(pending), "Requester identity disconnected.");
-    auto interrupted = sending.get();
-    ASSERT_EQ(interrupted.wait_for(std::chrono::milliseconds(0)), std::future_status::ready);
-    EXPECT_EQ(expectRuntimeErrorMessage(interrupted), "Requester identity disconnected.");
-
-    // An interruption during client creation must return the reserved slot.
-    const auto request = makeSetBoolRequest("/new_client", kStandardRequestTimeoutMs);
-    saturateInflightQuota(caller, "requester-2", request, kMaxInflightPerRequester - 1);
-    expectReleasedInflightSlot(caller, "requester-2", request);
+TEST_F(RosServiceCallerTest, DisconnectSettlesInflightCallWhileAnotherRequestIsBeingSent)
+{
+  ASSERT_TRUE(test_support::finishesWithin(2 * kSpinTimeout + kShutdownCoordinationTimeout, []() {
+    auto node = std::make_shared<rclcpp::Node>("ros_service_caller_blocking_send_node");
+    std::function<void()> on_send;
+    RosServiceCaller caller(
+      node->get_node_base_interface(),
+      node->get_node_graph_interface(),
+      node->get_node_waitables_interface(),
+      RosServiceCaller::kDefaultTimeout,
+      [&on_send](const auto * client, const void * request, std::int64_t * sequence_number) {
+        const auto result = rcl_send_request(client, request, sequence_number);
+        if (on_send) {
+          std::exchange(on_send, nullptr)();
+        }
+        return result;
+      });
+    expectDisconnectDuringDispatch(caller, on_send);
+    expectInterruptedCallReleasedQuota(caller);
   }));
 }
 

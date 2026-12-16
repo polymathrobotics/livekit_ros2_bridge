@@ -15,11 +15,14 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
+#include <functional>
 #include <future>
 #include <memory>
 #include <string>
 
 #include "protocol/services.hpp"
+#include "rcl/client.h"
 #include "rclcpp/node_interfaces/node_base_interface.hpp"
 #include "rclcpp/node_interfaces/node_graph_interface.hpp"
 #include "rclcpp/node_interfaces/node_waitables_interface.hpp"
@@ -32,6 +35,7 @@ class RosServiceCaller final
 {
 public:
   using Response = ServiceCallResponse;
+  using SendRequest = std::function<rcl_ret_t(const rcl_client_t *, const void *, std::int64_t *)>;
 
   static constexpr std::chrono::milliseconds kDefaultTimeout{2000};
 
@@ -40,7 +44,8 @@ public:
     rclcpp::node_interfaces::NodeBaseInterface::SharedPtr base,
     rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
     rclcpp::node_interfaces::NodeWaitablesInterface::SharedPtr waitables,
-    std::chrono::milliseconds default_timeout = kDefaultTimeout);
+    std::chrono::milliseconds default_timeout = kDefaultTimeout,
+    SendRequest send_request = rcl_send_request);
 
   ~RosServiceCaller();
 

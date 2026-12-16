@@ -218,7 +218,8 @@ struct RosServiceCaller::Impl
     rclcpp::node_interfaces::NodeBaseInterface::SharedPtr base,
     rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
     rclcpp::node_interfaces::NodeWaitablesInterface::SharedPtr waitables,
-    std::chrono::milliseconds default_timeout);
+    std::chrono::milliseconds default_timeout,
+    SendRequest send_request);
 
   ClientPtr getClient(const std::string & service, const std::string & interface_type);
   void reserveInflightSlot(const std::string & requester);
@@ -278,6 +279,7 @@ struct RosServiceCaller::Impl
   rclcpp::node_interfaces::NodeWaitablesInterface::SharedPtr waitables;
   // Deadline of a request without a positive timeout.
   std::chrono::milliseconds default_timeout;
+  SendRequest send_request;
   rclcpp::CallbackGroup::SharedPtr callback_group;
   // Serialize client work, waitable updates and shutdown. When both locks are
   // needed, take clients_mutex first. Disconnects only need state_mutex.
@@ -725,11 +727,13 @@ RosServiceCaller::Impl::Impl(
   rclcpp::node_interfaces::NodeBaseInterface::SharedPtr base,
   rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
   rclcpp::node_interfaces::NodeWaitablesInterface::SharedPtr waitables,
-  std::chrono::milliseconds default_timeout)
+  std::chrono::milliseconds default_timeout,
+  SendRequest send_request)
 : base(std::move(base))
 , graph(std::move(graph))
 , waitables(std::move(waitables))
 , default_timeout(default_timeout)
+, send_request(std::move(send_request))
 , callback_group(this->base->get_default_callback_group())
 {
   waitable = std::make_shared<ServiceWaitable>(*this, this->base->get_context());
@@ -740,8 +744,10 @@ RosServiceCaller::RosServiceCaller(
   rclcpp::node_interfaces::NodeBaseInterface::SharedPtr base,
   rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
   rclcpp::node_interfaces::NodeWaitablesInterface::SharedPtr waitables,
-  std::chrono::milliseconds default_timeout)
-: impl_(std::make_unique<Impl>(std::move(base), std::move(graph), std::move(waitables), default_timeout))
+  std::chrono::milliseconds default_timeout,
+  SendRequest send_request)
+: impl_(std::make_unique<Impl>(
+    std::move(base), std::move(graph), std::move(waitables), default_timeout, std::move(send_request)))
 {}
 
 RosServiceCaller::~RosServiceCaller()
@@ -774,8 +780,7 @@ std::future<RosServiceCaller::Response> RosServiceCaller::call(
       throw exc;
     }
 
-    // Keep the call visible to disconnects through discovery, waiting for
-    // another client and building the request.
+    // Keep the call visible to disconnects from discovery through the send.
     auto & pending = impl_->pending_calls;
     const auto call = pending.insert(pending.end(), {requester});
     bool reserved = false;
@@ -835,15 +840,17 @@ std::future<RosServiceCaller::Response> RosServiceCaller::call(
         throw std::runtime_error(std::string("Failed to build service request: ") + exc.what());
       }
 
-      // rcl_send_request is non-blocking. Keep the last check, send and
-      // registration atomic with respect to disconnects.
+      // Commit to sending under state_mutex, then let disconnects proceed
+      // while clients_mutex keeps shutdown and response handling out.
       lock.lock();
       if (call->disconnected) {
         promise.set_exception(std::make_exception_ptr(std::runtime_error(kRequesterDisconnectedError)));
         return future;
       }
+      lock.unlock();
+
       std::int64_t sequence_number = 0;
-      const rcl_ret_t ret = rcl_send_request(client->get_client_handle().get(), body->data(), &sequence_number);
+      const rcl_ret_t ret = impl_->send_request(client->get_client_handle().get(), body->data(), &sequence_number);
       if (ret != RCL_RET_OK) {
         rclcpp::exceptions::throw_from_rcl_error(ret, "failed to send request");
       }
@@ -860,6 +867,11 @@ std::future<RosServiceCaller::Response> RosServiceCaller::call(
       throw;
     }
 
+    // A disconnect during the send can still abandon the response.
+    lock.lock();
+    if (call->disconnected) {
+      throw std::runtime_error(kRequesterDisconnectedError);
+    }
     if (impl_->inflight_calls.find(key) != impl_->inflight_calls.end()) {
       throw std::runtime_error("Duplicate pending service call key.");
     }
