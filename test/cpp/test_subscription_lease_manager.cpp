@@ -737,6 +737,10 @@ TEST_F(SubscriptionLeaseManagerHeartbeatTest, SlowProcessingCannotCarryAnExpired
     }
     manager.processHeartbeat(std::move(*queued));
     const auto report = extractPublishedStatusEnvelope(*state_, "bob");
+    ASSERT_EQ(report.at("subscriptions").size(), bob.demands.size());
+    if (delay == Delay::LaterTarget) {
+      EXPECT_TRUE(findStatusEntry(report, "topic", "/slow"));
+    }
     const auto status = findStatusEntry(report, "topic", "/battery");
     ASSERT_TRUE(status);
     EXPECT_EQ(status->at("delivery").at("interval_ms"), 500);

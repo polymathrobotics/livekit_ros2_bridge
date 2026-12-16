@@ -663,15 +663,17 @@ void expectShutdownDuringDispatch(
   expectFuturePending(pending);
 
   std::future<void> shutdown;
+  auto settled = std::future_status::timeout;
   pause_dispatch = [&]() {
     shutdown = std::async(std::launch::async, [&caller]() { caller.shutdown(); });
     // The first call settles once shutdown has closed admission. Only then resume dispatch.
-    EXPECT_EQ(pending.wait_for(kShutdownCoordinationTimeout), std::future_status::ready);
+    settled = pending.wait_for(kShutdownCoordinationTimeout);
   };
   auto interrupted = caller.call("requester-2", makeSetBoolRequest("/new_client", kStandardRequestTimeoutMs));
   ASSERT_TRUE(shutdown.valid());
   shutdown.get();
 
+  ASSERT_EQ(settled, std::future_status::ready);
   EXPECT_EQ(expectRuntimeErrorMessage(pending), "Service caller shut down.");
   ASSERT_EQ(interrupted.wait_for(std::chrono::milliseconds(0)), std::future_status::ready);
   EXPECT_EQ(expectRuntimeErrorMessage(interrupted), expected_error);
