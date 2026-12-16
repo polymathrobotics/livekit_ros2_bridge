@@ -142,6 +142,8 @@ private:
   // Throttle for transient-failure logging so a persistent hiccup cannot flood the log.
   std::chrono::steady_clock::time_point next_failure_log_{};
 
+  // Serializes submitFrame() against close(), so a racing frame is queued and counted or refused.
+  std::mutex submit_mutex_;
   // Frames wait here, not in the worker, so the oldest can be dropped by their total duration.
   // Each submitted frame also posts one task, which takes the oldest frame left, if any.
   mutable std::mutex backlog_mutex_;
@@ -192,6 +194,11 @@ PipelineCallbacks TrackPublisher::Core::makePipelineCallbacks(
 
 void TrackPublisher::Core::submitFrame(livekit::AudioFrame frame)
 {
+  const std::lock_guard<std::mutex> submit_lock(submit_mutex_);
+  if (closed_) {
+    return;
+  }
+
   std::size_t dropped_now = 0U;
   {
     const std::lock_guard<std::mutex> lock(backlog_mutex_);
@@ -204,6 +211,9 @@ void TrackPublisher::Core::submitFrame(livekit::AudioFrame frame)
       backlog_.pop_front();
       ++dropped_now;
     }
+  }
+  if (seams_.after_submit_queued) {
+    seams_.after_submit_queued();
   }
 
   // The task holds the core weakly while queued and strongly while it runs.
@@ -367,26 +377,32 @@ void TrackPublisher::Core::close()
   std::unique_ptr<GStreamerStream> gstreamer_stream;
   std::shared_ptr<livekit::AudioSource> source;
   std::shared_ptr<livekit::LocalAudioTrack> track;
+  std::size_t dropped_on_close = 0U;
   {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (closed_) {
-      return;
+    const std::lock_guard<std::mutex> submit_lock(submit_mutex_);
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (closed_) {
+        return;
+      }
+
+      closed_ = true;
+      gstreamer_stream = std::move(gstreamer_stream_);
+      source = std::move(source_);
+      track = std::move(track_);
     }
 
-    closed_ = true;
-    gstreamer_stream = std::move(gstreamer_stream_);
-    source = std::move(source_);
-    track = std::move(track_);
+    // Drops the queued frames. A running task finishes on its own thread; one that is mid-publish
+    // sees closed_ and unpublishes its late track itself.
+    worker_->close();
+    {
+      const std::lock_guard<std::mutex> lock(backlog_mutex_);
+      dropped_on_close = backlog_.size();
+      backlog_.clear();
+      backlog_duration_ = std::chrono::microseconds{0};
+    }
   }
-
-  // Drops the queued frames. A running task finishes on its own thread; one that is mid-publish
-  // sees closed_ and unpublishes its late track itself.
-  worker_->close();
-  {
-    const std::lock_guard<std::mutex> lock(backlog_mutex_);
-    backlog_.clear();
-    backlog_duration_ = std::chrono::microseconds{0};
-  }
+  logDroppedFrames(dropped_on_close);
   if (gstreamer_stream != nullptr) {
     gstreamer_stream->close();
   }
@@ -491,7 +507,8 @@ void TrackPublisher::capture(const livekit::AudioFrame & frame)
 
 void TrackPublisher::submitFrame(livekit::AudioFrame frame)
 {
-  core_->submitFrame(std::move(frame));
+  const std::shared_ptr<Core> core = core_;
+  core->submitFrame(std::move(frame));
 }
 
 void TrackPublisher::onRestartFailed(const std::string & error)

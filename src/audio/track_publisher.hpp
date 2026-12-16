@@ -33,8 +33,8 @@ class GStreamerStream;
 struct PipelineCallbacks;
 
 // Publishes one audio track. Every blocking LiveKit call (source creation, publish, capture,
-// unpublish) runs on a thread of the connection's blocking-call runner, never on the GStreamer
-// streaming thread or in close(), so a stuck call cannot hold up a pipeline stop or a caller.
+// unpublish) runs on a blocking-call thread, never on the GStreamer thread or in close(), so a
+// stuck SDK call cannot hold up a pipeline stop or caller; a device-backed pipeline stop still can.
 class TrackPublisher final
 {
 public:
@@ -50,6 +50,8 @@ public:
     std::function<void(livekit::AudioSource & source, const livekit::AudioFrame & frame)> capture_frame;
     // Clock for the publish retry backoff and the log throttle.
     std::function<std::chrono::steady_clock::time_point()> now;
+    // Runs after submitFrame() queues a frame and before it posts the drain task; tests race close().
+    std::function<void()> after_submit_queued;
   };
 
   static std::shared_ptr<TrackPublisher> create(
@@ -66,6 +68,7 @@ public:
     Seams seams = {});
 
   // Does not wait for any SDK call: it stops the stream and hands the unpublish to the runner.
+  // Stopping a device-backed source can still block close in GStreamer.
   ~TrackPublisher();
 
   TrackPublisher(const TrackPublisher &) = delete;

@@ -22,6 +22,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -386,14 +387,16 @@ TEST_F(AudioTrackPublisherQueueTest, AFailingCaptureDropsTheFrameLogsItAndKeepsC
 {
   test_support::ScopedLogCapture logs;
   const auto connection = makeConnection(FakeSpawnMode::Thread);
+  const test_support::TestClock test_clock;
   TrackPublisher::Seams seams;
+  seams.now = test_clock.now();
   seams.capture_frame = [captured = captured_](livekit::AudioSource &, const livekit::AudioFrame & frame) {
     const int marker = frame.data().front();
     {
       const std::lock_guard<std::mutex> lock(captured->mutex);
       captured->markers.push_back(marker);
     }
-    if (marker == 1) {
+    if (marker <= 3) {
       throw std::runtime_error("sink backpressured");
     }
   };
@@ -402,16 +405,60 @@ TEST_F(AudioTrackPublisherQueueTest, AFailingCaptureDropsTheFrameLogsItAndKeepsC
     makeSpec("other_audio:capture_failure", "lkros.audio.other.capture_failure"),
     TrackPublisher::kDefaultPublishRetryInterval,
     std::move(seams));
+  const auto submit_and_drain = [&publisher, &connection](int marker) {
+    EXPECT_NO_THROW(publisher.submitFrame(makeMarkedFrame(marker)));
+    return connection->blockingCalls()->waitIdle(test_support::Gate::kDefaultWait);
+  };
 
-  EXPECT_NO_THROW(publisher.submitFrame(makeMarkedFrame(1)));
-  ASSERT_TRUE(connection->blockingCalls()->waitIdle(test_support::Gate::kDefaultWait));
-  EXPECT_NO_THROW(publisher.submitFrame(makeMarkedFrame(2)));
-  ASSERT_TRUE(connection->blockingCalls()->waitIdle(test_support::Gate::kDefaultWait));
-
+  ASSERT_TRUE(submit_and_drain(1));
+  ASSERT_TRUE(submit_and_drain(2));
   EXPECT_EQ(logs.countLines({"event=audio_stream_capture_failed_drop", "sink backpressured"}), 1U);
+
+  test_clock.advance(std::chrono::seconds(1));
+  ASSERT_TRUE(submit_and_drain(3));
+  EXPECT_EQ(logs.countLines({"event=audio_stream_capture_failed_drop", "sink backpressured"}), 2U);
+
+  ASSERT_TRUE(submit_and_drain(4));
   EXPECT_EQ(logs.countLines({"event=audio_stream_capture_failed "}), 0U);
   const std::lock_guard<std::mutex> lock(captured_->mutex);
-  EXPECT_EQ(captured_->markers, (std::vector<int>{1, 2}));
+  EXPECT_EQ(captured_->markers, (std::vector<int>{1, 2, 3, 4}));
+}
+
+// A frame racing close must not disappear between the queue push and the refused drain post: close
+// waits for the submit, then counts the queued frame it drops.
+TEST_F(AudioTrackPublisherQueueTest, FrameQueuedWhileCloseRunsIsCountedAsDropped)
+{
+  test_support::ScopedLogCapture logs;
+  const auto connection = makeConnection(FakeSpawnMode::Manual);
+  const test_support::Gate queued_gate = makeGate();
+  TrackPublisher::Seams seams;
+  seams.after_submit_queued = [queued_gate]() { queued_gate.pass(); };
+  auto publisher = std::make_unique<TrackPublisher>(
+    *connection,
+    makeSpec("other_audio:queued_close", "lkros.audio.other.queued_close"),
+    TrackPublisher::kDefaultPublishRetryInterval,
+    std::move(seams));
+  TrackPublisher * const raw_publisher = publisher.get();
+  livekit::AudioFrame frame = makeMarkedFrame(1);
+  std::thread submit_thread(
+    [raw_publisher, frame = std::move(frame)]() mutable { raw_publisher->submitFrame(std::move(frame)); });
+
+  const bool queued_frame = queued_gate.waitEntered(1U, test_support::Gate::kDefaultWait);
+  if (!queued_frame) {
+    queued_gate.open();
+    submit_thread.join();
+    publisher.reset();
+    FAIL() << "submitFrame never reached the seam";
+  }
+  std::thread close_thread([owned = std::move(publisher)]() mutable { owned.reset(); });
+  queued_gate.open();
+  submit_thread.join();
+  close_thread.join();
+  (void)connection->runAll();
+
+  EXPECT_EQ(logs.countLines({"event=audio_stream_frames_dropped", "count=1"}), 1U);
+  const std::lock_guard<std::mutex> lock(captured_->mutex);
+  EXPECT_TRUE(captured_->markers.empty());
 }
 
 // The runner refuses at its cap. These publishers have no stream attached, so they say what the
