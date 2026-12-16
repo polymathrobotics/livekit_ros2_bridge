@@ -17,7 +17,6 @@
 #include <condition_variable>
 #include <cstddef>
 #include <mutex>
-#include <thread>
 #include <utility>
 
 namespace livekit_ros2_bridge
@@ -30,12 +29,6 @@ public:
   {
     Concurrent,
     Exclusive,
-  };
-
-  enum class WaitMode
-  {
-    AllCallbacks,
-    ExcludingCurrentThread,
   };
 
   explicit CallbackGate(Concurrency concurrency = Concurrency::Concurrent)
@@ -79,21 +72,19 @@ public:
     return first_close;
   }
 
-  // Waits for active callbacks without closing admission. ExcludingCurrentThread
-  // is supported by exclusive gates, where there can be only one active owner.
-  void waitForIdle(WaitMode wait_mode = WaitMode::AllCallbacks)
+  // Waits for active callbacks without closing admission.
+  void waitForIdle()
   {
-    const auto caller = wait_mode == WaitMode::ExcludingCurrentThread ? std::this_thread::get_id() : std::thread::id{};
     std::unique_lock<std::mutex> lock(mutex_);
-    idle_.wait(lock, [this, wait_mode, caller]() { return activeCallbacksToWaitFor(caller, wait_mode) == 0U; });
+    idle_.wait(lock, [this]() { return active_ == 0U; });
   }
 
   // Closes admission and waits for active callbacks. Returns true only for the
-  // first close. ExcludingCurrentThread skips the current exclusive owner.
-  bool closeAndWait(WaitMode wait_mode = WaitMode::AllCallbacks)
+  // first close.
+  bool closeAndWait()
   {
     const bool first_close = close();
-    waitForIdle(wait_mode);
+    waitForIdle();
     return first_close;
   }
 
@@ -115,9 +106,6 @@ private:
     }
 
     ++active_;
-    if (concurrency_ == Concurrency::Exclusive) {
-      exclusive_owner_thread_id_ = std::this_thread::get_id();
-    }
     return true;
   }
 
@@ -126,28 +114,9 @@ private:
     {
       std::lock_guard<std::mutex> lock(mutex_);
       --active_;
-
-      if (concurrency_ == Concurrency::Exclusive) {
-        const auto caller = std::this_thread::get_id();
-        if (exclusive_owner_thread_id_ == caller) {
-          exclusive_owner_thread_id_ = std::thread::id{};
-        }
-      }
     }
 
     idle_.notify_all();
-  }
-
-  std::size_t activeCallbacksToWaitFor(std::thread::id caller, WaitMode wait_mode) const
-  {
-    if (wait_mode == WaitMode::AllCallbacks) {
-      return active_;
-    }
-
-    if (concurrency_ == Concurrency::Exclusive && active_ != 0U && exclusive_owner_thread_id_ == caller) {
-      return 0U;
-    }
-    return active_;
   }
 
   const Concurrency concurrency_;
@@ -155,7 +124,6 @@ private:
   std::condition_variable idle_;
   bool closed_ = false;
   std::size_t active_ = 0U;
-  std::thread::id exclusive_owner_thread_id_;
 };
 
 }  // namespace livekit_ros2_bridge

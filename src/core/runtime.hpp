@@ -98,6 +98,8 @@ private:
 
   // Packets arrive on LiveKit SDK delegate threads, which the bridge cannot assume are serialized.
   EventThrottle unsupported_topic_throttle_{kLogThrottle};
+  EventThrottle packet_handler_failed_throttle_{kLogThrottle};
+  EventThrottle participant_disconnected_failed_throttle_{kLogThrottle};
 };
 
 }  // namespace livekit_ros2_bridge

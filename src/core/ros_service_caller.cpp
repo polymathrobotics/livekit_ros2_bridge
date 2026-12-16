@@ -903,7 +903,8 @@ void RosServiceCaller::cancelForRequester(const std::string & requester)
 
 void RosServiceCaller::shutdown()
 {
-  // Closing without waiting wakes blocked service-call futures before detaching.
+  // Close waitable admission, fail inflight calls and clear clients, then detach
+  // the waitable and wait for active waitable entry points.
   (void)impl_->waitable_callback_gate.close();
 
   {

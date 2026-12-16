@@ -523,16 +523,12 @@ public:
 
     // STOPGAP — converge with the broader uncancellable-blocking-.get() sweep.
     //
-    // livekit::ByteStreamWriter::write() sends each chunk through an uncancellable blocking SDK
-    // call. On robot networks these block far more often than the SDK surface suggests, and a
-    // stalled client can hang it indefinitely. Running write()/close() on the ROS executor or a
-    // LiveKit callback thread would therefore freeze live data relay, heartbeats, and every other
-    // ROS callback. So the whole construct + write() + close() runs on a *detached, sacrificial*
-    // thread that holds a strong reference to the room (keeping the local participant alive for the
-    // transfer). A hung client wedges a sacrificial thread instead of a load-bearing one.
+    // The writer constructor, write(), and close() are uncancellable blocking SDK calls that a
+    // stalled client can hang indefinitely. Running them on an RPC-handler or SDK-callback thread
+    // would wedge live data relay and callbacks, so they run on a detached thread holding the room.
     //
-    // This is a deliberately localized fix; it must merge into the systemic blocking-call sweep so
-    // both land on one policy. Do not move write()/close() back onto a caller thread.
+    // This is a deliberately localized fix; fold it into the systemic blocking-call sweep.
+    // Do not move write()/close() back onto an RPC-handler or SDK-callback thread.
     std::thread([room = ref.room, topic, name, content_type, payload, destination_identity]() {
       // One backstop for the whole body: the ByteStreamWriter constructor, the write, and both
       // close() calls are uncancellable FFI that throw (per the SDK header) on transfer errors and

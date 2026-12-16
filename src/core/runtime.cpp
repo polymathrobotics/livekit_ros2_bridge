@@ -167,17 +167,33 @@ RoomEventCallbacks Runtime::makeRoomCallbacks()
       try {
         onUserPacketReceived(event);
       } catch (...) {
-        LogEvent(logger_, "livekit_packet_handler_failed").fieldException("error", std::current_exception()).error();
+        const std::size_t pending = packet_handler_failed_throttle_.record();
+        if (pending > 0U) {
+          LogEvent(logger_, "livekit_packet_handler_failed")
+            .fieldException("error", std::current_exception())
+            .field("count", pending)
+            .error();
+        }
       }
     });
   };
   callbacks.on_participant_disconnected = [this](const livekit::ParticipantDisconnectedEvent & event) {
     (void)callback_gate_.run([this, &event]() {
-      if (audio_output_manager_ != nullptr) {
-        audio_output_manager_->onParticipantDisconnected(event);
+      try {
+        if (audio_output_manager_ != nullptr) {
+          audio_output_manager_->onParticipantDisconnected(event);
+        }
+        const std::string identity = event.participant->identity();
+        ros_service_caller_.cancelForRequester(identity);
+      } catch (...) {
+        const std::size_t pending = participant_disconnected_failed_throttle_.record();
+        if (pending > 0U) {
+          LogEvent(logger_, "livekit_participant_disconnected_failed")
+            .fieldException("error", std::current_exception())
+            .field("count", pending)
+            .error();
+        }
       }
-      const std::string identity = event.participant->identity();
-      ros_service_caller_.cancelForRequester(identity);
     });
   };
 

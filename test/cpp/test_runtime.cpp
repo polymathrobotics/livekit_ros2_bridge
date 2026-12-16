@@ -43,6 +43,7 @@
 #include "support/fake_room_connection.hpp"
 #include "support/ros_test_support.hpp"
 #include "support/scoped_log_capture.hpp"
+#include "utils/scope_exit.hpp"
 
 namespace livekit_ros2_bridge
 {
@@ -827,11 +828,31 @@ TEST_F(RuntimeTest, DestructionUnblocksInflightRpcServiceCall)
   ASSERT_NE(call_service_entry, harness->state->rpc_handlers.end());
   const livekit::LocalParticipant::RpcHandler call_service = call_service_entry->second;
 
+  const std::string service_name = "/runtime_shutdown_blocked_service";
+  auto request_received_promise = std::make_shared<std::promise<void>>();
+  auto request_received = request_received_promise->get_future();
+  auto request_received_once = std::make_shared<std::atomic<bool>>(false);
+  auto release_server_promise = std::make_shared<std::promise<void>>();
+  auto release_server = release_server_promise->get_future().share();
+
+  auto server_node = std::make_shared<rclcpp::Node>(nextNodeName("runtime_shutdown_service_server"));
+  auto service = server_node->create_service<std_srvs::srv::SetBool>(
+    service_name,
+    [request_received_promise, request_received_once, release_server](
+      const std_srvs::srv::SetBool::Request::SharedPtr, std_srvs::srv::SetBool::Response::SharedPtr response) {
+      if (!request_received_once->exchange(true)) {
+        request_received_promise->set_value();
+      }
+      release_server.wait();
+      response->success = true;
+    });
+  (void)service;
+
   std_srvs::srv::SetBool::Request service_request;
   service_request.data = true;
   const std::string payload =
     nlohmann::json{
-      {"service", "/runtime_shutdown_blocked_service"},
+      {"service", service_name},
       {"interface_type", "std_srvs/srv/SetBool"},
       {"request", protocol::cdr::serialize(serializeMessage(service_request))},
       {"timeout_ms", 10000},
@@ -843,40 +864,75 @@ TEST_F(RuntimeTest, DestructionUnblocksInflightRpcServiceCall)
   invocation.request_id = "shutdown-blocked-call";
   invocation.response_timeout_sec = 0.0;
 
-  struct InflightCall
-  {
-    livekit::LocalParticipant::RpcHandler handler;
-    livekit::RpcInvocationData invocation;
-    std::promise<std::optional<std::string>> response;
-  };
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(harness->node);
+  executor.add_node(server_node);
+  ASSERT_TRUE(
+    spinUntil(executor, [&]() { return harness->node->get_service_names_and_types().count(service_name) > 0U; }));
 
-  auto inflight = std::make_shared<InflightCall>(InflightCall{call_service, std::move(invocation), {}});
-  auto response_future = inflight->response.get_future();
-  auto handler_started_promise = std::make_shared<std::promise<void>>();
-  auto handler_started = handler_started_promise->get_future();
-  std::thread([inflight, handler_started_promise]() {
-    handler_started_promise->set_value();
-    try {
-      inflight->response.set_value(inflight->handler(inflight->invocation));
-    } catch (...) {
-      inflight->response.set_exception(std::current_exception());
+  std::promise<std::optional<std::string>> response_promise;
+  auto response_future = response_promise.get_future();
+  std::promise<void> destroy_finished_promise;
+  auto destroy_finished = destroy_finished_promise.get_future();
+  std::thread executor_thread;
+  std::thread handler_thread;
+  std::thread destroy_thread;
+  bool server_released = false;
+
+  const auto cleanup = [&]() {
+    if (!server_released) {
+      server_released = true;
+      release_server_promise->set_value();
     }
-  }).detach();
+    if (destroy_thread.joinable()) {
+      destroy_thread.join();
+    } else if (harness->runtime != nullptr) {
+      harness->runtime.reset();
+    }
+    if (handler_thread.joinable()) {
+      handler_thread.join();
+    }
+    executor.cancel();
+    if (executor_thread.joinable()) {
+      executor_thread.join();
+    }
+  };
+  const ScopeExit cleanup_guard(cleanup);
 
-  ASSERT_EQ(handler_started.wait_for(std::chrono::seconds(1)), std::future_status::ready);
-  ASSERT_EQ(response_future.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout);
+  executor_thread = std::thread([&executor]() { executor.spin(); });
+  handler_thread = std::thread([call_service, invocation, &response_promise]() {
+    try {
+      response_promise.set_value(call_service(invocation));
+    } catch (...) {
+      response_promise.set_exception(std::current_exception());
+    }
+  });
 
-  const bool destroyed =
-    test_support::finishesWithin(std::chrono::seconds(1), [harness]() { harness->runtime.reset(); });
-  EXPECT_TRUE(destroyed);
+  EXPECT_TRUE(request_received.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+  EXPECT_EQ(response_future.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout);
 
-  ASSERT_EQ(response_future.wait_for(std::chrono::seconds(1)), std::future_status::ready);
-  try {
-    (void)response_future.get();
-    ADD_FAILURE() << "Expected livekit::RpcError";
-  } catch (const livekit::RpcError & exc) {
-    EXPECT_EQ(exc.code(), protocol::kInternalRpcCode);
+  destroy_thread = std::thread([&harness, &destroy_finished_promise]() {
+    harness->runtime.reset();
+    destroy_finished_promise.set_value();
+  });
+
+  EXPECT_EQ(destroy_finished.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+
+  const auto response_status = response_future.wait_for(std::chrono::seconds(1));
+  EXPECT_EQ(response_status, std::future_status::ready);
+  if (response_status == std::future_status::ready) {
+    try {
+      (void)response_future.get();
+      ADD_FAILURE() << "Expected livekit::RpcError";
+    } catch (const livekit::RpcError & exc) {
+      EXPECT_EQ(exc.code(), protocol::kInternalRpcCode);
+      EXPECT_EQ(exc.message(), "Service caller shut down.");
+    } catch (const std::exception & exc) {
+      ADD_FAILURE() << "Unexpected exception: " << exc.what();
+    }
   }
+
+  cleanup();
 }
 
 TEST_F(RuntimeTest, CapabilityAdvertisesAudioOutputOnlyWithSinkConfigured)

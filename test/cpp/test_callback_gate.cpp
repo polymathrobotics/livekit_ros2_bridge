@@ -151,51 +151,6 @@ TEST(CallbackGateTest, ExclusiveModeRejectsOverlappingCallbacks)
   EXPECT_TRUE(ran_after_idle);
 }
 
-TEST(CallbackGateTest, ExcludingCurrentThreadDoesNotWaitForCurrentCallback)
-{
-  CallbackGate gate(CallbackGate::Concurrency::Exclusive);
-  bool close_returned = false;
-
-  EXPECT_TRUE(gate.run([&gate, &close_returned]() {
-    close_returned = gate.closeAndWait(CallbackGate::WaitMode::ExcludingCurrentThread);
-  }));
-
-  EXPECT_TRUE(close_returned);
-  EXPECT_FALSE(gate.run([]() {}));
-}
-
-TEST(CallbackGateTest, ExcludingCurrentThreadStillWaitsForOtherThreads)
-{
-  CallbackGate gate(CallbackGate::Concurrency::Exclusive);
-  std::promise<void> worker_entered;
-  auto worker_entered_future = worker_entered.get_future();
-  std::promise<void> release_worker;
-  auto release_worker_future = release_worker.get_future().share();
-
-  std::thread worker([&gate, &worker_entered, release_worker_future]() {
-    EXPECT_TRUE(gate.run([&worker_entered, release_worker_future]() {
-      worker_entered.set_value();
-      release_worker_future.wait();
-    }));
-  });
-
-  const auto worker_entered_status = worker_entered_future.wait_for(std::chrono::seconds(2));
-  EXPECT_EQ(worker_entered_status, std::future_status::ready);
-  if (worker_entered_status != std::future_status::ready) {
-    release_worker.set_value();
-    worker.join();
-    return;
-  }
-
-  auto close_future = std::async(
-    std::launch::async, [&gate]() { return gate.closeAndWait(CallbackGate::WaitMode::ExcludingCurrentThread); });
-  EXPECT_EQ(close_future.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
-  release_worker.set_value();
-  EXPECT_EQ(close_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-  EXPECT_TRUE(close_future.get());
-  worker.join();
-}
-
 }  // namespace
 
 }  // namespace livekit_ros2_bridge
