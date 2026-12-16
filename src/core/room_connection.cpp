@@ -245,7 +245,7 @@ public:
       throw std::runtime_error(kLocalParticipantUnavailable);
     }
 
-    auto result = ref.participant->publishDataTrack(name);
+    auto result = callDataTrackPublish(name, [&ref, &name]() { return ref.participant->publishDataTrack(name); });
     if (!result) {
       const auto & error = result.error();
       LogEvent(kLogger, "data_track_publish_failed")
@@ -279,17 +279,14 @@ public:
       return;
     }
 
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (state_ == livekit::ConnectionState::Disconnected) {
-      return;
-    }
-    auto participant = lockedLocalParticipant(room_);
-    if (participant == nullptr) {
+    // Snapshot under mutex_; the SDK call below can block and must run without it.
+    const auto ref = participantRef();
+    if (ref.participant == nullptr) {
       return;
     }
     const auto & info = track->info();
     try {
-      participant->unpublishDataTrack(track);
+      ref.participant->unpublishDataTrack(track);
     } catch (...) {
       LogEvent(kLogger, "data_track_unpublish_failed")
         .fieldOr("track_name", info.name)
@@ -1214,6 +1211,20 @@ private:
 };
 
 }  // namespace
+
+DataTrackPublishResult callDataTrackPublish(
+  const std::string & track_name, const std::function<DataTrackPublishResult()> & publish_call)
+{
+  try {
+    return publish_call();
+  } catch (const std::runtime_error &) {
+    LogEvent(kLogger, "data_track_publish_failed")
+      .fieldOr("track_name", track_name)
+      .fieldException("error", std::current_exception())
+      .warn();
+    throw;
+  }
+}
 
 void queueByteStreamSend(
   utils::BlockingCallRunner & runner,

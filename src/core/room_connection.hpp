@@ -195,6 +195,14 @@ inline constexpr std::size_t kMaxOutstandingByteStreamSends = 8;
 // outlive the connection.
 using ByteStreamSendCounter = std::atomic<std::size_t>;
 
+using DataTrackPublishResult =
+  livekit::Result<std::shared_ptr<livekit::LocalDataTrack>, livekit::PublishDataTrackError>;
+
+// Runs one SDK data-track publish call. A direct SDK runtime_error is logged as
+// data_track_publish_failed and rethrown; a returned error is left for the caller to log.
+DataTrackPublishResult callDataTrackPublish(
+  const std::string & track_name, const std::function<DataTrackPublishResult()> & publish_call);
+
 // Runs `write` as a droppable runner job, counted in `outstanding` until the job is finished or
 // discarded. Throws std::runtime_error, naming the reason, when it is refused.
 void queueByteStreamSend(

@@ -17,8 +17,10 @@
 #include <algorithm>
 #include <chrono>
 #include <exception>
+#include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -35,7 +37,10 @@
 #include "rclcpp/create_timer.hpp"
 #include "rclcpp/logging.hpp"
 #include "ros_interfaces/graph_lookup.hpp"
+#include "utils/blocking_call_runner.hpp"
+#include "utils/event_throttle.hpp"
 #include "utils/log_event.hpp"
+#include "utils/serial_worker.hpp"
 #include "utils/trim.hpp"
 #include "video/stream_spec.hpp"
 #include "video/track_publisher.hpp"
@@ -103,6 +108,186 @@ std::string resolveName(
 
 }  // namespace
 
+class SubscriptionLeaseManager::StatusOutbox final
+{
+public:
+  struct Job
+  {
+    std::string requester_identity;
+    std::optional<std::string> session_id;
+    SubscriptionStatusReport report;
+    std::vector<PendingTrack> pending_tracks;
+    // The wait for pending tracks ends here: the heartbeat's arrival plus the create wait.
+    Clock::time_point deadline;
+  };
+
+  StatusOutbox(
+    RoomConnection & room_connection,
+    std::shared_ptr<utils::BlockingCallRunner> runner,
+    std::function<void(Clock::time_point)> on_send_start)
+  : send_context_(std::make_shared<SendContext>(room_connection, std::move(on_send_start)))
+  , runner_(std::move(runner))
+  {}
+
+  StatusOutbox(const StatusOutbox &) = delete;
+  StatusOutbox & operator=(const StatusOutbox &) = delete;
+
+  // Never blocks. At most one send per requester session is in flight and one more waits; a newer
+  // report replaces the waiting one, and a different session never waits on this one. Posts after
+  // close() are refused silently.
+  void post(Job job)
+  {
+    const std::string requester_identity = job.requester_identity;
+    const std::shared_ptr<utils::SerialWorker> worker = workerFor(WorkerKey{requester_identity, job.session_id});
+    if (worker == nullptr) {
+      return;
+    }
+
+    const bool queued =
+      worker->post([send_context = send_context_, job = std::move(job)]() mutable { send(*send_context, job); });
+    if (queued) {
+      return;
+    }
+
+    // A post refused after close() raced it is shutdown, not a full runner.
+    {
+      const std::lock_guard<std::mutex> lock(mutex_);
+      if (closed_) {
+        return;
+      }
+    }
+
+    const std::size_t pending = send_context_->dropped_throttle.record();
+    if (pending == 0U) {
+      return;
+    }
+
+    LogEvent(kLogger, "status_send_dropped")
+      .field("requester_identity", requester_identity)
+      .field("count", pending)
+      .warn();
+  }
+
+  // Refuses later posts and drops the queued reports; a send already running is left to finish.
+  void close()
+  {
+    std::map<WorkerKey, std::shared_ptr<utils::SerialWorker>> closing;
+    {
+      const std::lock_guard<std::mutex> lock(mutex_);
+      closed_ = true;
+      closing.swap(workers_);
+    }
+    for (const auto & worker_entry : closing) {
+      worker_entry.second->close();
+    }
+  }
+
+  // Forgets requester sessions with nothing queued or running.
+  void pruneIdle()
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    for (auto worker_entry = workers_.begin(); worker_entry != workers_.end();) {
+      // A use count above one means a post is handing a task to this worker right now.
+      if (worker_entry->second.use_count() > 1 || worker_entry->second->busy()) {
+        ++worker_entry;
+        continue;
+      }
+      worker_entry = workers_.erase(worker_entry);
+    }
+  }
+
+private:
+  // A report describes one client session, but it is addressed to the identity: sessions of one
+  // identity must not replace each other's waiting report. Without a session id the identity is the key.
+  using WorkerKey = std::pair<std::string, std::optional<std::string>>;
+
+  // What a send needs, kept apart from the workers so queued tasks never own their own queue.
+  struct SendContext
+  {
+    SendContext(RoomConnection & room_connection_in, std::function<void(Clock::time_point)> on_send_start_in)
+    : room_connection(room_connection_in)
+    , on_send_start(std::move(on_send_start_in))
+    {}
+
+    RoomConnection & room_connection;
+    std::function<void(Clock::time_point)> on_send_start;
+    EventThrottle publish_failed_throttle{kLogThrottle};
+    EventThrottle dropped_throttle{kLogThrottle};
+  };
+
+  // Null once closed.
+  std::shared_ptr<utils::SerialWorker> workerFor(const WorkerKey & key)
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    if (closed_) {
+      return nullptr;
+    }
+    auto & worker = workers_[key];
+    if (worker == nullptr) {
+      worker = std::make_shared<utils::SerialWorker>(runner_, "status_send", 1U);
+    }
+    return worker;
+  }
+
+  // Runs on the worker thread and never touches lease manager state.
+  static void send(SendContext & send_context, Job & job)
+  {
+    if (send_context.on_send_start != nullptr) {
+      send_context.on_send_start(job.deadline);
+    }
+
+    for (const auto & pending : job.pending_tracks) {
+      const auto qos = pending.probe->waitSettled(job.deadline);
+      if (!qos.has_value()) {
+        continue;
+      }
+      auto * status = std::get_if<SubscriptionStatus>(&job.report.statuses[pending.entry_index]);
+      if (status == nullptr) {
+        continue;
+      }
+      status->track_name = pending.track_name;
+      status->qos = *qos;
+    }
+
+    // Recheck right before serializing so a track retired after its probe settled is cleared.
+    for (const auto & pending : job.pending_tracks) {
+      auto * status = std::get_if<SubscriptionStatus>(&job.report.statuses[pending.entry_index]);
+      if (status == nullptr) {
+        continue;
+      }
+      if (!pending.probe->publishedQos().has_value()) {
+        status->track_name.clear();
+        status->qos.reset();
+      }
+    }
+
+    try {
+      const std::string body = protocol::subscriptions::serialize(job.report);
+      const std::vector<std::uint8_t> payload(body.begin(), body.end());
+      const std::vector<std::string> destinations{job.requester_identity};
+      send_context.room_connection.publishData(payload, true, destinations, protocol::kStatusTopic);
+    } catch (const std::exception & exc) {
+      const std::size_t pending = send_context.publish_failed_throttle.record();
+      if (pending == 0U) {
+        return;
+      }
+
+      LogEvent(kLogger, "subscription_status_publish_failed")
+        .field("requester_identity", job.requester_identity)
+        .fieldOr("session_id", job.session_id, "<absent>")
+        .fieldQuoted("error", exc.what())
+        .field("count", pending)
+        .warn();
+    }
+  }
+
+  std::shared_ptr<SendContext> send_context_;
+  std::shared_ptr<utils::BlockingCallRunner> runner_;
+  std::mutex mutex_;
+  bool closed_ = false;
+  std::map<WorkerKey, std::shared_ptr<utils::SerialWorker>> workers_;
+};
+
 SubscriptionLeaseManager::SubscriptionLeaseManager(
   rclcpp::node_interfaces::NodeParametersInterface::SharedPtr parameters,
   rclcpp::node_interfaces::NodeTopicsInterface::SharedPtr topics,
@@ -112,7 +297,9 @@ SubscriptionLeaseManager::SubscriptionLeaseManager(
   const SubscriptionQosConfig * qos_config,
   const video::StreamConfig * video_stream_config,
   const audio::StreamConfig * audio_stream_config,
-  Clock::duration heartbeat_lease_duration)
+  Clock::duration heartbeat_lease_duration,
+  Clock::duration status_create_wait,
+  StatusSendStartHook on_status_send_start)
 : node_interfaces_(std::move(parameters), std::move(topics), std::move(graph))
 , room_connection_(room_connection)
 , access_policy_(std::move(access_policy))
@@ -120,6 +307,10 @@ SubscriptionLeaseManager::SubscriptionLeaseManager(
 , video_stream_config_(video_stream_config)
 , audio_stream_config_(audio_stream_config)
 , heartbeat_lease_duration_(heartbeat_lease_duration)
+, status_create_wait_(status_create_wait)
+, track_lanes_(std::make_shared<TrackLanes>(room_connection.blockingCalls()))
+, status_outbox_(
+    std::make_shared<StatusOutbox>(room_connection, room_connection.blockingCalls(), std::move(on_status_send_start)))
 {}
 
 SubscriptionLeaseManager::~SubscriptionLeaseManager()
@@ -130,6 +321,10 @@ SubscriptionLeaseManager::~SubscriptionLeaseManager()
 void SubscriptionLeaseManager::handleHeartbeatPayload(
   const std::string & requester_identity, const std::vector<std::uint8_t> & payload)
 {
+  if (is_shutdown_.load()) {
+    return;
+  }
+
   std::optional<SubscriptionHeartbeat> heartbeat;
   try {
     heartbeat = protocol::subscriptions::parse(payload);
@@ -169,18 +364,22 @@ void SubscriptionLeaseManager::startPruneTimer(
 void SubscriptionLeaseManager::handleHeartbeat(
   const std::string & requester_identity, const SubscriptionHeartbeat & heartbeat)
 {
+  if (is_shutdown_.load()) {
+    return;
+  }
+
   const auto identity = resolveIdentity(requester_identity, heartbeat.session_id);
   if (!identity.has_value()) {
     return;
   }
   const auto & requester = *identity;
 
-  const auto expiry = Clock::now() + heartbeat_lease_duration_;
+  const auto arrival = Clock::now();
+  const auto expiry = arrival + heartbeat_lease_duration_;
   renewSessionLease(requester, heartbeat.session_id, expiry);
 
-  const auto report = createStatusReport(heartbeat, requester, expiry);
-
-  publishStatusReport(requester, heartbeat.session_id, report);
+  publishStatusReport(
+    requester, heartbeat.session_id, arrival + status_create_wait_, createStatusReport(heartbeat, requester, expiry));
 }
 
 std::optional<std::string> SubscriptionLeaseManager::resolveIdentity(
@@ -325,22 +524,22 @@ void SubscriptionLeaseManager::resolveDemandDelivery(ResolvedDemand & demand) co
   demand.video_spec = resolveVideoSpec(demand.kind, demand.name, demand.interface_type);
 }
 
-SubscriptionStatusReport SubscriptionLeaseManager::createStatusReport(
+SubscriptionLeaseManager::StatusDraft SubscriptionLeaseManager::createStatusReport(
   const SubscriptionHeartbeat & heartbeat, const std::string & requester_identity, Clock::time_point expiry)
 {
-  SubscriptionStatusReport report;
-  report.session_id = heartbeat.session_id;
-  report.lease_expiry = expiry;
-  report.statuses.reserve(heartbeat.demands.size() + heartbeat.unsupported.size());
+  StatusDraft draft;
+  draft.report.session_id = heartbeat.session_id;
+  draft.report.lease_expiry = expiry;
+  draft.report.statuses.reserve(heartbeat.demands.size() + heartbeat.unsupported.size());
 
   for (const auto & demand : heartbeat.demands) {
-    appendDemandStatus(report, requester_identity, demand, expiry);
+    appendDemandStatus(draft, requester_identity, demand, expiry);
   }
   for (const auto & unsupported : heartbeat.unsupported) {
-    appendUnsupportedStatus(report, requester_identity, unsupported);
+    appendUnsupportedStatus(draft.report, requester_identity, unsupported);
   }
 
-  return report;
+  return draft;
 }
 
 void SubscriptionLeaseManager::appendUnsupportedStatus(
@@ -371,14 +570,14 @@ void SubscriptionLeaseManager::appendUnsupportedStatus(
 }
 
 void SubscriptionLeaseManager::appendDemandStatus(
-  SubscriptionStatusReport & report,
+  StatusDraft & draft,
   const std::string & requester_identity,
   const SubscriptionDemand & demand,
   Clock::time_point expiry)
 {
   // Bridge-owned `other_video` sources are config entries; subscribe ACLs apply to ROS topics.
   if (demand.kind == SubscriptionTargetKind::Topic && !access_policy_.allows(AccessOperation::Subscribe, demand.name)) {
-    report.statuses.emplace_back(SubscriptionErrorStatus{
+    draft.report.statuses.emplace_back(SubscriptionErrorStatus{
       demand.kind,
       demand.name,
       "",
@@ -394,10 +593,13 @@ void SubscriptionLeaseManager::appendDemandStatus(
       throw std::runtime_error("Subscription registry is shut down.");
     }
     const auto resolved = resolveDemand(demand);
-    auto subscription_status = ensure(requester_identity, resolved, expiry);
-    report.statuses.emplace_back(std::move(subscription_status));
+    auto ensured = ensure(requester_identity, resolved, expiry);
+    if (ensured.probe != nullptr) {
+      draft.pending_tracks.push_back(PendingTrack{draft.report.statuses.size(), ensured.track_name, ensured.probe});
+    }
+    draft.report.statuses.emplace_back(std::move(ensured.status));
   } catch (const std::exception & exc) {
-    report.statuses.emplace_back(SubscriptionErrorStatus{
+    draft.report.statuses.emplace_back(SubscriptionErrorStatus{
       demand.kind,
       demand.name,
       "",
@@ -431,7 +633,7 @@ EchoOnceResult SubscriptionLeaseManager::dispatchEchoOnce(
   }
 
   try {
-    // The send is non-blocking (fire-and-forget on a detached thread), so a later transfer failure
+    // The send is non-blocking (queued as a runner job), so a later transfer failure
     // is logged inside the sender, not surfaced here. We report Sent the moment the cached bytes are
     // handed off. `name` carries the resolved ROS topic so the client's one handler can route it.
     room_connection_.sendByteStream(
@@ -441,7 +643,7 @@ EchoOnceResult SubscriptionLeaseManager::dispatchEchoOnce(
       snapshot->cdr,
       requester_identity);
   } catch (const std::exception & exc) {
-    // The dispatch failed synchronously (e.g. the room dropped between lookup and send). Report None
+    // The dispatch failed synchronously (e.g. the room dropped, or the runner is full). Report None
     // so the client's retry loop tries again rather than assuming a delivery that never left.
     if (const std::size_t pending = echo_once_send_failed_throttle_.record(); pending > 0U) {
       LogEvent(kLogger, "echo_once_send_failed")
@@ -460,35 +662,24 @@ EchoOnceResult SubscriptionLeaseManager::dispatchEchoOnce(
 void SubscriptionLeaseManager::publishStatusReport(
   const std::string & requester_identity,
   const std::optional<std::string> & session_id,
-  const SubscriptionStatusReport & report)
+  Clock::time_point deadline,
+  StatusDraft draft)
 {
   // Session-only heartbeats skip status envelopes.
-  if (report.statuses.empty()) {
+  if (draft.report.statuses.empty()) {
     return;
   }
 
-  const std::string body = protocol::subscriptions::serialize(report);
-  const std::vector<std::uint8_t> payload(body.begin(), body.end());
-  const std::vector<std::string> destinations{requester_identity};
-
-  try {
-    room_connection_.publishData(payload, true, destinations, protocol::kStatusTopic);
-  } catch (const std::exception & exc) {
-    const std::size_t pending = status_publish_failed_throttle_.record();
-    if (pending == 0U) {
-      return;
-    }
-
-    LogEvent(kLogger, "subscription_status_publish_failed")
-      .field("requester_identity", requester_identity)
-      .fieldOr("session_id", session_id, "<absent>")
-      .fieldQuoted("error", exc.what())
-      .field("count", pending)
-      .warn();
-  }
+  status_outbox_->post(StatusOutbox::Job{
+    requester_identity,
+    session_id,
+    std::move(draft.report),
+    std::move(draft.pending_tracks),
+    deadline,
+  });
 }
 
-SubscriptionStatus SubscriptionLeaseManager::ensure(
+SubscriptionLeaseManager::EnsuredStatus SubscriptionLeaseManager::ensure(
   const std::string & requester_identity, const ResolvedDemand & demand, Clock::time_point expiry)
 {
   if (is_shutdown_.load()) {
@@ -505,24 +696,23 @@ SubscriptionStatus SubscriptionLeaseManager::ensure(
   return create(create_demand, requester_identity, lease);
 }
 
-SubscriptionStatus SubscriptionLeaseManager::renew(
+SubscriptionLeaseManager::EnsuredStatus SubscriptionLeaseManager::renew(
   Subscription & subscription, const std::string & requester_identity, const Lease & lease)
 {
+  std::shared_ptr<PublishProbe> probe;
+  std::string track_name;
   try {
     subscription.leases[requester_identity] = lease;
 
     auto * runtime = std::get_if<DataPublisher>(&subscription.runtime);
     if (runtime == nullptr) {
-      return status(subscription);
+      return EnsuredStatus{status(subscription), nullptr, ""};
     }
 
     auto & publisher = **runtime;
-    const bool was_published = publisher.isPublished();
     publisher.setIntervalMs(minimumIntervalMs(subscription.leases));
-
-    if (!was_published) {
-      publisher.publish();
-    }
+    probe = publisher.publish();
+    track_name = publisher.trackName();
   } catch (...) {
     LogEvent(kLogger, "subscription_renew_failed")
       .field("resource", subscription.name)
@@ -534,16 +724,18 @@ SubscriptionStatus SubscriptionLeaseManager::renew(
     throw;
   }
 
-  return status(subscription);
+  return EnsuredStatus{status(subscription), std::move(probe), std::move(track_name)};
 }
 
-SubscriptionStatus SubscriptionLeaseManager::create(
+SubscriptionLeaseManager::EnsuredStatus SubscriptionLeaseManager::create(
   const ResolvedDemand & demand, const std::string & requester_identity, const Lease & lease)
 {
   std::map<std::string, Lease> leases;
   leases.emplace(requester_identity, lease);
 
   try {
+    std::shared_ptr<PublishProbe> probe;
+    std::string track_name;
     Runtime runtime = [&]() -> Runtime {
       if (demand.audio_spec.has_value()) {
         return Runtime{audio::TrackPublisher::create(room_connection_, *demand.audio_spec)};
@@ -559,9 +751,11 @@ SubscriptionStatus SubscriptionLeaseManager::create(
         node_interfaces_.get_node_topics_interface(),
         node_interfaces_.get_node_graph_interface(),
         room_connection_,
-        qos_config_);
+        qos_config_,
+        track_lanes_);
       publisher->setIntervalMs(minimumIntervalMs(leases));
-      publisher->publish();
+      probe = publisher->publish();
+      track_name = publisher->trackName();
       return Runtime{std::move(publisher)};
     }();
 
@@ -582,7 +776,7 @@ SubscriptionStatus SubscriptionLeaseManager::create(
       .field("requester_identity", requester_identity)
       .info();
 
-    return result;
+    return EnsuredStatus{std::move(result), std::move(probe), std::move(track_name)};
   } catch (...) {
     LogEvent(kLogger, "subscription_create_failed")
       .field("resource", demand.name)
@@ -603,6 +797,8 @@ void SubscriptionLeaseManager::pruneExpiredLeases()
   const auto now = Clock::now();
   pruneSessionLeases(now);
   pruneLeases(now);
+  track_lanes_->pruneIdle();
+  status_outbox_->pruneIdle();
 }
 
 SubscriptionStatus SubscriptionLeaseManager::status(const Subscription & subscription) const
@@ -702,6 +898,8 @@ void SubscriptionLeaseManager::shutdown()
   if (is_shutdown_.exchange(true)) {
     return;
   }
+  // Late statuses are refused, so nothing is sent for a registry that is going away.
+  status_outbox_->close();
   if (!subscriptions_.empty()) {
     LogEvent(kLogger, "subscription_registry_shutdown_begin").field("subscription_count", subscriptions_.size()).info();
   }

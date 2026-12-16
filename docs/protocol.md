@@ -310,6 +310,7 @@ LiveKit exposes client identity through `caller_identity` on RPCs and `requester
 - `session_id` MUST be included only when the heartbeat carried a non-blank `session_id`.
 - `lease_expires_in_ms` MUST be included on every non-empty status packet.
 - `lease_expires_in_ms` MUST be treated as approximate; the bridge computes it at serialization time.
+- When status packets back up, for example while the server is slow or unreachable, the bridge keeps only the newest unsent status per requester identity and `session_id` and drops the older ones. Order within one requester session is preserved. When the bridge begins shutting down, queued and later status reports are dropped; a send already in flight may finish.
 - The bridge MUST publish no status packet when the heartbeat produced an empty `subscriptions` array.
 
 ### Entry Requirements
@@ -409,6 +410,8 @@ Non-video ROS topics are delivered on a LiveKit data track.
 - `delivery.content_type` MUST be `application/x-ros-cdr`.
 - `delivery.interval_ms` MUST always be present for data deliveries, including `0`.
 - Bytes on the data track MUST be raw serialized CDR, not nested JSON.
+- For a data subscription whose track does not exist yet, the bridge MAY hold the whole status packet until the track is created, for at most about 3 seconds counted from the arrival of the heartbeat. If the track still does not exist then, the packet is sent with an empty `delivery.track_name` and no `qos` for that entry, and a later heartbeat reports the name once the track exists.
+- Unpublishing a data track is asynchronous: the track may remain published briefly after the last lease ends.
 
 ### Video-Track Delivery
 
