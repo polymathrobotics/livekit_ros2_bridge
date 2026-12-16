@@ -14,8 +14,10 @@
 
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
@@ -49,19 +51,35 @@ public:
     }
   }
 
-  void renew(const std::string & requester, TimePoint expiry, int interval_ms)
+  // Use a separate id because two admissions can have the same receipt time.
+  std::uint64_t renew(const std::string & requester, TimePoint expiry, int interval_ms)
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    const Lease lease{expiry, interval_ms};
-    const auto [it, inserted] = leases_.try_emplace(requester, lease);
-    if (!inserted) {
-      if (it->second.expiry > expiry) {
-        return;
-      }
-      it->second = lease;
+    const auto it = leases_.find(requester);
+    if (it != leases_.end() && it->second.expiry > expiry) {
+      return 0;
     }
+    const auto id = ++last_id_;
+    leases_.insert_or_assign(requester, Lease{expiry, interval_ms, id});
     fastest_.reset();
     extend(expiry);
+    return id;
+  }
+
+  void withdraw(const std::string & requester, std::uint64_t id)
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = leases_.find(requester);
+    if (it == leases_.end() || it->second.id != id) {
+      return;
+    }
+    leases_.erase(it);
+    fastest_.reset();
+    auto expiry = TimePoint::min();
+    for (const auto & entry : leases_) {
+      expiry = std::max(expiry, entry.second.expiry);
+    }
+    expires_at_.store(expiry);
   }
 
   void prune(TimePoint now)
@@ -84,7 +102,7 @@ public:
     return now_();
   }
 
-  // Only a renewal or expiry of the fastest requester can change the minimum.
+  // Renewal and withdrawal clear the cache. Expiry is checked as frames arrive.
   // Standalone deadlines without requesters use the publisher's own interval.
   int intervalMs(TimePoint now, int fallback) const
   {
@@ -116,11 +134,13 @@ private:
   {
     TimePoint expiry;
     int interval_ms;
+    std::uint64_t id;
   };
 
   std::atomic<TimePoint> expires_at_;
   NowProvider now_;
   mutable std::mutex mutex_;
+  std::uint64_t last_id_ = 0;
   std::map<std::string, Lease> leases_;
   mutable std::optional<Lease> fastest_;
 };

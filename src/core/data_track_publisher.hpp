@@ -63,7 +63,6 @@ public:
 
   // Publish failures are retried by later calls.
   void publish();
-  int intervalMs() const;
   bool isPublished() const;
 
   // Standalone interval for active and future publications. Live requester

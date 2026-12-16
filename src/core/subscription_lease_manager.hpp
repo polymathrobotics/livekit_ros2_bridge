@@ -64,6 +64,7 @@ class SubscriptionLeaseManager final
     std::string name;
     std::string key;
     std::shared_ptr<LeaseDeadline> deadline;
+    std::uint64_t renewal_id = 0;
     std::string interface_type;
     std::optional<video::StreamSpec> video_spec;
     std::optional<audio::StreamSpec> audio_spec;
@@ -202,10 +203,7 @@ private:
     SubscriptionStatusReport & report,
     const std::string & requester_identity,
     const UnsupportedSubscription & unsupported);
-  void publishStatusReport(
-    const std::string & requester_identity,
-    const std::optional<std::string> & session_id,
-    const SubscriptionStatusReport & report);
+  void publishStatusReport(const Heartbeat & heartbeat, SubscriptionStatusReport & report);
 };
 
 }  // namespace livekit_ros2_bridge

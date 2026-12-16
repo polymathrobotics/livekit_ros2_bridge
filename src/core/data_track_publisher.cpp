@@ -351,11 +351,6 @@ void DataTrackPublisher::publish()
   }
 }
 
-int DataTrackPublisher::intervalMs() const
-{
-  return deadline_ ? deadline_->intervalMs(deadline_->now(), interval_ms_) : interval_ms_;
-}
-
 bool DataTrackPublisher::isPublished() const
 {
   return publication_ != nullptr;

@@ -330,7 +330,8 @@ SubscriptionLeaseManager::Request SubscriptionLeaseManager::admitDemand(
     resolved.deadline = std::make_shared<LeaseDeadline>(expiry, now_);
     latest = resolved.deadline;
   }
-  resolved.deadline->renew(requester_identity, expiry, std::max(demand.preferred_interval_ms.value_or(0), 0));
+  resolved.renewal_id =
+    resolved.deadline->renew(requester_identity, expiry, std::max(demand.preferred_interval_ms.value_or(0), 0));
   return resolved;
 }
 
@@ -390,7 +391,7 @@ void SubscriptionLeaseManager::processHeartbeat(Heartbeat heartbeat)
     }
     appendUnsupportedStatus(report, heartbeat.requester, unsupported);
   }
-  publishStatusReport(heartbeat.requester, heartbeat.session_id, report);
+  publishStatusReport(heartbeat, report);
 }
 
 void SubscriptionLeaseManager::appendUnsupportedStatus(
@@ -481,10 +482,7 @@ EchoOnceResult SubscriptionLeaseManager::dispatchEchoOnce(
   return EchoOnceResult::Sent;
 }
 
-void SubscriptionLeaseManager::publishStatusReport(
-  const std::string & requester_identity,
-  const std::optional<std::string> & session_id,
-  const SubscriptionStatusReport & report)
+void SubscriptionLeaseManager::publishStatusReport(const Heartbeat & heartbeat, SubscriptionStatusReport & report)
 {
   // Use the same instant to check the deadline and report the remaining lease.
   const auto now = now_();
@@ -492,9 +490,18 @@ void SubscriptionLeaseManager::publishStatusReport(
     return;
   }
 
+  // A later target may have blocked while a requester expired or renewed.
+  // Each demand contributes one entry in order, followed by unsupported targets.
+  for (std::size_t i = 0; i < heartbeat.demands.size(); ++i) {
+    auto * status = std::get_if<SubscriptionStatus>(&report.statuses[i]);
+    if (status && status->delivery == SubscriptionDeliveryKind::Data) {
+      const auto & demand = std::get<ResolvedDemand>(heartbeat.demands[i]);
+      status->interval_ms = demand.deadline->intervalMs(now, 0);
+    }
+  }
   const std::string body = protocol::subscriptions::serialize(report, now);
   const std::vector<std::uint8_t> payload(body.begin(), body.end());
-  const std::vector<std::string> destinations{requester_identity};
+  const std::vector<std::string> destinations{heartbeat.requester};
   if (report.lease_expiry && now_() >= *report.lease_expiry) {
     return;
   }
@@ -508,8 +515,8 @@ void SubscriptionLeaseManager::publishStatusReport(
     }
 
     LogEvent(kLogger, "subscription_status_publish_failed")
-      .field("requester_identity", requester_identity)
-      .fieldOr("session_id", session_id, "<absent>")
+      .field("requester_identity", heartbeat.requester)
+      .fieldOr("session_id", heartbeat.session_id, "<absent>")
       .fieldQuoted("error", exc.what())
       .field("count", pending)
       .warn();
@@ -592,6 +599,8 @@ std::optional<SubscriptionStatus> SubscriptionLeaseManager::ensure(
     if (pending) {
       slot = std::move(pending);
     } else {
+      // Failed creation must not set the rate of a later request sharing this deadline.
+      demand.deadline->withdraw(requester_identity, demand.renewal_id);
       subscriptions_.erase(demand.key);
     }
     state_changed_.notify_all();
@@ -738,7 +747,6 @@ SubscriptionStatus SubscriptionLeaseManager::status(const Subscription & subscri
         // before then leave qos unset so the wire omits it rather than asserting "volatile".
         status.qos = publisher.qos();
       }
-      status.interval_ms = publisher.intervalMs();
     }
 
     void operator()(const VideoPublisher & publisher) const

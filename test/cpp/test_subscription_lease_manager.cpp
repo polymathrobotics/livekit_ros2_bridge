@@ -662,40 +662,85 @@ TEST_F(SubscriptionLeaseManagerHeartbeatTest, ForwardingUsesLiveRequesterInterva
   EXPECT_EQ(frames.size(), 5U);
 }
 
+TEST_F(SubscriptionLeaseManagerHeartbeatTest, FailedLookupCannotSetTheIntervalOfALaterPublication)
+{
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node_);
+  const std::string topic = "/later_advertised";
+  auto now = Clock::now();
+  auto manager = makeLeaseManager(*node_, *fake_room_connection_, now);
+  const auto admit = [&](const char * requester, int interval) {
+    return manager.admitHeartbeat(
+      requester, heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand(topic, interval)})), now);
+  };
+  auto first = admit("alice", 0);
+  ASSERT_TRUE(first);
+  now += std::chrono::seconds(1);
+  auto retry = admit("bob", 10);
+  ASSERT_TRUE(retry);
+  // Separate admissions can share a timestamp. Only the one that failed should be withdrawn.
+  auto next = admit("bob", 1000);
+  ASSERT_TRUE(next);
+
+  for (auto * request : {&*first, &*retry}) {
+    const auto requester = request->requester;
+    manager.processHeartbeat(std::move(*request));
+    const auto failed = extractPublishedStatusEntry(*state_, requester);
+    ASSERT_EQ(failed.at("error").at("reason"), "not_found");
+    state_->published_data_calls.clear();
+  }
+
+  auto battery = advertiseTopic<sensor_msgs::msg::BatteryState>(executor, node_, topic);
+  manager.processHeartbeat(std::move(*next));
+  const auto active = extractPublishedStatusEntry(*state_, "bob");
+  EXPECT_EQ(active.at("delivery").at("interval_ms"), 1000);
+}
+
 TEST_F(SubscriptionLeaseManagerHeartbeatTest, SlowProcessingCannotCarryAnExpiredIntervalIntoALiveStatus)
 {
   rclcpp::executors::SingleThreadedExecutor executor;
   executor.add_node(node_);
   auto battery = advertiseTopic<sensor_msgs::msg::BatteryState>(executor, node_, "/battery");
   const auto alice = makeHeartbeat({makeTopicDemand("/battery", 10)});
-  const auto bob = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand("/battery", 500)}));
-
-  for (bool retry : {false, true}) {
-    SCOPED_TRACE(retry ? "expired during retry" : "expired in queue");
+  auto slow = advertiseTopic<sensor_msgs::msg::BatteryState>(executor, node_, "/slow");
+  enum class Delay
+  {
+    Queue,
+    Retry,
+    LaterTarget
+  };
+  for (const auto delay : {Delay::Queue, Delay::Retry, Delay::LaterTarget}) {
+    SCOPED_TRACE(delay == Delay::Queue ? "queue" : (delay == Delay::Retry ? "retry" : "later target"));
     state_->published_data_track_names.clear();
     const auto received = Clock::now();
     auto now = received;
     auto manager = makeLeaseManager(*node_, *fake_room_connection_, now);
-    if (retry) {
+    if (delay == Delay::Retry) {
       state_->publish_data_track_handler = [](const std::string &) { return nullptr; };
     }
     sendHeartbeat(manager, *state_, "alice", alice, received);
     state_->published_data_calls.clear();
     now += std::chrono::seconds(40);
-    auto queued = manager.admitHeartbeat("bob", bob, now);
+    auto bob = makeHeartbeat({makeTopicDemand("/battery", 500)});
+    if (delay == Delay::LaterTarget) {
+      bob.demands.push_back(makeTopicDemand("/slow"));
+    }
+    auto queued = manager.admitHeartbeat("bob", heartbeatPayloadBytes(bob), now);
     ASSERT_TRUE(queued);
 
     // Alice expires before Bob's delivery is reported, without a periodic prune in between.
     const auto completion = received + std::chrono::seconds(50);
-    if (retry) {
-      finishPublicationAt(now, completion);
-    } else {
+    if (delay == Delay::Queue) {
       now = completion;
+    } else {
+      finishPublicationAt(now, completion);
     }
     manager.processHeartbeat(std::move(*queued));
-    const auto status = extractPublishedStatusEntry(*state_, "bob");
-    EXPECT_EQ(status.at("delivery").at("interval_ms"), 500);
-    EXPECT_EQ(state_->published_data_track_names.size(), retry ? 2U : 1U);
+    const auto report = extractPublishedStatusEnvelope(*state_, "bob");
+    const auto status = findStatusEntry(report, "topic", "/battery");
+    ASSERT_TRUE(status);
+    EXPECT_EQ(status->at("delivery").at("interval_ms"), 500);
+    EXPECT_EQ(state_->published_data_track_names.size(), delay == Delay::Queue ? 1U : 2U);
     state_->publish_data_track_handler = nullptr;
   }
 }
