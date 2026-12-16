@@ -14,7 +14,6 @@
 
 #pragma once
 
-#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -69,7 +68,10 @@ public:
   void waitForHandlers();
 
 private:
-  std::optional<std::string> runHandler(const std::function<std::optional<std::string>()> & handler);
+  using HandlerMethod = std::optional<std::string> (RpcRouter::*)(const livekit::RpcInvocationData &);
+
+  bool registerHandler(RoomConnection & connection, const char * method, HandlerMethod handler);
+  std::optional<std::string> runHandler(HandlerMethod handler, const livekit::RpcInvocationData & invocation);
 
   rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph_;
   // Registered callbacks must not depend on caller-owned config.

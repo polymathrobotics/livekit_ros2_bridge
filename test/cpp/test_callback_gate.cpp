@@ -169,41 +169,6 @@ TEST(CallbackGateTest, CloseAndWaitClosesAdmissionAndDrainsActiveCallbacks)
   EXPECT_TRUE(harness.worker_result_future.get());
 }
 
-TEST(CallbackGateTest, ExclusiveModeRejectsOverlappingCallbacks)
-{
-  CallbackGate gate(CallbackGate::Concurrency::Exclusive);
-  std::promise<void> entered;
-  auto entered_future = entered.get_future();
-  std::promise<void> release;
-  auto release_future = release.get_future().share();
-
-  std::thread worker([&gate, &entered, release_future]() {
-    EXPECT_TRUE(gate.run([&entered, release_future]() {
-      entered.set_value();
-      release_future.wait();
-    }));
-  });
-
-  const auto entered_status = entered_future.wait_for(std::chrono::seconds(2));
-  EXPECT_EQ(entered_status, std::future_status::ready);
-  if (entered_status != std::future_status::ready) {
-    release.set_value();
-    worker.join();
-    return;
-  }
-
-  bool overlapped = false;
-  EXPECT_FALSE(gate.run([&overlapped]() { overlapped = true; }));
-  EXPECT_FALSE(overlapped);
-
-  release.set_value();
-  worker.join();
-
-  bool ran_after_idle = false;
-  EXPECT_TRUE(gate.run([&ran_after_idle]() { ran_after_idle = true; }));
-  EXPECT_TRUE(ran_after_idle);
-}
-
 }  // namespace
 
 }  // namespace livekit_ros2_bridge

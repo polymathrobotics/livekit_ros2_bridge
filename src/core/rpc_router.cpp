@@ -179,44 +179,23 @@ bool RpcRouter::registerRpcs(RoomConnection & connection)
 
   // Registration is best-effort rather than transactional so one failure does
   // not hide other methods that can still be served on this connection.
-  all_registered = connection.registerRpc(
-                     protocol::kCallServiceMethod,
-                     [this](const livekit::RpcInvocationData & invocation) {
-                       return runHandler([this, &invocation]() { return callService(invocation); });
-                     }) &&
-                   all_registered;
-  all_registered = connection.registerRpc(
-                     protocol::kShowInterfaceMethod,
-                     [this](const livekit::RpcInvocationData & invocation) {
-                       return runHandler([this, &invocation]() { return showInterfaces(invocation); });
-                     }) &&
-                   all_registered;
-  all_registered = connection.registerRpc(
-                     protocol::kListServicesMethod,
-                     [this](const livekit::RpcInvocationData & invocation) {
-                       return runHandler([this, &invocation]() { return listServices(invocation); });
-                     }) &&
-                   all_registered;
-  all_registered = connection.registerRpc(
-                     protocol::kListTopicsMethod,
-                     [this](const livekit::RpcInvocationData & invocation) {
-                       return runHandler([this, &invocation]() { return listTopics(invocation); });
-                     }) &&
-                   all_registered;
-  all_registered = connection.registerRpc(
-                     protocol::kTopicEchoOnceMethod,
-                     [this](const livekit::RpcInvocationData & invocation) {
-                       return runHandler([this, &invocation]() { return requestEchoOnce(invocation); });
-                     }) &&
-                   all_registered;
-  all_registered = connection.registerRpc(
-                     protocol::kCapabilityMethod,
-                     [this](const livekit::RpcInvocationData & invocation) {
-                       return runHandler([this, &invocation]() { return capability(invocation); });
-                     }) &&
-                   all_registered;
+  all_registered = registerHandler(connection, protocol::kCallServiceMethod, &RpcRouter::callService) && all_registered;
+  all_registered =
+    registerHandler(connection, protocol::kShowInterfaceMethod, &RpcRouter::showInterfaces) && all_registered;
+  all_registered =
+    registerHandler(connection, protocol::kListServicesMethod, &RpcRouter::listServices) && all_registered;
+  all_registered = registerHandler(connection, protocol::kListTopicsMethod, &RpcRouter::listTopics) && all_registered;
+  all_registered =
+    registerHandler(connection, protocol::kTopicEchoOnceMethod, &RpcRouter::requestEchoOnce) && all_registered;
+  all_registered = registerHandler(connection, protocol::kCapabilityMethod, &RpcRouter::capability) && all_registered;
 
   return all_registered;
+}
+
+bool RpcRouter::registerHandler(RoomConnection & connection, const char * method, HandlerMethod handler)
+{
+  return connection.registerRpc(
+    method, [this, handler](const livekit::RpcInvocationData & invocation) { return runHandler(handler, invocation); });
 }
 
 void RpcRouter::unregisterRpcs() noexcept
@@ -244,10 +223,11 @@ void RpcRouter::waitForHandlers()
   handler_gate_.waitForIdle();
 }
 
-std::optional<std::string> RpcRouter::runHandler(const std::function<std::optional<std::string>()> & handler)
+std::optional<std::string> RpcRouter::runHandler(HandlerMethod handler, const livekit::RpcInvocationData & invocation)
 {
   std::optional<std::string> result;
-  const bool accepted = handler_gate_.run([&handler, &result]() { result = handler(); });
+  const bool accepted =
+    handler_gate_.run([this, handler, &invocation, &result]() { result = (this->*handler)(invocation); });
   if (!accepted) {
     throw livekit::RpcError(protocol::kInternalRpcCode, "Bridge is shutting down.");
   }

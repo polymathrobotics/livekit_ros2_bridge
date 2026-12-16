@@ -106,12 +106,16 @@ class ScopedExecutorThread
 public:
   explicit ScopedExecutorThread(rclcpp::executors::SingleThreadedExecutor & executor)
   : executor_(executor)
-  , thread_([this]() { executor_.spin(); })
+  , thread_([this]() {
+    while (!stop_requested_.load()) {
+      executor_.spin_some(std::chrono::milliseconds(5));
+    }
+  })
   {}
 
   ~ScopedExecutorThread()
   {
-    executor_.cancel();
+    stop_requested_.store(true);
     if (thread_.joinable()) {
       thread_.join();
     }
@@ -119,6 +123,7 @@ public:
 
 private:
   rclcpp::executors::SingleThreadedExecutor & executor_;
+  std::atomic<bool> stop_requested_{false};
   std::thread thread_;
 };
 

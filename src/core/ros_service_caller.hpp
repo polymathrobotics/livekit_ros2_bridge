@@ -53,8 +53,8 @@ public:
 
   void cancelForRequester(const std::string & requester);
 
-  // Closes waitable admission, fails inflight calls and clears clients, then
-  // detaches the waitable and waits for its active entry points.
+  // Rejects new calls, fails inflight calls and clears clients, then detaches
+  // the waitable and waits for its active entry points.
   void shutdown();
 
 private:

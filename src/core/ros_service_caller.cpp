@@ -51,7 +51,6 @@
 #include "ros_interfaces/message_type_support.hpp"
 #include "ros_interfaces/service_type_support.hpp"
 #include "rosidl_runtime_cpp/message_initialization.hpp"
-#include "utils/callback_gate.hpp"
 #include "utils/event_throttle.hpp"
 #include "utils/log_event.hpp"
 #include "utils/scope_exit.hpp"
@@ -310,7 +309,7 @@ struct RosServiceCaller::Impl
   InflightMap inflight_calls;
   std::unordered_map<std::string, int> inflight_counts;
   std::mutex state_mutex;
-  CallbackGate waitable_callback_gate{CallbackGate::Concurrency::Exclusive};
+  bool shutting_down = false;
   std::mutex waitable_lifecycle_mutex;
   EventThrottle late_response_throttle{kLogThrottle};
 };
@@ -779,7 +778,12 @@ std::future<RosServiceCaller::Response> RosServiceCaller::call(
 
   std::string interface_type;
 
-  if (impl_->waitable_callback_gate.isClosed()) {
+  bool shutting_down = false;
+  {
+    std::lock_guard<std::mutex> lock(impl_->state_mutex);
+    shutting_down = impl_->shutting_down;
+  }
+  if (shutting_down) {
     const std::runtime_error exc("Service caller is shut down.");
     logRejectedCall(request, requester, interface_type, "shutdown", exc, false);
     promise.set_exception(std::make_exception_ptr(exc));
@@ -806,7 +810,7 @@ std::future<RosServiceCaller::Response> RosServiceCaller::call(
     }
 
     std::lock_guard<std::mutex> lock(impl_->state_mutex);
-    if (impl_->waitable_callback_gate.isClosed()) {
+    if (impl_->shutting_down) {
       const std::runtime_error exc("Service caller is shut down.");
       logRejectedCall(request, requester, interface_type, "shutdown", exc, false);
       throw exc;
@@ -903,12 +907,11 @@ void RosServiceCaller::cancelForRequester(const std::string & requester)
 
 void RosServiceCaller::shutdown()
 {
-  // Close waitable admission, fail inflight calls and clear clients, then detach
-  // the waitable and wait for active waitable entry points.
-  (void)impl_->waitable_callback_gate.close();
-
+  // Rejects new calls, fails inflight calls and clears clients, then detaches
+  // the waitable and waits for active waitable entry points.
   {
     std::lock_guard<std::mutex> lock(impl_->state_mutex);
+    impl_->shutting_down = true;
     impl_->failMatchingCalls([](const Impl::InflightCall &) { return true; }, "Service caller shut down.", "shutdown");
     impl_->cached_clients.clear();
   }
@@ -958,19 +961,17 @@ void RosServiceCaller::Impl::releaseInflightSlot(const std::string & requester)
 
 void RosServiceCaller::Impl::executeWaitable()
 {
-  (void)waitable_callback_gate.run([this]() {
-    std::lock_guard<std::mutex> lock(state_mutex);
-    if (waitable_callback_gate.isClosed()) {
-      return;
-    }
+  std::lock_guard<std::mutex> lock(state_mutex);
+  if (shutting_down) {
+    return;
+  }
 
-    drainResponses();
-    const auto now = std::chrono::steady_clock::now();
-    failMatchingCalls(
-      [now](const InflightCall & call) { return now >= call.deadline; }, "Service call timed out.", "timeout", true);
+  drainResponses();
+  const auto now = std::chrono::steady_clock::now();
+  failMatchingCalls(
+    [now](const InflightCall & call) { return now >= call.deadline; }, "Service call timed out.", "timeout", true);
 
-    syncWaitableLocked(false);
-  });
+  syncWaitableLocked(false);
 }
 
 void RosServiceCaller::Impl::syncWaitableLocked(bool wake)

@@ -25,23 +25,14 @@ namespace livekit_ros2_bridge
 class CallbackGate final
 {
 public:
-  enum class Concurrency
-  {
-    Concurrent,
-    Exclusive,
-  };
-
-  explicit CallbackGate(Concurrency concurrency = Concurrency::Concurrent)
-  : concurrency_(concurrency)
-  {}
+  CallbackGate() = default;
 
   CallbackGate(const CallbackGate &) = delete;
   CallbackGate & operator=(const CallbackGate &) = delete;
   CallbackGate(CallbackGate &&) = delete;
   CallbackGate & operator=(CallbackGate &&) = delete;
 
-  // Runs fn only while the gate is open. Returns false when close has started
-  // or when exclusive mode already has active work.
+  // Runs fn only while the gate is open. Returns false when close has started.
   template <typename Fn>
   bool run(Fn && fn)
   {
@@ -101,9 +92,6 @@ private:
     if (closed_) {
       return false;
     }
-    if (concurrency_ == Concurrency::Exclusive && active_ != 0U) {
-      return false;
-    }
 
     ++active_;
     return true;
@@ -119,7 +107,6 @@ private:
     idle_.notify_all();
   }
 
-  const Concurrency concurrency_;
   mutable std::mutex mutex_;
   std::condition_variable idle_;
   bool closed_ = false;
