@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <future>
 #include <memory>
 #include <optional>
@@ -67,6 +68,58 @@ std::string nextNodeName(const std::string & prefix)
   static std::atomic<size_t> next_suffix{0};
   return prefix + "_" + std::to_string(next_suffix.fetch_add(1));
 }
+
+// Runs a task on a detached thread so shared state keeps it alive if the test abandons it
+// after a timeout instead of joining.
+class DetachedTask
+{
+public:
+  template <typename TaskT>
+  explicit DetachedTask(TaskT task)
+  : completion_promise_(std::make_shared<std::promise<void>>())
+  , completion_future_(completion_promise_->get_future())
+  {
+    auto promise = completion_promise_;
+    std::thread([task = std::move(task), promise]() mutable {
+      try {
+        task();
+      } catch (...) {
+        promise->set_exception(std::current_exception());
+        return;
+      }
+      promise->set_value();
+    }).detach();
+  }
+
+  // Waits for bounded completion instead of joining, so a regression fails the test.
+  bool finishesWithin(std::chrono::milliseconds timeout)
+  {
+    if (completed_) {
+      return true;
+    }
+    if (completion_future_.wait_for(timeout) != std::future_status::ready) {
+      return false;
+    }
+    try {
+      completion_future_.get();
+    } catch (...) {
+      failure_ = std::current_exception();
+    }
+    completed_ = true;
+    return true;
+  }
+
+  std::exception_ptr failure() const
+  {
+    return failure_;
+  }
+
+private:
+  std::shared_ptr<std::promise<void>> completion_promise_;
+  std::future<void> completion_future_;
+  std::exception_ptr failure_;
+  bool completed_ = false;
+};
 
 const std::vector<std::string> & expectedRpcMethods()
 {
@@ -755,68 +808,84 @@ TEST_F(RuntimeTest, ShutdownWaitsForRunningPublishTrackBeforeClearingSubscriptio
   auto options = makeStaticTokenOptions();
   options.append_parameter_override("access.rules.subscribe.allow", std::vector<std::string>{"/battery"});
 
-  std::promise<void> publish_started_promise;
-  auto publish_started = publish_started_promise.get_future();
-  std::promise<void> release_publish_promise;
-  auto release_publish = release_publish_promise.get_future().share();
-  std::atomic<bool> publish_started_once{false};
-  auto harness = makeRuntimeHarness(
-    options, [&publish_started_promise, &release_publish, &publish_started_once](FakeRoomConnection & room_connection) {
+  auto publish_started_promise = std::make_shared<std::promise<void>>();
+  auto publish_started = publish_started_promise->get_future();
+  auto release_publish_promise = std::make_shared<std::promise<void>>();
+  auto release_publish = release_publish_promise->get_future().share();
+  auto publish_started_once = std::make_shared<std::atomic<bool>>(false);
+  auto harness = std::make_shared<RuntimeHarness>(makeRuntimeHarness(
+    options, [publish_started_promise, release_publish, publish_started_once](FakeRoomConnection & room_connection) {
       room_connection.state->publish_data_track_handler =
-        [&publish_started_promise, &release_publish, &publish_started_once, &room_connection](const std::string &) {
-          if (!publish_started_once.exchange(true)) {
-            publish_started_promise.set_value();
+        [publish_started_promise, release_publish, publish_started_once, &room_connection](const std::string &) {
+          if (!publish_started_once->exchange(true)) {
+            publish_started_promise->set_value();
           }
           release_publish.wait();
           return room_connection.makeSyntheticDataTrack();
         };
-    });
+    }));
 
   auto observer = std::make_shared<rclcpp::Node>(nextNodeName("shutdown_publish_track_observer"));
   auto publisher = observer->create_publisher<sensor_msgs::msg::BatteryState>("/battery", rclcpp::QoS(10));
   (void)publisher;
 
-  rclcpp::executors::SingleThreadedExecutor executor;
-  executor.add_node(harness.node);
-  executor.add_node(observer);
-  ASSERT_TRUE(waitForTopicType(executor, harness.node, "/battery", "sensor_msgs/msg/BatteryState"));
+  auto executor = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
+  executor->add_node(harness->node);
+  executor->add_node(observer);
+  ASSERT_TRUE(waitForTopicType(*executor, harness->node, "/battery", "sensor_msgs/msg/BatteryState"));
 
-  std::thread executor_thread([&executor]() { executor.spin(); });
+  DetachedTask executor_task([executor, harness, observer]() {
+    (void)harness;
+    (void)observer;
+    executor->spin();
+  });
 
   const std::string heartbeat =
     R"({"subscriptions":[{"kind":"topic","name":"/battery","delivery_preferences":{"interval_ms":125}}]})";
-  std::thread heartbeat_thread([&harness, &heartbeat]() {
-    harness.fake_room_connection->emitUserPacket(heartbeat, protocol::kHeartbeatTopic, "participant-1");
+  DetachedTask heartbeat_task([harness, heartbeat]() {
+    harness->fake_room_connection->emitUserPacket(heartbeat, protocol::kHeartbeatTopic, "participant-1");
   });
 
-  const bool publish_started_ready = publish_started.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
-  EXPECT_TRUE(publish_started_ready);
-  if (!publish_started_ready) {
-    release_publish_promise.set_value();
-    heartbeat_thread.join();
-    executor.cancel();
-    executor_thread.join();
-    return;
-  }
+  bool publish_released = false;
+  auto release_publish_callback = [&]() {
+    if (publish_released) {
+      return;
+    }
+    publish_released = true;
+    release_publish_promise->set_value();
+  };
+  bool cleaned_up = false;
+  bool heartbeat_finished = false;
+  bool executor_finished = false;
+  auto cleanup = [&]() {
+    if (cleaned_up) {
+      return;
+    }
+    cleaned_up = true;
+    release_publish_callback();
+    heartbeat_finished = heartbeat_task.finishesWithin(std::chrono::seconds(2));
+    executor->cancel();
+    executor_finished = executor_task.finishesWithin(std::chrono::seconds(2));
+  };
+  const ScopeExit cleanup_guard(cleanup);
 
-  std::promise<void> destroy_finished_promise;
-  auto destroy_finished = destroy_finished_promise.get_future();
-  std::thread destroy_thread([&harness, &destroy_finished_promise]() {
-    harness.runtime.reset();
-    destroy_finished_promise.set_value();
-  });
+  ASSERT_TRUE(publish_started.wait_for(std::chrono::seconds(1)) == std::future_status::ready)
+    << "Publish track callback did not start.";
 
-  EXPECT_EQ(destroy_finished.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout);
+  DetachedTask destroy_task([harness]() { harness->runtime.reset(); });
+  EXPECT_FALSE(destroy_task.finishesWithin(std::chrono::milliseconds(100)))
+    << "Runtime destruction returned while publish track was still running.";
 
-  release_publish_promise.set_value();
+  release_publish_callback();
 
-  EXPECT_EQ(destroy_finished.wait_for(std::chrono::seconds(1)), std::future_status::ready);
-  destroy_thread.join();
-  heartbeat_thread.join();
-  executor.cancel();
-  executor_thread.join();
+  EXPECT_TRUE(destroy_task.finishesWithin(std::chrono::seconds(1)))
+    << "Runtime destruction did not finish after releasing publish track.";
+  EXPECT_TRUE(heartbeat_task.finishesWithin(std::chrono::seconds(1))) << "Heartbeat callback did not finish.";
 
-  EXPECT_EQ(harness.state->published_data_track_names.size(), 1U);
+  cleanup();
+  EXPECT_TRUE(heartbeat_finished) << "Heartbeat task did not finish within timeout.";
+  EXPECT_TRUE(executor_finished) << "Executor task did not finish within timeout.";
+  EXPECT_EQ(harness->state->published_data_track_names.size(), 1U);
 }
 
 TEST_F(RuntimeTest, DestructionUnblocksInflightRpcServiceCall)
@@ -864,75 +933,84 @@ TEST_F(RuntimeTest, DestructionUnblocksInflightRpcServiceCall)
   invocation.request_id = "shutdown-blocked-call";
   invocation.response_timeout_sec = 0.0;
 
-  rclcpp::executors::SingleThreadedExecutor executor;
-  executor.add_node(harness->node);
-  executor.add_node(server_node);
+  auto executor = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
+  executor->add_node(harness->node);
+  executor->add_node(server_node);
   ASSERT_TRUE(
-    spinUntil(executor, [&]() { return harness->node->get_service_names_and_types().count(service_name) > 0U; }));
+    spinUntil(*executor, [&]() { return harness->node->get_service_names_and_types().count(service_name) > 0U; }));
 
-  std::promise<std::optional<std::string>> response_promise;
-  auto response_future = response_promise.get_future();
-  std::promise<void> destroy_finished_promise;
-  auto destroy_finished = destroy_finished_promise.get_future();
-  std::thread executor_thread;
-  std::thread handler_thread;
-  std::thread destroy_thread;
-  bool server_released = false;
+  auto response_promise = std::make_shared<std::promise<std::optional<std::string>>>();
+  auto response_future = response_promise->get_future();
 
-  const auto cleanup = [&]() {
-    if (!server_released) {
-      server_released = true;
-      release_server_promise->set_value();
+  DetachedTask executor_task([executor, harness, server_node]() {
+    (void)harness;
+    (void)server_node;
+    executor->spin();
+  });
+  DetachedTask handler_task([harness, call_service, invocation, response_promise]() {
+    (void)harness;
+    try {
+      response_promise->set_value(call_service(invocation));
+    } catch (...) {
+      response_promise->set_exception(std::current_exception());
     }
-    if (destroy_thread.joinable()) {
-      destroy_thread.join();
-    } else if (harness->runtime != nullptr) {
+  });
+
+  bool server_released = false;
+  auto release_server_callback = [&]() {
+    if (server_released) {
+      return;
+    }
+    server_released = true;
+    release_server_promise->set_value();
+  };
+  bool destroy_started = false;
+  bool cleaned_up = false;
+  bool cleanup_handler_finished = false;
+  bool cleanup_executor_finished = false;
+  auto cleanup = [&]() {
+    if (cleaned_up) {
+      return;
+    }
+    cleaned_up = true;
+    release_server_callback();
+    cleanup_handler_finished = handler_task.finishesWithin(std::chrono::seconds(2));
+    if (!destroy_started && cleanup_handler_finished) {
       harness->runtime.reset();
     }
-    if (handler_thread.joinable()) {
-      handler_thread.join();
-    }
-    executor.cancel();
-    if (executor_thread.joinable()) {
-      executor_thread.join();
-    }
+    executor->cancel();
+    cleanup_executor_finished = executor_task.finishesWithin(std::chrono::seconds(2));
   };
   const ScopeExit cleanup_guard(cleanup);
 
-  executor_thread = std::thread([&executor]() { executor.spin(); });
-  handler_thread = std::thread([call_service, invocation, &response_promise]() {
-    try {
-      response_promise.set_value(call_service(invocation));
-    } catch (...) {
-      response_promise.set_exception(std::current_exception());
-    }
-  });
+  ASSERT_EQ(request_received.wait_for(std::chrono::seconds(2)), std::future_status::ready)
+    << "ROS service request was not received.";
+  EXPECT_EQ(response_future.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout)
+    << "RPC handler returned before runtime destruction.";
 
-  EXPECT_TRUE(request_received.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
-  EXPECT_EQ(response_future.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout);
+  destroy_started = true;
+  const bool destroy_finished =
+    test_support::finishesWithin(std::chrono::seconds(1), [harness]() { harness->runtime.reset(); });
+  ASSERT_TRUE(destroy_finished) << "Runtime destruction did not finish within timeout.";
 
-  destroy_thread = std::thread([&harness, &destroy_finished_promise]() {
-    harness->runtime.reset();
-    destroy_finished_promise.set_value();
-  });
+  ASSERT_EQ(response_future.wait_for(std::chrono::seconds(1)), std::future_status::ready)
+    << "RPC handler did not return after runtime destruction.";
 
-  EXPECT_EQ(destroy_finished.wait_for(std::chrono::seconds(1)), std::future_status::ready);
-
-  const auto response_status = response_future.wait_for(std::chrono::seconds(1));
-  EXPECT_EQ(response_status, std::future_status::ready);
-  if (response_status == std::future_status::ready) {
-    try {
-      (void)response_future.get();
-      ADD_FAILURE() << "Expected livekit::RpcError";
-    } catch (const livekit::RpcError & exc) {
-      EXPECT_EQ(exc.code(), protocol::kInternalRpcCode);
-      EXPECT_EQ(exc.message(), "Service caller shut down.");
-    } catch (const std::exception & exc) {
-      ADD_FAILURE() << "Unexpected exception: " << exc.what();
-    }
+  try {
+    (void)response_future.get();
+    ADD_FAILURE() << "Expected livekit::RpcError";
+  } catch (const livekit::RpcError & exc) {
+    EXPECT_EQ(exc.code(), protocol::kInternalRpcCode);
+    EXPECT_EQ(exc.message(), "Service caller shut down.");
+  } catch (const std::exception & exc) {
+    ADD_FAILURE() << "Unexpected exception: " << exc.what();
   }
 
+  EXPECT_TRUE(handler_task.finishesWithin(std::chrono::seconds(1))) << "RPC handler task did not finish.";
+
   cleanup();
+  EXPECT_TRUE(cleanup_handler_finished) << "RPC handler task did not finish during cleanup.";
+  EXPECT_TRUE(cleanup_executor_finished) << "Executor task did not finish within timeout.";
 }
 
 TEST_F(RuntimeTest, CapabilityAdvertisesAudioOutputOnlyWithSinkConfigured)
