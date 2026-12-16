@@ -81,12 +81,15 @@ constexpr auto kHangTimeout = std::chrono::seconds(10);
 // The interval the stream throttles its restart warnings to.
 constexpr auto kLogThrottle = std::chrono::seconds(5);
 
-// Expects `event` logged at least once, first with count=1, and at most once per throttle
-// interval since `started_at`; bounding by the elapsed time keeps this right on a slow run.
+// Expects `event` for `stream_key` logged at least once, first with count=1, and at most once per
+// throttle interval since `started_at`; bounding by the elapsed time keeps this right on a slow run.
 void expectThrottledEvent(
-  const test_support::ScopedLogCapture & logs, const char * event, std::chrono::steady_clock::time_point started_at)
+  const test_support::ScopedLogCapture & logs,
+  const char * event,
+  const char * stream_key,
+  std::chrono::steady_clock::time_point started_at)
 {
-  const std::vector<std::string> counts = logs.fieldValues({event}, "count");
+  const std::vector<std::string> counts = logs.fieldValues({event, stream_key}, "count");
   const auto elapsed =
     std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started_at);
   const std::size_t max_lines = 1U + static_cast<std::size_t>(elapsed / kLogThrottle);
@@ -221,20 +224,6 @@ TEST_F(AudioStreamTest, PipelineContainsNonStandardCallbackExceptions)
   EXPECT_NE(failure_reason, "eos");
 }
 
-TEST_F(AudioStreamTest, OtherAudioLifecycleIsIdempotent)
-{
-  StreamSpec spec = makeOtherSpec();
-  spec.input = OtherInput{"test", "audiotestsrc is-live=true wave=sine", ""};
-
-  FakeRoomConnection connection;
-  TrackPublisher publisher(connection, spec);
-  GStreamerStream stream(spec, publisher);
-
-  stream.start();
-  stream.close();
-  stream.close();
-}
-
 // Owns an other-source stream and what it borrows, so a call that never returns can keep
 // all of it alive on its abandoned thread.
 struct OtherStreamHarness
@@ -248,6 +237,21 @@ struct OtherStreamHarness
   TrackPublisher track_publisher;
   GStreamerStream stream;
 };
+
+TEST_F(AudioStreamTest, OtherAudioLifecycleIsIdempotent)
+{
+  StreamSpec spec = makeOtherSpec();
+  spec.input = OtherInput{"test", "audiotestsrc is-live=true wave=sine", ""};
+  const auto harness = std::make_shared<OtherStreamHarness>(spec);
+
+  const auto start_and_close_twice = [harness]() {
+    EXPECT_NO_THROW(harness->stream.start());
+    EXPECT_NO_THROW(harness->stream.close());
+    EXPECT_NO_THROW(harness->stream.close());
+  };
+
+  EXPECT_TRUE(test_support::finishesWithin(kHangTimeout, start_and_close_twice)) << "the lifecycle did not finish.";
+}
 
 // A source that fails while the state change runs (missing file) is delivered
 // through the sync bus handler on the calling thread. The failure path must not
@@ -308,8 +312,8 @@ TEST_F(AudioStreamTest, SourceThatStaysBrokenKeepsBeingRestarted)
   EXPECT_TRUE(retried_failed_restart) << "start attempts: " << attempts();
   // Three EOS failures and at least two failed restarts, logged as one line each unless
   // the run took longer than a throttle interval.
-  expectThrottledEvent(logs, "audio_stream_pipeline_recovery_scheduled", started_at);
-  expectThrottledEvent(logs, "audio_stream_restart_failed", started_at);
+  expectThrottledEvent(logs, "audio_stream_pipeline_recovery_scheduled", "stream_key=other_audio:test", started_at);
+  expectThrottledEvent(logs, "audio_stream_restart_failed", "stream_key=other_audio:test", started_at);
 }
 
 // A failure that arrives while a restart's start() runs, without making it throw,
@@ -520,7 +524,8 @@ TEST_F(StuckAudioSdkTest, AFailingCaptureDoesNotRestartThePipeline)
   const std::size_t attempts_before = ControlledStartElement::startAttempts();
 
   startPublisher(std::string(kSineSource) + " ! audio/x-raw,rate=48000 ! lkroscontrolledstart");
-  constexpr int kFailedCaptures = 3;
+  // Far longer than the stream's restart delay, so a restart caused by a failed capture would show.
+  constexpr int kFailedCaptures = 30;
   ASSERT_TRUE(test_support::waitUntil([&]() { return failed_captures->load() >= kFailedCaptures; }, kHangTimeout))
     << "captures seen: " << failed_captures->load();
 

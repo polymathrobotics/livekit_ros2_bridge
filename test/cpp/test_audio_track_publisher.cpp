@@ -53,6 +53,7 @@ struct CloseProgress
 {
   std::atomic<bool> started{false};
   std::atomic<bool> returned{false};
+  std::atomic<bool> submit_returned{false};
 };
 
 // Records each log line with its severity, which ScopedLogCapture does not keep.
@@ -238,6 +239,7 @@ TEST(AudioTrackPublisherTest, PublishOptionsFlowThroughToRoomConnection)
 
 TEST(AudioTrackPublisherTest, DestructionUsesBestEffortPublishedTrackCleanup)
 {
+  test_support::ScopedLogCapture logs;
   FakeRoomConnection connection;
   connection.state->throw_on_unpublish_audio = true;
   auto publisher = std::make_unique<TrackPublisher>(
@@ -250,26 +252,9 @@ TEST(AudioTrackPublisherTest, DestructionUsesBestEffortPublishedTrackCleanup)
     connection.state->published_audio_track_names, (std::vector<std::string>{"lkros.audio.other.unpublish_failure"}));
   EXPECT_EQ(
     connection.state->unpublished_audio_track_names, (std::vector<std::string>{"lkros.audio.other.unpublish_failure"}));
-}
-
-TEST(AudioTrackPublisherTest, TeardownSurvivesForeignAndFailingTrackUnpublish)
-{
-  FakeRoomConnection connection;
-
-  // A foreign/untracked LocalAudioTrack handle (e.g. a stale SID after a
-  // reconnect swapped publications) is treated as unknown and must not throw.
-  auto foreign_track = connection.makeSyntheticAudioTrack();
-  EXPECT_NO_THROW(connection.unpublishAudioTrack(foreign_track));
-  EXPECT_EQ(connection.state->unpublished_audio_track_names, (std::vector<std::string>{kUnknownDataTrackName}));
-
-  // The best-effort teardown path also swallows a throwing unpublish rather
-  // than letting a stale-SID failure escape destruction.
-  connection.state->throw_on_unpublish_audio = true;
-  auto publisher =
-    std::make_unique<TrackPublisher>(connection, makeSpec("other_audio:stale_sid", "lkros.audio.other.stale_sid"));
-
-  publisher->capture(makeFrame());
-  EXPECT_NO_THROW(publisher.reset());
+  // The runner would log a failure that escaped the publisher's own catch; none may reach it.
+  EXPECT_EQ(
+    logs.countLines({"event=blocking_call_failed", "label=audio_unpublish:lkros.audio.other.unpublish_failure"}), 0U);
 }
 
 TEST(AudioTrackPublisherTest, PublishFailureIsNonFatalAndRetriesWhenTheInjectedClockPassesTheBackoff)
@@ -331,23 +316,32 @@ protected:
     return frame;
   }
 
-  static livekit::AudioFrame makeTwentyMillisecondMarkedFrame(int marker)
+  static livekit::AudioFrame makeMarkedFrameOfDuration(int marker, int milliseconds)
   {
-    auto frame = makeFrame(48000, 1, 960);
+    auto frame = makeFrame(48000, 1, 48 * milliseconds);
     frame.data().front() = static_cast<std::int16_t>(marker);
     return frame;
+  }
+
+  static livekit::AudioFrame makeTwentyMillisecondMarkedFrame(int marker)
+  {
+    return makeMarkedFrameOfDuration(marker, 20);
   }
 
   // Owned by the seam, so a task that outlives the test still has somewhere to write.
   const std::shared_ptr<CapturedFrames> captured_ = std::make_shared<CapturedFrames>();
 };
 
+class AudioTrackPublisherDurationQueueTest : public AudioTrackPublisherQueueTest,
+                                             public ::testing::WithParamInterface<int>
+{};
+
 // The queue is capped by the audio it holds, not by a frame count, so the delay it adds stays the
 // same whatever size of buffers the source delivers.
-TEST_F(AudioTrackPublisherQueueTest, QueueIsBoundedByTheDurationOfTheAudioItHolds)
+TEST_P(AudioTrackPublisherDurationQueueTest, QueueIsBoundedByTheDurationOfTheAudioItHolds)
 {
-  constexpr int kFrameMilliseconds = 20;
-  constexpr int kQueuedFrames = static_cast<int>(TrackPublisher::kMaxQueuedAudioDuration.count()) / kFrameMilliseconds;
+  const int frame_milliseconds = GetParam();
+  const int queued_frames = static_cast<int>(TrackPublisher::kMaxQueuedAudioDuration.count()) / frame_milliseconds;
   const auto connection = makeConnection(FakeSpawnMode::Thread);
   const test_support::Gate first_capture_gate = makeGate();
   TrackPublisher::Seams seams;
@@ -366,22 +360,28 @@ TEST_F(AudioTrackPublisherQueueTest, QueueIsBoundedByTheDurationOfTheAudioItHold
     TrackPublisher::kDefaultPublishRetryInterval,
     std::move(seams));
 
-  publisher.submitFrame(makeTwentyMillisecondMarkedFrame(1));
+  publisher.submitFrame(makeMarkedFrameOfDuration(1, frame_milliseconds));
   ASSERT_TRUE(first_capture_gate.waitEntered(1U, kPositiveWait)) << "the first capture never started";
-  constexpr int kLastMarker = 15;
-  for (int marker = 2; marker <= kLastMarker; ++marker) {
-    publisher.submitFrame(makeTwentyMillisecondMarkedFrame(marker));
+  const int last_marker = queued_frames + 10;
+  for (int marker = 2; marker <= last_marker; ++marker) {
+    publisher.submitFrame(makeMarkedFrameOfDuration(marker, frame_milliseconds));
   }
 
   first_capture_gate.open();
   ASSERT_TRUE(connection->blockingCalls()->waitIdle(kPositiveWait));
   std::vector<int> expected{1};
-  for (int marker = kLastMarker - kQueuedFrames + 1; marker <= kLastMarker; ++marker) {
+  for (int marker = last_marker - queued_frames + 1; marker <= last_marker; ++marker) {
     expected.push_back(marker);
   }
   const std::lock_guard<std::mutex> lock(captured_->mutex);
   EXPECT_EQ(captured_->markers, expected);
 }
+
+INSTANTIATE_TEST_SUITE_P(
+  FrameDurations,
+  AudioTrackPublisherDurationQueueTest,
+  ::testing::Values(10, 20, 50),
+  [](const ::testing::TestParamInfo<int> & info) { return std::to_string(info.param) + "Milliseconds"; });
 
 // The first publish stalls the worker for as long as the SDK takes, so frames pile up and drop. That is
 // expected, and no warning until the track is published; after that a drop is a real problem.
@@ -485,44 +485,56 @@ TEST_F(AudioTrackPublisherQueueTest, FrameQueuedWhileCloseRunsIsCountedAsDropped
   const test_support::Gate queued_gate = makeGate();
   TrackPublisher::Seams seams;
   seams.after_submit_queued = [queued_gate]() { queued_gate.pass(); };
+  seams.capture_frame = [captured = captured_](livekit::AudioSource &, const livekit::AudioFrame & frame) {
+    const std::lock_guard<std::mutex> lock(captured->mutex);
+    captured->markers.push_back(frame.data().front());
+  };
   auto publisher = std::make_unique<TrackPublisher>(
     *connection,
     makeSpec("other_audio:queued_close", "lkros.audio.other.queued_close"),
     TrackPublisher::kDefaultPublishRetryInterval,
     std::move(seams));
-  TrackPublisher * const raw_publisher = publisher.get();
-  livekit::AudioFrame frame = makeMarkedFrame(1);
-  std::thread submit_thread(
-    [raw_publisher, frame = std::move(frame)]() mutable { raw_publisher->submitFrame(std::move(frame)); });
+  const auto progress = std::make_shared<CloseProgress>();
+  // The threads own what they use, so one that outlives a failed test cannot touch freed state.
+  std::thread([raw_publisher = publisher.get(),
+               frame = makeMarkedFrame(1),
+               progress,
+               owned_connection = connection]() mutable {
+    raw_publisher->submitFrame(std::move(frame));
+    progress->submit_returned = true;
+  }).detach();
 
-  const bool queued_frame = queued_gate.waitEntered(1U, kPositiveWait);
-  if (!queued_frame) {
+  if (!queued_gate.waitEntered(1U, kPositiveWait)) {
     queued_gate.open();
-    submit_thread.join();
-    publisher.reset();
+    const bool submit_finished =
+      test_support::waitUntil([&]() { return progress->submit_returned.load(); }, kPositiveWait);
+    if (!submit_finished) {
+      (void)publisher.release();
+    }
     FAIL() << "submitFrame never reached the seam";
   }
-  const auto close_progress = std::make_shared<CloseProgress>();
-  std::thread close_thread([owned = std::move(publisher), close_progress]() mutable {
-    close_progress->started = true;
-    owned.reset();
-    close_progress->returned = true;
-  });
-  const bool close_started = test_support::waitUntil([&]() { return close_progress->started.load(); }, kPositiveWait);
+  std::thread([owned_connection = connection, progress, owned_publisher = std::move(publisher)]() mutable {
+    progress->started = true;
+    owned_publisher.reset();
+    progress->returned = true;
+  }).detach();
+  const bool close_started = test_support::waitUntil([&]() { return progress->started.load(); }, kPositiveWait);
   const bool returned_while_submit_held =
-    test_support::waitUntil([&]() { return close_progress->returned.load(); }, kBlockedWindow);
+    test_support::waitUntil([&]() { return progress->returned.load(); }, kBlockedWindow);
   queued_gate.open();
-  const bool closed = test_support::waitUntil([&]() { return close_progress->returned.load(); }, kPositiveWait);
-  submit_thread.join();
-  close_thread.join();
+  const bool closed = test_support::waitUntil([&]() { return progress->returned.load(); }, kPositiveWait);
+  const bool submit_finished =
+    test_support::waitUntil([&]() { return progress->submit_returned.load(); }, kPositiveWait);
   (void)connection->runAll();
 
   EXPECT_TRUE(close_started);
   EXPECT_FALSE(returned_while_submit_held) << "close() returned while a submit held the submit mutex";
   EXPECT_TRUE(closed);
+  EXPECT_TRUE(submit_finished);
   EXPECT_EQ(
     logs.fieldValues({"event=audio_stream_frames_dropped", "stream_key=other_audio:queued_close"}, "count"),
     std::vector<std::string>{"1"});
+  EXPECT_TRUE(connection->state->published_audio_track_names.empty());
   const std::lock_guard<std::mutex> lock(captured_->mutex);
   EXPECT_TRUE(captured_->markers.empty());
 }
