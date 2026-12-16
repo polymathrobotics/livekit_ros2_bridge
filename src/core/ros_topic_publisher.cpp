@@ -74,7 +74,7 @@ RosTopicPublisher::RosTopicPublisher(
   rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
   AccessPolicy policy,
   std::size_t max_topics,
-  std::function<void()> before_publish_hook,
+  BeforePublishHook before_publish_hook,
   std::function<Clock::time_point()> now)
 : topics_(std::move(topics))
 , graph_(std::move(graph))
@@ -257,7 +257,7 @@ void RosTopicPublisher::publish(const std::string & requester_identity, const Ro
     }
 
     if (before_publish_hook_) {
-      before_publish_hook_();
+      before_publish_hook_(publisher);
     }
     publisher->publish(request.message);
     if (!was_cached) {

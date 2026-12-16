@@ -42,6 +42,7 @@ class RosTopicPublisher final
 {
 public:
   using Clock = std::chrono::steady_clock;
+  using BeforePublishHook = std::function<void(const std::shared_ptr<rclcpp::GenericPublisher> &)>;
 
   RosTopicPublisher(
     rclcpp::node_interfaces::NodeTopicsInterface::SharedPtr topics,
@@ -52,7 +53,7 @@ public:
     rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
     AccessPolicy policy,
     std::size_t max_topics,
-    std::function<void()> before_publish_hook = {},
+    BeforePublishHook before_publish_hook = {},
     std::function<Clock::time_point()> now = Clock::now);
   ~RosTopicPublisher();
 
@@ -104,7 +105,7 @@ private:
   std::mutex publish_mutex_;
   std::unordered_map<std::string, Entry> publishers_;
   // Optional test hook invoked under the mutex before each publish.
-  std::function<void()> before_publish_hook_;
+  BeforePublishHook before_publish_hook_;
 
   // One throttle per rejection site, so a repeated reason is counted on its own and never hides another.
   EventThrottle queue_full_throttle_{kLogThrottle};
