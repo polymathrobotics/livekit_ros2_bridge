@@ -356,34 +356,6 @@ TEST(TopicPublisherTest, PublishesMessagesToRequestedTopic)
   EXPECT_NEAR(received_message->percentage, 0.75F, 1e-6F);
 }
 
-TEST(TopicPublisherTest, PayloadParsesAndPublishesMessageToRequestedTopic)
-{
-  RosTopicPublisherHarness harness;
-  const std::string topic = "/battery/payload_cmd";
-
-  std::optional<sensor_msgs::msg::BatteryState> received_message;
-  [[maybe_unused]] const auto subscription = harness.observerNode().create_subscription<sensor_msgs::msg::BatteryState>(
-    topic, rclcpp::QoS(10), [&received_message](const sensor_msgs::msg::BatteryState & message) {
-      received_message = message;
-    });
-
-  auto publisher = harness.makePublisher(makeAccessPolicy({topic}));
-  ASSERT_TRUE(harness.waitForTopicType<sensor_msgs::msg::BatteryState>(topic));
-  sensor_msgs::msg::BatteryState message;
-  message.voltage = 48.5F;
-  message.percentage = 0.75F;
-
-  const std::vector<std::uint8_t> payload = makePayload(topic, message);
-  publisher.handlePayload("alice", payload);
-  ASSERT_TRUE(harness.waitForPublisherSubscriberMatch(topic));
-  received_message.reset();
-  publisher.handlePayload("alice", payload);
-
-  ASSERT_TRUE(harness.spinUntil([&]() { return received_message.has_value(); }));
-  EXPECT_NEAR(received_message->voltage, 48.5F, 1e-6F);
-  EXPECT_NEAR(received_message->percentage, 0.75F, 1e-6F);
-}
-
 TEST(TopicPublisherTest, PayloadResolvesTopicWithPublisherNodeContext)
 {
   RosTopicPublisherHarness harness;
@@ -424,10 +396,12 @@ TEST(TopicPublisherTest, InvalidPayloadIsDroppedWithoutPublishing)
       received_message = message;
     });
 
+  test_support::ScopedLogCapture logs;
   auto publisher = harness.makePublisher(makeAccessPolicy({topic}));
-
   EXPECT_NO_THROW(publisher.handlePayload("alice", payloadBytes("{")));
 
+  ASSERT_TRUE(harness.spinUntil(
+    [&]() { return logs.countLines({"livekit_packet_rejected", "reason=invalid_publish_request"}) == 1U; }));
   expectTopicNotPublished(harness, topic, received_message);
 }
 
@@ -442,11 +416,13 @@ TEST(TopicPublisherTest, PayloadWithoutRequesterIdentityIsDropped)
       received_message = message;
     });
 
+  ASSERT_TRUE(harness.waitForTopicType<sensor_msgs::msg::BatteryState>(topic));
+  test_support::ScopedLogCapture logs;
   auto publisher = harness.makePublisher(makeAccessPolicy({topic}));
-  sensor_msgs::msg::BatteryState message;
+  publisher.handlePayload("", makePayload(topic, sensor_msgs::msg::BatteryState{}));
 
-  publisher.handlePayload("", makePayload(topic, message));
-
+  ASSERT_TRUE(harness.spinUntil(
+    [&]() { return logs.countLines({"livekit_packet_rejected", "reason=missing_requester_identity"}) == 1U; }));
   expectTopicNotPublished(harness, topic, received_message);
 }
 
@@ -768,12 +744,14 @@ TEST(TopicPublisherTest, FullQueueDropsNewPacketsAndDoesNotReplayStaleCommands)
 
   now.store(start + std::chrono::seconds(1));
   state.pause_hook.release();
-  ASSERT_TRUE(state.harness.spinUntil(
-    [&]() { return logs.countLines({"livekit_packet_dropped", "reason=publish_queue_expired"}) == 1U; }));
+  ASSERT_TRUE(state.harness.spinUntil([&]() { return state.received_voltages.size() >= 2U; }));
   message.voltage = 51.5F;
   state.publisher.handlePayload("alice", makePayload(topic, message));
   ASSERT_TRUE(state.harness.spinUntil([&]() { return state.received_voltages.size() >= 3U; }));
   EXPECT_EQ(state.received_voltages, (std::vector<float>{48.5F, 50.5F, 51.5F}));
+  EXPECT_EQ(
+    logs.fieldValues({"livekit_packet_dropped", "reason=publish_queue_expired"}, "requester_identity"),
+    std::vector<std::string>{"waiting"});
 }
 
 TEST(TopicPublisherTest, ShutdownDiscardsPendingPacketsAndWaitsForTheActivePublish)

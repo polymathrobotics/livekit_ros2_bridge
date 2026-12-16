@@ -87,6 +87,10 @@ TEST(AudioTrackPublisherTest, ExpiryDuringPublishDropsTheFirstAndSubsequentFrame
 
   EXPECT_EQ(connection.state->published_audio_track_names.size(), 1U);
   EXPECT_EQ(logs.countLines({"audio_stream_frame_captured"}), 0U);
+
+  deadline->extend(now + std::chrono::seconds(1));
+  publisher.capture(makeFrame());
+  EXPECT_EQ(logs.countLines({"audio_stream_frame_captured"}), 1U);
 }
 
 TEST(AudioTrackPublisherTest, ExpiredLeasePreventsFirstPublish)

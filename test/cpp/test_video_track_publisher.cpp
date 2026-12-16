@@ -175,10 +175,16 @@ TEST(TrackPublisherTest, ExpiryDuringPublishDropsRawFrameAndPreventsRepublish)
     connection, makeSpec("stream:lease", "lkros.video.camera.lease"), nullptr, clock.provider(), deadline);
 
   publisher.capture(makeFrame(2, 2), 1000);
-  publisher.capture(makeFrame(4, 4), 2000);
+  publisher.capture(makeFrame(2, 2), 2000);
+  publisher.capture(makeFrame(4, 4), 3000);
 
   EXPECT_EQ(connection.state->publishedVideoTrackCount(), 1U);
+  EXPECT_TRUE(connection.state->unpublished_video_track_names.empty());
   EXPECT_EQ(logs.countLines({"video_stream_frame_captured"}), 0U);
+
+  deadline->extend(clock.now + kOneMillisecond);
+  publisher.capture(makeFrame(2, 2), 4000);
+  EXPECT_EQ(logs.countLines({"video_stream_frame_captured", "timestamp_us=4000"}), 1U);
 }
 
 TEST(TrackPublisherTest, ExpiryDuringPublishDropsEncodedFrameWithoutRequestingAnotherKeyFrame)
