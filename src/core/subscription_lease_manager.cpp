@@ -17,7 +17,6 @@
 #include <algorithm>
 #include <chrono>
 #include <exception>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -101,20 +100,6 @@ std::string resolveName(
   }
 
   return name;
-}
-
-template <typename LeaseMap>
-bool removeExpiredLeases(LeaseMap & leases, SubscriptionLeaseManager::Clock::time_point now)
-{
-  const auto before = leases.size();
-  for (auto it = leases.begin(); it != leases.end();) {
-    if (it->second.expiry <= now) {
-      it = leases.erase(it);
-    } else {
-      ++it;
-    }
-  }
-  return leases.size() != before;
 }
 
 }  // namespace
@@ -206,7 +191,7 @@ std::optional<SubscriptionLeaseManager::Heartbeat> SubscriptionLeaseManager::adm
     received_at, std::move(*requester), std::move(heartbeat->session_id), {}, std::move(heartbeat->unsupported)};
   result.demands.reserve(heartbeat->demands.size());
   for (const auto & demand : heartbeat->demands) {
-    result.demands.emplace_back(admitDemand(demand, received_at));
+    result.demands.emplace_back(admitDemand(demand, result.requester, received_at));
   }
   return result;
 }
@@ -310,7 +295,7 @@ audio::StreamSpec SubscriptionLeaseManager::resolveAudioSpec(
 }
 
 SubscriptionLeaseManager::Request SubscriptionLeaseManager::admitDemand(
-  const SubscriptionDemand & demand, Clock::time_point received_at)
+  const SubscriptionDemand & demand, const std::string & requester_identity, Clock::time_point received_at)
 {
   // A denied request must never extend the deadline of a shared track.
   if (demand.kind == SubscriptionTargetKind::Topic && !access_policy_.allows(AccessOperation::Subscribe, demand.name)) {
@@ -325,7 +310,6 @@ SubscriptionLeaseManager::Request SubscriptionLeaseManager::admitDemand(
 
   ResolvedDemand resolved;
   resolved.kind = demand.kind;
-  resolved.preferred_interval_ms = std::max(demand.preferred_interval_ms.value_or(0), 0);
   try {
     resolved.name = resolveName(*node_interfaces_.get_node_topics_interface(), demand.kind, demand.name);
   } catch (const std::exception & exc) {
@@ -345,9 +329,8 @@ SubscriptionLeaseManager::Request SubscriptionLeaseManager::admitDemand(
     // A lease gap must never revive an old publisher's cached data.
     resolved.deadline = std::make_shared<LeaseDeadline>(expiry, now_);
     latest = resolved.deadline;
-  } else {
-    resolved.deadline->extend(expiry);
   }
+  resolved.deadline->renew(requester_identity, expiry, std::max(demand.preferred_interval_ms.value_or(0), 0));
   return resolved;
 }
 
@@ -533,12 +516,8 @@ void SubscriptionLeaseManager::publishStatusReport(
   }
 }
 
-SubscriptionLeaseManager::Subscription SubscriptionLeaseManager::createSubscription(
-  const ResolvedDemand & demand, const std::string & requester_identity, const Lease & lease)
+SubscriptionLeaseManager::Subscription SubscriptionLeaseManager::createSubscription(const ResolvedDemand & demand)
 {
-  std::map<std::string, Lease> leases;
-  leases.emplace(requester_identity, lease);
-
   Runtime runtime = [&]() -> Runtime {
     if (demand.audio_spec.has_value()) {
       return Runtime{audio::TrackPublisher::create(
@@ -557,7 +536,6 @@ SubscriptionLeaseManager::Subscription SubscriptionLeaseManager::createSubscript
       room_connection_,
       qos_config_,
       demand.deadline);
-    publisher->setIntervalMs(minimumIntervalMs(leases));
     publisher->publish();
     return Runtime{std::move(publisher)};
   }();
@@ -566,7 +544,6 @@ SubscriptionLeaseManager::Subscription SubscriptionLeaseManager::createSubscript
     demand.kind,
     demand.name,
     demand.interface_type,
-    std::move(leases),
     demand.deadline,
     std::move(runtime),
   };
@@ -575,7 +552,6 @@ SubscriptionLeaseManager::Subscription SubscriptionLeaseManager::createSubscript
 std::optional<SubscriptionStatus> SubscriptionLeaseManager::ensure(
   const std::string & requester_identity, ResolvedDemand & demand, Clock::time_point expiry)
 {
-  const Lease lease{demand.preferred_interval_ms, expiry};
   std::unique_lock<std::mutex> lock(mutex_);
   const bool ready = state_changed_.wait_for(lock, expiry - now_(), [&]() {
     const auto it = subscriptions_.find(demand.key);
@@ -592,19 +568,8 @@ std::optional<SubscriptionStatus> SubscriptionLeaseManager::ensure(
   auto & slot = subscriptions_[demand.key];
   if (slot && slot->deadline == demand.deadline) {
     try {
-      // A previous target can take long enough for other requesters to expire between prunes.
-      removeExpiredLeases(slot->leases, ready_at);
-      // A heartbeat delayed by an earlier target must not undo a newer renewal.
-      auto [it, inserted] = slot->leases.try_emplace(requester_identity, lease);
-      if (!inserted && it->second.expiry <= expiry) {
-        it->second = lease;
-      }
       const auto * publisher = std::get_if<DataPublisher>(&slot->runtime);
-      if (publisher == nullptr) {
-        return status(*slot);
-      }
-      (*publisher)->setIntervalMs(minimumIntervalMs(slot->leases));
-      if ((*publisher)->isPublished()) {
+      if (publisher == nullptr || (*publisher)->isPublished()) {
         return status(*slot);
       }
     } catch (...) {
@@ -643,13 +608,10 @@ std::optional<SubscriptionStatus> SubscriptionLeaseManager::ensure(
     const auto & publisher = std::get<DataPublisher>(pending->runtime);
     publisher->publish();
     const auto now = now_();
-    // A queued renewal can keep the track live even before it adds a requester.
+    // A queued renewal can keep the track live beyond this request's expiry.
     if (!pending->deadline->active(now)) {
       pending.reset();
       return std::nullopt;
-    }
-    if (removeExpiredLeases(pending->leases, now) && !pending->leases.empty()) {
-      publisher->setIntervalMs(minimumIntervalMs(pending->leases));
     }
     if (now >= expiry) {
       return std::nullopt;
@@ -663,7 +625,7 @@ std::optional<SubscriptionStatus> SubscriptionLeaseManager::ensure(
   }
   std::unique_ptr<Subscription> created;
   try {
-    created = std::make_unique<Subscription>(createSubscription(demand, requester_identity, lease));
+    created = std::make_unique<Subscription>(createSubscription(demand));
   } catch (...) {
     LogEvent(kLogger, "subscription_create_failed")
       .field("resource", demand.name)
@@ -682,7 +644,6 @@ std::optional<SubscriptionStatus> SubscriptionLeaseManager::ensure(
     if (now >= expiry) {
       // Keep the publisher for a renewal admitted while creation was in flight.
       if (created->deadline->active(now)) {
-        created->leases.clear();
         pending = std::move(created);
       }
       return std::nullopt;
@@ -721,7 +682,13 @@ void SubscriptionLeaseManager::pruneExpiredLeases(Clock::time_point now)
     if (shutdown_started_) {
       return;
     }
-    removeExpiredLeases(session_leases_, now);
+    for (auto it = session_leases_.begin(); it != session_leases_.end();) {
+      if (it->second.expiry <= now) {
+        it = session_leases_.erase(it);
+      } else {
+        ++it;
+      }
+    }
     for (auto it = deadlines_.begin(); it != deadlines_.end();) {
       if (it->second.expired()) {
         it = deadlines_.erase(it);
@@ -733,13 +700,10 @@ void SubscriptionLeaseManager::pruneExpiredLeases(Clock::time_point now)
       if (!subscription) {
         continue;
       }
-      const bool removed = removeExpiredLeases(subscription->leases, now);
       if (!subscription->deadline->active(now)) {
         retired.emplace_back(key, std::move(subscription));
-      } else if (const auto * publisher = std::get_if<DataPublisher>(&subscription->runtime);
-                 removed && !subscription->leases.empty() && publisher)
-      {
-        (*publisher)->setIntervalMs(minimumIntervalMs(subscription->leases));
+      } else {
+        subscription->deadline->prune(now);
       }
     }
   }
@@ -794,16 +758,6 @@ SubscriptionStatus SubscriptionLeaseManager::status(const Subscription & subscri
 
   std::visit(StatusVisitor{status}, subscription.runtime);
   return status;
-}
-
-int SubscriptionLeaseManager::minimumIntervalMs(const std::map<std::string, Lease> & leases)
-{
-  int interval_ms = leases.begin()->second.preferred_interval_ms;
-  for (const auto & [id, lease] : leases) {
-    (void)id;
-    interval_ms = std::min(interval_ms, lease.preferred_interval_ms);
-  }
-  return interval_ms;
 }
 
 void SubscriptionLeaseManager::shutdown()

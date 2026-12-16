@@ -597,6 +597,71 @@ TEST_F(SubscriptionLeaseManagerHeartbeatTest, PruningHonorsQueuedRenewalUntilThe
   EXPECT_EQ(state_->unpublished_data_track_names, std::vector<std::string>{"lkros.data.battery"});
 }
 
+TEST_F(SubscriptionLeaseManagerHeartbeatTest, ForwardingUsesLiveRequesterIntervalsWhileHeartbeatsAreQueued)
+{
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node_);
+  auto battery = advertiseTopic<sensor_msgs::msg::BatteryState>(executor, node_, "/battery");
+  const auto fast = makeTopicDemand("/battery", 10);
+  const auto slow = makeTopicDemand("/battery", 60000);
+  const auto first = Clock::now();
+  auto now = first;
+  bool callback_ran = false;
+  auto manager = makeLeaseManager(*node_, *fake_room_connection_, access_policy_, nullptr, nullptr, [&]() {
+    callback_ran = true;
+    return now;
+  });
+  sendHeartbeat(manager, *state_, "alice", makeHeartbeat({fast}), now);
+  now = first + std::chrono::seconds(30);
+  sendHeartbeat(manager, *state_, "bob", makeHeartbeat({slow}), now);
+  ASSERT_TRUE(spinUntil(executor, [&]() { return battery->get_subscription_count() == 1U; }));
+
+  // Wait for the ROS callback to check its lease even when the sample is suppressed.
+  const auto publish = [&]() {
+    callback_ran = false;
+    battery->publish(makeBatteryState());
+    return spinUntil(executor, [&]() { return callback_ran; });
+  };
+  const auto & frames = state_->pushed_data_track_frames;
+  now = first + std::chrono::seconds(44);
+  ASSERT_TRUE(publish());
+  ASSERT_EQ(frames.size(), 1U);
+
+  // The worker prunes before reaching the battery renewal behind a slow publication.
+  auto renewal =
+    manager.admitHeartbeat("alice", heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand("/slow"), fast})), now);
+  ASSERT_TRUE(renewal);
+  now = first + std::chrono::seconds(50);
+  manager.pruneExpiredLeases(now);
+  ASSERT_TRUE(publish());
+  ASSERT_EQ(frames.size(), 2U);
+
+  // A late, older preference must not overwrite Alice's 10 ms renewal.
+  const auto older = renewal->received_at - std::chrono::seconds(1);
+  ASSERT_TRUE(manager.admitHeartbeat("alice", heartbeatPayloadBytes(makeHeartbeat({slow})), older));
+  auto queued = manager.admitHeartbeat("bob", heartbeatPayloadBytes(makeHeartbeat({slow})), now);
+  ASSERT_TRUE(queued);
+  now += std::chrono::milliseconds(9);
+  ASSERT_TRUE(publish());
+  EXPECT_EQ(frames.size(), 2U);
+  now += std::chrono::milliseconds(1);
+  ASSERT_TRUE(publish());
+  ASSERT_EQ(frames.size(), 3U);
+
+  // Only Bob remains at Alice's renewed expiry, with no further prune or processing.
+  now = renewal->received_at + kLeaseDuration;
+  ASSERT_TRUE(publish());
+  EXPECT_EQ(frames.size(), 3U);
+
+  // An unthrottled newcomer takes effect immediately, even for two samples at the same instant.
+  const auto unthrottled = makeHeartbeat({makeTopicDemand("/battery", 0)});
+  auto newcomer = manager.admitHeartbeat("carol", heartbeatPayloadBytes(unthrottled), now);
+  ASSERT_TRUE(newcomer);
+  ASSERT_TRUE(publish());
+  ASSERT_TRUE(publish());
+  EXPECT_EQ(frames.size(), 5U);
+}
+
 TEST_F(SubscriptionLeaseManagerHeartbeatTest, SlowProcessingCannotCarryAnExpiredIntervalIntoALiveStatus)
 {
   rclcpp::executors::SingleThreadedExecutor executor;

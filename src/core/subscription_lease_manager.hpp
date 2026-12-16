@@ -18,7 +18,6 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -66,7 +65,6 @@ class SubscriptionLeaseManager final
     std::string key;
     std::shared_ptr<LeaseDeadline> deadline;
     std::string interface_type;
-    int preferred_interval_ms = 0;
     std::optional<video::StreamSpec> video_spec;
     std::optional<audio::StreamSpec> audio_spec;
   };
@@ -99,7 +97,7 @@ public:
     std::vector<UnsupportedSubscription> unsupported;
   };
 
-  // Admission updates live deadlines without doing graph lookups or waiting for the SDK.
+  // Admission updates live deadlines and intervals without graph lookups or SDK calls.
   std::optional<Heartbeat> admitHeartbeat(
     const std::string & requester_identity, const std::vector<std::uint8_t> & payload, Clock::time_point received_at);
   void processHeartbeat(Heartbeat heartbeat);
@@ -123,12 +121,6 @@ private:
     Clock::time_point expiry;
   };
 
-  struct Lease
-  {
-    int preferred_interval_ms = 0;
-    Clock::time_point expiry;
-  };
-
   using DataPublisher = std::shared_ptr<DataTrackPublisher>;
   using VideoPublisher = std::shared_ptr<video::TrackPublisher>;
   using AudioPublisher = std::shared_ptr<audio::TrackPublisher>;
@@ -139,7 +131,6 @@ private:
     SubscriptionTargetKind kind = SubscriptionTargetKind::Topic;
     std::string name;
     std::string interface_type;
-    std::map<std::string, Lease> leases;
     std::shared_ptr<LeaseDeadline> deadline;
     Runtime runtime;
   };
@@ -147,7 +138,6 @@ private:
   using Subscriptions = std::unordered_map<std::string, std::unique_ptr<Subscription>>;
 
   static constexpr auto kLogThrottle = std::chrono::seconds(5);
-  static int minimumIntervalMs(const std::map<std::string, Lease> & leases);
 
   rclcpp::node_interfaces::NodeInterfaces<
     rclcpp::node_interfaces::NodeParametersInterface,
@@ -201,10 +191,10 @@ private:
   video::StreamSpec resolveVideoSpec(
     SubscriptionTargetKind kind, const std::string & name, const std::string & interface_type) const;
   audio::StreamSpec resolveAudioSpec(SubscriptionTargetKind kind, const std::string & name) const;
-  Request admitDemand(const SubscriptionDemand & demand, Clock::time_point received_at);
+  Request admitDemand(
+    const SubscriptionDemand & demand, const std::string & requester_identity, Clock::time_point received_at);
   void resolveDemandDelivery(ResolvedDemand & demand) const;
-  Subscription createSubscription(
-    const ResolvedDemand & demand, const std::string & requester_identity, const Lease & lease);
+  Subscription createSubscription(const ResolvedDemand & demand);
   std::optional<SubscriptionStatus> ensure(
     const std::string & requester_identity, ResolvedDemand & demand, Clock::time_point expiry);
   SubscriptionStatus status(const Subscription & subscription) const;

@@ -137,15 +137,13 @@ public:
           cached_cdr_ = std::move(cached);
         }
 
-        if (interval_ms_ != 0) {
-          const auto now = std::chrono::steady_clock::now();
-          if (!last_push_at_) {
-            last_push_at_ = now;
-          } else if (now - *last_push_at_ < std::chrono::milliseconds(interval_ms_)) {
+        if (deadline_ || interval_ms_ != 0) {
+          const auto now = deadline_ ? deadline_->now() : std::chrono::steady_clock::now();
+          const int interval_ms = deadline_ ? deadline_->intervalMs(now, interval_ms_) : interval_ms_;
+          if (interval_ms != 0 && last_push_at_ && now - *last_push_at_ < std::chrono::milliseconds(interval_ms)) {
             return;
-          } else {
-            last_push_at_ = now;
           }
+          last_push_at_ = now;
         }
       }
 
@@ -355,7 +353,7 @@ void DataTrackPublisher::publish()
 
 int DataTrackPublisher::intervalMs() const
 {
-  return interval_ms_;
+  return deadline_ ? deadline_->intervalMs(deadline_->now(), interval_ms_) : interval_ms_;
 }
 
 bool DataTrackPublisher::isPublished() const

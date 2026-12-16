@@ -17,14 +17,18 @@
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <map>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
 #include <utility>
 
 namespace livekit_ros2_bridge
 {
 
-// The lease manager updates the last live expiry. Input callbacks can stop delivery
-// at that instant even when housekeeping cannot tear down the publisher yet.
+// A continuous lease shared by queued demands and their publisher. Admission
+// updates delivery immediately, even while the worker is publishing another track.
 class LeaseDeadline final
 {
 public:
@@ -45,6 +49,58 @@ public:
     }
   }
 
+  void renew(const std::string & requester, TimePoint expiry, int interval_ms)
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const Lease lease{expiry, interval_ms};
+    const auto [it, inserted] = leases_.try_emplace(requester, lease);
+    if (!inserted) {
+      if (it->second.expiry > expiry) {
+        return;
+      }
+      it->second = lease;
+    }
+    fastest_.reset();
+    extend(expiry);
+  }
+
+  void prune(TimePoint now)
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (fastest_ && fastest_->expiry <= now) {
+      fastest_.reset();
+    }
+    for (auto it = leases_.begin(); it != leases_.end();) {
+      if (it->second.expiry <= now) {
+        it = leases_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
+  TimePoint now() const
+  {
+    return now_();
+  }
+
+  // Only a renewal or expiry of the fastest requester can change the minimum.
+  // Standalone deadlines without requesters use the publisher's own interval.
+  int intervalMs(TimePoint now, int fallback) const
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!fastest_ || fastest_->expiry <= now) {
+      fastest_.reset();
+      for (const auto & entry : leases_) {
+        const auto & lease = entry.second;
+        if (lease.expiry > now && (!fastest_ || lease.interval_ms < fastest_->interval_ms)) {
+          fastest_ = lease;
+        }
+      }
+    }
+    return fastest_ ? fastest_->interval_ms : fallback;
+  }
+
   bool active(TimePoint now) const
   {
     return now < expires_at_.load();
@@ -56,8 +112,17 @@ public:
   }
 
 private:
+  struct Lease
+  {
+    TimePoint expiry;
+    int interval_ms;
+  };
+
   std::atomic<TimePoint> expires_at_;
   NowProvider now_;
+  mutable std::mutex mutex_;
+  std::map<std::string, Lease> leases_;
+  mutable std::optional<Lease> fastest_;
 };
 
 // Standalone publishers have no lease.

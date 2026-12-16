@@ -66,7 +66,8 @@ public:
   int intervalMs() const;
   bool isPublished() const;
 
-  // Zero disables suppression; nonzero values update active and future publications.
+  // Standalone interval for active and future publications. Live requester
+  // preferences take precedence. Zero disables suppression.
   void setIntervalMs(int interval_ms);
 
   const std::string & trackName() const;
