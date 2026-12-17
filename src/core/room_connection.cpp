@@ -259,17 +259,14 @@ public:
       return;
     }
 
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (state_ == livekit::ConnectionState::Disconnected) {
-      return;
-    }
-    auto participant = lockedLocalParticipant(room_);
-    if (participant == nullptr) {
+    // Keep this room alive without blocking stop() on the SDK call.
+    const auto ref = participantRef();
+    if (ref.participant == nullptr) {
       return;
     }
     const auto & info = track->info();
     try {
-      participant->unpublishDataTrack(track);
+      ref.participant->unpublishDataTrack(track);
     } catch (...) {
       LogEvent(kLogger, "data_track_unpublish_failed")
         .fieldOr("track_name", info.name)
