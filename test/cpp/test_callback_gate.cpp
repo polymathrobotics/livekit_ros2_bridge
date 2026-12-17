@@ -31,45 +31,18 @@ struct BlockingCallbackHarness
 {
   std::shared_ptr<CallbackGate> gate = std::make_shared<CallbackGate>();
   std::shared_ptr<std::promise<void>> entered = std::make_shared<std::promise<void>>();
-  std::future<void> entered_future = entered->get_future();
-  std::shared_ptr<std::promise<void>> release = std::make_shared<std::promise<void>>();
-  std::shared_future<void> release_future = release->get_future().share();
-  std::shared_ptr<std::promise<bool>> worker_result = std::make_shared<std::promise<bool>>();
-  std::future<bool> worker_result_future = worker_result->get_future();
-  bool released = false;
-
-  ~BlockingCallbackHarness()
-  {
-    releaseCallback();
-  }
-
-  void startWorker()
-  {
-    auto shared_gate = gate;
-    auto shared_entered = entered;
-    auto shared_release_future = release_future;
-    auto shared_result = worker_result;
-    std::thread([shared_gate, shared_entered, shared_release_future, shared_result]() {
-      const bool ran = shared_gate->run([shared_entered, shared_release_future]() {
-        shared_entered->set_value();
-        shared_release_future.wait();
-      });
-      shared_result->set_value(ran);
-    }).detach();
-  }
+  // Destroying the promise also wakes the worker if an assertion returns early.
+  std::promise<void> release;
+  test_support::DetachedTask worker{[gate = gate, entered = entered, resume = release.get_future()]() {
+    EXPECT_TRUE(gate->run([&]() {
+      entered->set_value();
+      resume.wait();
+    }));
+  }};
 
   bool waitForEntered()
   {
-    return entered_future.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
-  }
-
-  void releaseCallback()
-  {
-    if (released) {
-      return;
-    }
-    released = true;
-    release->set_value();
+    return entered->get_future().wait_for(std::chrono::seconds(2)) == std::future_status::ready;
   }
 };
 
@@ -106,7 +79,6 @@ TEST(CallbackGateTest, CloseRejectsNewCallbacksAndReportsFirstClose)
 TEST(CallbackGateTest, CloseDoesNotWaitAndWaitForIdleDrainsActiveCallbacks)
 {
   BlockingCallbackHarness harness;
-  harness.startWorker();
   ASSERT_TRUE(harness.waitForEntered()) << "Active callback did not start.";
 
   const auto gate = harness.gate;
@@ -127,18 +99,17 @@ TEST(CallbackGateTest, CloseDoesNotWaitAndWaitForIdleDrainsActiveCallbacks)
   EXPECT_FALSE(idle.waitFor(std::chrono::milliseconds(50)))
     << "waitForIdle returned while an active callback was still running.";
 
-  harness.releaseCallback();
+  harness.release.set_value();
 
   ASSERT_TRUE(idle.waitFor(std::chrono::seconds(2)));
   idle.get();
-  ASSERT_EQ(harness.worker_result_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-  EXPECT_TRUE(harness.worker_result_future.get());
+  ASSERT_TRUE(harness.worker.waitFor(std::chrono::seconds(2)));
+  harness.worker.get();
 }
 
 TEST(CallbackGateTest, CloseAndWaitClosesAdmissionAndDrainsActiveCallbacks)
 {
   BlockingCallbackHarness harness;
-  harness.startWorker();
   ASSERT_TRUE(harness.waitForEntered()) << "Active callback did not start.";
 
   const auto gate = harness.gate;
@@ -154,14 +125,14 @@ TEST(CallbackGateTest, CloseAndWaitClosesAdmissionAndDrainsActiveCallbacks)
   EXPECT_FALSE(close.waitFor(std::chrono::milliseconds(50)))
     << "closeAndWait returned while an active callback was still running.";
 
-  harness.releaseCallback();
+  harness.release.set_value();
 
   ASSERT_TRUE(close.waitFor(std::chrono::seconds(2)));
   close.get();
   EXPECT_FALSE(gate->closeAndWait());
 
-  ASSERT_EQ(harness.worker_result_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-  EXPECT_TRUE(harness.worker_result_future.get());
+  ASSERT_TRUE(harness.worker.waitFor(std::chrono::seconds(2)));
+  harness.worker.get();
 }
 
 }  // namespace
