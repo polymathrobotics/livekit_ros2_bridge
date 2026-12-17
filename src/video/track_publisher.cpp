@@ -147,10 +147,9 @@ std::shared_ptr<TrackPublisher> TrackPublisher::create(
     rclcpp::node_interfaces::NodeGraphInterface> node_interfaces,
   RoomConnection & connection,
   StreamSpec spec,
-  const SubscriptionQosConfig * qos_config,
-  ForwardingLease lease)
+  const SubscriptionQosConfig * qos_config)
 {
-  auto publisher = std::make_shared<TrackPublisher>(connection, std::move(spec), nullptr, nullptr, std::move(lease));
+  auto publisher = std::make_shared<TrackPublisher>(connection, std::move(spec));
   if (std::holds_alternative<OtherInput>(publisher->spec_.input)) {
     auto stream = std::make_unique<GStreamerStream>(publisher->spec_, *publisher);
     stream->start();
@@ -165,14 +164,9 @@ std::shared_ptr<TrackPublisher> TrackPublisher::create(
 }
 
 TrackPublisher::TrackPublisher(
-  RoomConnection & connection,
-  StreamSpec spec,
-  EncodedFeedbackReader read_encoded_feedback,
-  NowProvider now_provider,
-  ForwardingLease lease)
+  RoomConnection & connection, StreamSpec spec, EncodedFeedbackReader read_encoded_feedback, NowProvider now_provider)
 : connection_(connection)
 , spec_(std::move(spec))
-, lease_(std::move(lease))
 , read_encoded_feedback_(std::move(read_encoded_feedback))
 , now_provider_(std::move(now_provider))
 {
@@ -231,18 +225,12 @@ void TrackPublisher::capture(const livekit::VideoFrame & frame, std::int64_t tim
   const int width = frame.width();
   const int height = frame.height();
   if (source_ == nullptr || source_->width() != width || source_->height() != height) {
-    if (lease_.expired()) {
-      return;
-    }
     const bool republish = published_once_;
 
     tryUnpublish(connection_, track_);
     track_.reset();
     source_.reset();
     auto source = std::make_shared<livekit::VideoSource>(width, height);
-    if (lease_.expired()) {
-      return;
-    }
     auto track =
       connection_.publishVideoTrack(spec_.track_name, source, publishOptionsWithFrameMetadata(spec_.publish_options));
     source_ = std::move(source);
@@ -259,10 +247,6 @@ void TrackPublisher::capture(const livekit::VideoFrame & frame, std::int64_t tim
     }
   }
 
-  // Unpublishing on resize and publishing the new track can both block past the deadline.
-  if (lease_.expired()) {
-    return;
-  }
   source_->captureFrame(frame, captureOptions(timestamp_us));
   if (!captured_frame_logged_) {
     LogEvent(kLogger, "video_stream_frame_captured")
@@ -286,11 +270,6 @@ bool TrackPublisher::captureEncoded(
     if (closed_) {
       return false;
     }
-    if (lease_.expired()) {
-      // A dropped frame breaks the delta chain even if the lease is renewed before teardown.
-      awaitKeyFrameLocked();
-      return false;
-    }
     // A track keeps the codec it was published with, and LiveKit rejects every frame in another one.
     // Restarting the pipeline or asking the source for a keyframe can't help, so drop the frames
     // without either; if the source goes back to the original codec, it resumes at a keyframe.
@@ -301,7 +280,7 @@ bool TrackPublisher::captureEncoded(
     }
     sent = captureEncodedLocked(std::move(encoded), discontinuous);
     // A viewer's request shares the throttle with discarded frames.
-    key_frame_needed = (!sent || livekit_key_frame_request_pending_) && !lease_.expired() && keyFrameRequestDueLocked();
+    key_frame_needed = (!sent || livekit_key_frame_request_pending_) && keyFrameRequestDueLocked();
     if (key_frame_needed && livekit_key_frame_request_pending_) {
       logViewerKeyFrameRequestLocked();
     }
@@ -339,8 +318,8 @@ bool TrackPublisher::captureEncodedLocked(EncodedVideoFrame encoded, bool discon
     return false;
   }
 
-  if (encoded_source_ == nullptr && !publishEncodedSourceLocked(encoded.codec, frame.width, frame.height)) {
-    return false;
+  if (encoded_source_ == nullptr) {
+    publishEncodedSourceLocked(encoded.codec, frame.width, frame.height);
   }
   if (encoded.lacks_parameter_sets && !parameter_sets_warning_logged_) {
     parameter_sets_warning_logged_ = true;
@@ -349,10 +328,6 @@ bool TrackPublisher::captureEncodedLocked(EncodedVideoFrame encoded, bool discon
       .field("codec", passthroughCodecName(encoded.codec))
       .fieldQuoted("hint", missingParameterSetsHint(encoded.codec))
       .warn();
-  }
-  if (lease_.expired()) {
-    awaitKeyFrameLocked();
-    return false;
   }
   if (!sendEncodedFrameLocked(frame)) {
     return false;
@@ -583,20 +558,16 @@ void TrackPublisher::checkKeyFrameStallLocked()
   throw std::runtime_error("no keyframe for " + std::to_string(waited_ms) + " ms");
 }
 
-bool TrackPublisher::publishEncodedSourceLocked(livekit::VideoCodec codec, std::uint32_t width, std::uint32_t height)
+void TrackPublisher::publishEncodedSourceLocked(livekit::VideoCodec codec, std::uint32_t width, std::uint32_t height)
 {
   auto source = std::make_shared<livekit::EncodedVideoSource>(codec, static_cast<int>(width), static_cast<int>(height));
   // LiveKit rejects every frame when the source's codec and the track's differ.
   livekit::TrackPublishOptions options = publishOptionsWithFrameMetadata(spec_.publish_options);
   options.video_codec = codec;
-  if (lease_.expired()) {
-    return false;
-  }
   auto track = connection_.publishVideoTrack(spec_.track_name, source, options);
   encoded_source_ = std::move(source);
   track_ = std::move(track);
   just_published_ = true;
-  return true;
 }
 
 void TrackPublisher::close()

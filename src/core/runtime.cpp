@@ -14,7 +14,6 @@
 
 #include "core/runtime.hpp"
 
-#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -123,26 +122,6 @@ Runtime::Runtime(
   }
 }
 
-// LiveKit may need the packet callback to return before a publish can finish.
-// Start each operation immediately or decline it. Runtime joins all started work.
-template <std::size_t Limit, typename Callback>
-void Runtime::startLeaseWork(
-  std::array<std::future<void>, Limit> & tasks, EventThrottle & throttle, const char * event, Callback callback)
-{
-  std::lock_guard<std::mutex> lock(lease_tasks_mutex_);
-  for (auto & task : tasks) {
-    if (!task.valid() || task.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-      task = std::async(std::launch::async, [this, &throttle, event, callback = std::move(callback)]() mutable {
-        runGuardedCallback(throttle, event, callback);
-      });
-      return;
-    }
-  }
-  if (const auto count = throttle.record()) {
-    LogEvent(logger_, event).field("reason", "too_many_in_flight").field("limit", Limit).field("count", count).warn();
-  }
-}
-
 void Runtime::start(NodeInterfaces interfaces)
 {
   prune_timer_ = rclcpp::create_wall_timer(
@@ -150,11 +129,7 @@ void Runtime::start(NodeInterfaces interfaces)
     [this, gate = callback_gate_]() {
       (void)gate->run([this]() {
         runGuardedCallback(prune_failed_throttle_, "subscription_prune_failed", [this]() {
-          if (subscription_lease_manager_.needsPrune()) {
-            startLeaseWork(prune_tasks_, prune_failed_throttle_, "subscription_prune_failed", [this]() {
-              subscription_lease_manager_.pruneExpiredLeases();
-            });
-          }
+          subscription_lease_manager_.pruneExpiredLeases();
         });
       });
     },
@@ -208,7 +183,6 @@ void Runtime::shutdown()
   // No callback can add work now. Releasing the last std::async futures joins
   // the running calls while the manager, room and SDK are all still alive.
   heartbeat_tasks_ = {};
-  prune_tasks_ = {};
   ros_topic_publisher_.shutdown();
   // Destroy the audio output manager before the room stops: it flips every
   // reader's stop flag and closes the streams so no reader thread outlives
@@ -304,13 +278,7 @@ void Runtime::onUserPacketReceived(const livekit::UserDataPacketEvent & event)
   if (topic == protocol::kHeartbeatTopic) {
     // Renew in receipt order before any slow track or status publication.
     if (auto accepted = subscription_lease_manager_.acceptHeartbeat(requester, event.data)) {
-      startLeaseWork(
-        heartbeat_tasks_,
-        packet_handler_failed_throttle_,
-        "livekit_packet_handler_failed",
-        [this, heartbeat = std::move(*accepted)]() mutable {
-          subscription_lease_manager_.completeHeartbeat(std::move(heartbeat));
-        });
+      startHeartbeat(std::move(*accepted));
     }
     return;
   }
@@ -326,6 +294,30 @@ void Runtime::onUserPacketReceived(const livekit::UserDataPacketEvent & event)
     .fieldOr("requester_identity", requester)
     .field("count", pending)
     .warn();
+}
+
+// LiveKit may need the packet callback to return before a publish can finish.
+// Start each heartbeat immediately or decline it. Shutdown joins all started work.
+void Runtime::startHeartbeat(SubscriptionLeaseManager::AcceptedHeartbeat heartbeat)
+{
+  std::lock_guard<std::mutex> lock(heartbeat_tasks_mutex_);
+  for (auto & task : heartbeat_tasks_) {
+    if (!task.valid() || task.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+      task = std::async(std::launch::async, [this, heartbeat = std::move(heartbeat)]() mutable {
+        runGuardedCallback(packet_handler_failed_throttle_, "livekit_packet_handler_failed", [this, &heartbeat]() {
+          subscription_lease_manager_.completeHeartbeat(std::move(heartbeat));
+        });
+      });
+      return;
+    }
+  }
+  if (const auto count = packet_handler_failed_throttle_.record()) {
+    LogEvent(logger_, "livekit_packet_handler_failed")
+      .field("reason", "too_many_in_flight")
+      .field("limit", heartbeat_tasks_.size())
+      .field("count", count)
+      .warn();
+  }
 }
 
 void Runtime::onConnectionStateChanged(livekit::ConnectionState state)

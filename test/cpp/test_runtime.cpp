@@ -44,7 +44,6 @@
 #include "support/fake_room_connection.hpp"
 #include "support/ros_test_support.hpp"
 #include "support/scoped_log_capture.hpp"
-#include "utils/scope_exit.hpp"
 
 namespace livekit_ros2_bridge
 {
@@ -702,8 +701,8 @@ TEST_F(RuntimeTest, SessionRenewalTakesEffectWhileExecutorIsPaused)
   ASSERT_TRUE(waitUntil([&]() { return room.publishedStatusCount() == 2U; }));
   std::this_thread::sleep_until(start + kLeaseDuration + std::chrono::milliseconds(200));
 
-  ASSERT_TRUE(spinUntil(executor, [&]() { return !room.unpublishedDataTrackNames().empty(); }));
-  EXPECT_EQ(room.unpublishedDataTrackNames(), std::vector<std::string>{"lkros.data.expired"});
+  ASSERT_TRUE(spinUntil(executor, [&]() { return !state.unpublished_data_track_names.empty(); }));
+  EXPECT_EQ(state.unpublished_data_track_names, std::vector<std::string>{"lkros.data.expired"});
   EXPECT_EQ(state.published_data_track_names.size(), 2U);
   ASSERT_EQ(state.published_data_calls.size(), 2U);
 
@@ -765,102 +764,6 @@ TEST_F(RuntimeTest, StopTimeCallbacksDoNotSubmitNewIngressAfterShutdownStarts)
   EXPECT_EQ(logs.countLines({"event=connection_state_changed"}), 0U);
   EXPECT_TRUE(harness->state->published_data_calls.empty());
   EXPECT_TRUE(harness->state->published_data_track_names.empty());
-}
-
-TEST_F(RuntimeTest, StalledTrackRemovalDoesNotBlockTheExecutorOrLaterExpiry)
-{
-  auto options = makeStaticTokenOptions();
-  options.append_parameter_override("access.rules.subscribe.allow", std::vector<std::string>{"/first", "/second"});
-  auto started = std::make_shared<std::promise<void>>();
-  std::promise<void> release;
-  const auto resume = release.get_future().share();
-  auto harness = std::make_shared<RuntimeHarness>(makeRuntimeHarness(
-    options,
-    [started, resume](FakeRoomConnection & room) {
-      room.state->unpublish_data_track_hook = [started, resume](const std::string & name) {
-        if (name == "lkros.data.first") {
-          started->set_value();
-          resume.wait();
-        }
-      };
-    },
-    std::chrono::milliseconds(250)));
-  auto & room = *harness->fake_room_connection;
-  [[maybe_unused]] auto first = harness->node->create_publisher<sensor_msgs::msg::BatteryState>("/first", 1);
-  [[maybe_unused]] auto second = harness->node->create_publisher<sensor_msgs::msg::BatteryState>("/second", 1);
-  auto executor = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
-  executor->add_node(harness->node);
-  ASSERT_TRUE(waitForTopicType(*executor, harness->node, "/first", "sensor_msgs/msg/BatteryState"));
-  ASSERT_TRUE(waitForTopicType(*executor, harness->node, "/second", "sensor_msgs/msg/BatteryState"));
-
-  DetachedTask spin([executor, node = harness->node, resume]() {
-    executor->spin_until_future_complete(resume, std::chrono::seconds(10));
-  });
-  const ScopeExit stop([&]() {
-    release.set_value();
-    EXPECT_NO_THROW(executor->cancel());
-    ASSERT_TRUE(spin.waitFor(std::chrono::seconds(1)));
-    EXPECT_NO_THROW(spin.get());
-  });
-  room.emitUserPacket(R"({"subscriptions":[{"kind":"topic","name":"/first"}]})", protocol::kHeartbeatTopic, "p");
-  ASSERT_EQ(started->get_future().wait_for(std::chrono::seconds(3)), std::future_status::ready);
-  ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(2), [harness]() {
-    harness->fake_room_connection->emitUserPacket(
-      R"({"subscriptions":[{"kind":"topic","name":"/second"}]})", protocol::kHeartbeatTopic, "p");
-  }));
-  ASSERT_TRUE(waitUntil([&]() { return !room.unpublishedDataTrackNames().empty(); }, std::chrono::seconds(3)));
-  EXPECT_EQ(room.unpublishedDataTrackNames(), std::vector<std::string>{"lkros.data.second"});
-}
-
-TEST_F(RuntimeTest, ExpiredTrackStopsForwardingWhileAllPruneWorkersAreStalled)
-{
-  auto options = makeStaticTokenOptions();
-  options.append_parameter_override("access.rules.subscribe.allow", std::vector<std::string>{"*"});
-  std::atomic<int> stalled{0};
-  std::promise<void> release;
-  auto harness = makeRuntimeHarness(
-    options,
-    [&stalled, resume = release.get_future().share()](FakeRoomConnection & room) {
-      room.state->unpublish_data_track_hook = [&stalled, resume](const std::string &) {
-        ++stalled;
-        EXPECT_EQ(resume.wait_for(std::chrono::seconds(12)), std::future_status::ready);
-      };
-    },
-    std::chrono::milliseconds(600));
-  const ScopeExit unblock([&]() { release.set_value(); });
-  auto & room = *harness.fake_room_connection;
-  rclcpp::executors::SingleThreadedExecutor executor;
-  executor.add_node(harness.node);
-  using Message = sensor_msgs::msg::BatteryState;
-  std::vector<rclcpp::Publisher<Message>::SharedPtr> blockers;
-  nlohmann::json requests = nlohmann::json::array();
-  for (int i = 0; i < 4; ++i) {
-    const auto topic = "/stalled_" + std::to_string(i);
-    blockers.push_back(harness.node->create_publisher<Message>(topic, 1));
-    ASSERT_TRUE(waitForTopicType(executor, harness.node, topic, "sensor_msgs/msg/BatteryState"));
-    requests.push_back({{"kind", "topic"}, {"name", topic}});
-  }
-  room.emitUserPacket(nlohmann::json{{"subscriptions", requests}}.dump(), protocol::kHeartbeatTopic, "alice");
-  ASSERT_TRUE(spinUntil(executor, [&]() { return stalled == 4; }, std::chrono::seconds(7)));
-
-  auto fifth = harness.node->create_publisher<Message>("/fifth", 1);
-  ASSERT_TRUE(waitForTopicType(executor, harness.node, "/fifth", "sensor_msgs/msg/BatteryState"));
-  const auto renew = [&]() {
-    room.emitUserPacket(R"({"subscriptions":[{"kind":"topic","name":"/fifth"}]})", protocol::kHeartbeatTopic, "bob");
-  };
-  const auto & frames = harness.state->pushed_data_track_frames;
-  test_support::ScopedLogCapture logs;
-  renew();
-  ASSERT_TRUE(publishUntil(executor, fifth, Message{}, [&]() { return !frames.empty(); }));
-  ASSERT_TRUE(spinUntil(executor, [&]() {
-    return logs.countLines({"event=subscription_prune_failed", "reason=too_many_in_flight"}) > 0U;
-  }));
-  const auto count = frames.size();
-  ASSERT_FALSE(
-    publishUntil(executor, fifth, Message{}, [&]() { return frames.size() > count; }, std::chrono::milliseconds(200)));
-  EXPECT_EQ(fifth->get_subscription_count(), 1U);
-  renew();
-  EXPECT_TRUE(publishUntil(executor, fifth, Message{}, [&]() { return frames.size() > count; }));
 }
 
 TEST_F(RuntimeTest, StalledStatusReportsAreBoundedAndCapacityRecovers)

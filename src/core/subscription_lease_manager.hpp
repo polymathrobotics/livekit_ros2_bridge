@@ -28,7 +28,6 @@
 
 #include "audio/stream_spec.hpp"
 #include "core/access_policy.hpp"
-#include "core/forwarding_lease.hpp"
 #include "protocol/echo_once.hpp"
 #include "protocol/subscriptions.hpp"
 #include "rclcpp/node_interfaces/node_graph_interface.hpp"
@@ -100,7 +99,6 @@ public:
     const std::string & requester_identity, const std::vector<std::uint8_t> & payload);
   void completeHeartbeat(AcceptedHeartbeat heartbeat);
   void handleHeartbeatPayload(const std::string & requester_identity, const std::vector<std::uint8_t> & payload);
-  bool needsPrune() const;
   void pruneExpiredLeases();
   void beginShutdown();
   void shutdown();
@@ -141,7 +139,6 @@ private:
   {
     // Admission can precede the first worker, so a missing subscription can also mean idle.
     std::map<std::string, Lease> leases;
-    ForwardingLease forwarding;
     std::unique_ptr<Subscription> subscription;
     bool busy = false;  // A worker owns this key for creation, retry, or teardown outside the lock.
 
@@ -165,7 +162,7 @@ private:
   const audio::StreamConfig * audio_stream_config_;
   Clock::duration heartbeat_lease_duration_;
 
-  mutable std::mutex mutex_;
+  std::mutex mutex_;
   std::condition_variable state_changed_;
   CallbackGate calls_;
   std::once_flag cleanup_;
@@ -201,7 +198,7 @@ private:
   EchoOnceResult echoCachedMessage(
     SubscriptionTargetKind kind, const std::string & name, const std::string & requester_identity);
   void resolveDemandDelivery(ResolvedDemand & demand) const;
-  Subscription createSubscription(const ResolvedDemand & demand, int interval_ms, const ForwardingLease & forwarding);
+  Subscription createSubscription(const ResolvedDemand & demand, int interval_ms);
   SubscriptionStatus ensure(const std::string & requester_identity, ResolvedDemand & demand, Clock::time_point expiry);
   void releaseTarget(const std::string & key);
   SubscriptionStatus status(const Subscription & subscription) const;

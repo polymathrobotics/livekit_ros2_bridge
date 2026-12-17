@@ -102,7 +102,6 @@ struct FakeRoomConnectionState
 
   std::function<void(FakeRoomConnection & connection)> stop_hook;
   std::function<void()> publish_data_hook;
-  std::function<void(const std::string & name)> unpublish_data_track_hook;
   std::function<void(const std::string & method)> unregister_rpc_hook;
   std::function<std::shared_ptr<livekit::LocalDataTrack>(const std::string & name)> publish_data_track_handler;
   std::function<livekit::Result<void, livekit::LocalDataTrackTryPushError>(
@@ -191,12 +190,6 @@ public:
     return state->published_data_calls.size();
   }
 
-  std::vector<std::string> unpublishedDataTrackNames() const
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return state->unpublished_data_track_names;
-  }
-
   void publishData(
     const std::vector<std::uint8_t> & payload,
     bool reliable,
@@ -258,9 +251,6 @@ public:
   void unpublishDataTrack(const std::shared_ptr<livekit::LocalDataTrack> & track) override
   {
     const std::string name = lookupDataTrackName(track);
-    if (state->unpublish_data_track_hook) {
-      state->unpublish_data_track_hook(name);
-    }
     std::lock_guard<std::mutex> lock(mutex_);
     state->unpublish_attempted_data_track_names.push_back(name);
     const bool unpublish_rejected =

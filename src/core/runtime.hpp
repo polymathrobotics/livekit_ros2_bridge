@@ -17,7 +17,6 @@
 #include <array>
 #include <atomic>
 #include <chrono>
-#include <cstddef>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -86,15 +85,12 @@ private:
   void start(NodeInterfaces interfaces);
   void shutdown();
   void onUserPacketReceived(const livekit::UserDataPacketEvent & event);
+  void startHeartbeat(SubscriptionLeaseManager::AcceptedHeartbeat heartbeat);
   void onConnectionStateChanged(livekit::ConnectionState state);
   void publishDiagnostics();
   RoomEventCallbacks makeRoomCallbacks();
   template <typename Callback>
   void runGuardedCallback(EventThrottle & throttle, const char * event_name, Callback && callback);
-
-  template <std::size_t Limit, typename Callback>
-  void startLeaseWork(
-    std::array<std::future<void>, Limit> & tasks, EventThrottle & throttle, const char * event, Callback callback);
 
   static constexpr auto kLogThrottle = std::chrono::seconds(5);
 
@@ -115,11 +111,8 @@ private:
   rclcpp::TimerBase::SharedPtr diagnostics_timer_;
   rclcpp::TimerBase::SharedPtr prune_timer_;
 
-  // Only running operations occupy slots. Reserve separate capacity for expiry
-  // so a burst of heartbeats cannot prevent the timer from retiring tracks.
-  std::mutex lease_tasks_mutex_;
+  std::mutex heartbeat_tasks_mutex_;
   std::array<std::future<void>, 64> heartbeat_tasks_;
-  std::array<std::future<void>, 4> prune_tasks_;
 
   // Packets arrive on LiveKit SDK delegate threads, which the bridge cannot assume are serialized.
   EventThrottle unsupported_topic_throttle_{kLogThrottle};

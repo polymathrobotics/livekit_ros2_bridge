@@ -20,7 +20,6 @@
 #include <string>
 #include <vector>
 
-#include "core/forwarding_lease.hpp"
 #include "protocol/subscriptions.hpp"
 #include "rclcpp/node_interfaces/node_graph_interface.hpp"
 #include "rclcpp/node_interfaces/node_topics_interface.hpp"
@@ -51,8 +50,7 @@ public:
     rclcpp::node_interfaces::NodeTopicsInterface::SharedPtr topics,
     rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
     RoomConnection & room_connection,
-    const SubscriptionQosConfig * qos_config,
-    ForwardingLease lease = {});
+    const SubscriptionQosConfig * qos_config);
 
   ~DataTrackPublisher();
 
@@ -84,7 +82,6 @@ private:
   rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph_;
   RoomConnection & room_connection_;
   const SubscriptionQosConfig * qos_config_;
-  ForwardingLease lease_;
 
   std::string ros_topic_;
   std::string interface_type_;

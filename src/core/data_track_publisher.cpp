@@ -196,8 +196,7 @@ public:
     rclcpp::node_interfaces::NodeTopicsInterface::SharedPtr topics,
     rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
     RoomConnection & room_connection,
-    const SubscriptionQosConfig * qos_config,
-    const ForwardingLease & lease)
+    const SubscriptionQosConfig * qos_config)
   : topics_(std::move(topics))
   , graph_(std::move(graph))
   , qos_config_(qos_config)
@@ -207,7 +206,7 @@ public:
   , state_(std::make_shared<State>(ros_topic_, track_name_, interval_ms, room_connection))
   {
     try {
-      subscribe(lease);
+      subscribe();
     } catch (...) {
       LogEvent(kLogger, "data_track_publish_failed")
         .field("resource", ros_topic_)
@@ -248,7 +247,7 @@ public:
   }
 
 private:
-  void subscribe(const ForwardingLease & lease)
+  void subscribe()
   {
     const rclcpp::QoS base_qos{rclcpp::KeepLast(kSubscriptionDepth)};
     const ResolvedSubscriptionQos qos = resolveSubscriptionQos(graph_, ros_topic_, base_qos, qos_config_);
@@ -275,9 +274,9 @@ private:
       ros_topic_,
       interface_type_,
       qos.qos,
-      [weak_state = std::weak_ptr<State>(state_), lease](std::shared_ptr<rclcpp::SerializedMessage> message) {
+      [weak_state = std::weak_ptr<State>(state_)](std::shared_ptr<rclcpp::SerializedMessage> message) {
         const auto state = weak_state.lock();
-        if (state == nullptr || lease.expired()) {
+        if (state == nullptr) {
           return;
         }
         (void)state->callback_gate_.run([&state, &message]() { state->push(*message); });
@@ -302,13 +301,11 @@ DataTrackPublisher::DataTrackPublisher(
   rclcpp::node_interfaces::NodeTopicsInterface::SharedPtr topics,
   rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
   RoomConnection & room_connection,
-  const SubscriptionQosConfig * qos_config,
-  ForwardingLease lease)
+  const SubscriptionQosConfig * qos_config)
 : topics_(std::move(topics))
 , graph_(std::move(graph))
 , room_connection_(room_connection)
 , qos_config_(qos_config)
-, lease_(std::move(lease))
 , ros_topic_(std::move(ros_topic))
 , interface_type_(std::move(interface_type))
 , track_name_(makeTrackName(ros_topic_))
@@ -324,7 +321,7 @@ void DataTrackPublisher::publish()
 
   try {
     publication_ = std::make_unique<Publication>(
-      ros_topic_, interface_type_, track_name_, interval_ms_, topics_, graph_, room_connection_, qos_config_, lease_);
+      ros_topic_, interface_type_, track_name_, interval_ms_, topics_, graph_, room_connection_, qos_config_);
   } catch (...) {
     // Publish failures are logged at their owning boundary; later publish() calls retry.
   }

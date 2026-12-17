@@ -22,7 +22,6 @@
 #include <string>
 
 #include "audio/stream_spec.hpp"
-#include "core/forwarding_lease.hpp"
 #include "core/room_connection.hpp"
 #include "livekit/audio_frame.h"
 #include "livekit/audio_source.h"
@@ -41,14 +40,15 @@ public:
   static constexpr std::chrono::milliseconds kDefaultPublishRetryInterval{250};
 
   static std::shared_ptr<TrackPublisher> create(
-    RoomConnection & connection, StreamSpec spec, ForwardingLease lease = {});
+    RoomConnection & connection,
+    StreamSpec spec,
+    std::chrono::milliseconds publish_retry_interval = kDefaultPublishRetryInterval);
 
   // Does not start a GStreamer input stream.
   TrackPublisher(
     RoomConnection & connection,
     StreamSpec spec,
-    std::chrono::milliseconds publish_retry_interval = kDefaultPublishRetryInterval,
-    ForwardingLease lease = {});
+    std::chrono::milliseconds publish_retry_interval = kDefaultPublishRetryInterval);
 
   ~TrackPublisher();
 
@@ -87,7 +87,6 @@ private:
 
   RoomConnection & connection_;
   StreamSpec spec_;
-  ForwardingLease lease_;
 
   // Guards stream handles, publication state, and late callbacks racing with close().
   mutable std::mutex mutex_;

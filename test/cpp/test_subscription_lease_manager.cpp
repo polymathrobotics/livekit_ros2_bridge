@@ -729,45 +729,6 @@ TEST(SubscriptionLeaseManagerTest, SameKeyWaiterExpiresWithoutPruneOrPublication
   EXPECT_TRUE(leases->state.published_data_calls.empty());
 }
 
-TEST(SubscriptionLeaseManagerTest, StalledUnpublishLeavesSimultaneousExpiryAvailableToNextPrune)
-{
-  auto leases = std::make_shared<ConcurrentLeases>(std::chrono::seconds(0));
-  leases->advertise("/first");
-  leases->advertise("/second");
-  sendHeartbeat(
-    leases->manager, leases->state, "alice", makeHeartbeat({makeTopicDemand("/first"), makeTopicDemand("/second")}));
-
-  auto entered = std::make_shared<std::promise<void>>();
-  std::promise<void> release;
-  leases->state.unpublish_data_track_hook =
-    [block = std::make_shared<std::atomic<bool>>(true), entered, resume = release.get_future().share()](const auto &) {
-      if (block->exchange(false)) {
-        entered->set_value();
-        resume.wait();
-      }
-    };
-  const auto tick = [leases]() {
-    if (leases->manager.needsPrune()) {
-      leases->manager.pruneExpiredLeases();
-    }
-  };
-  DetachedTask stalled(tick);
-  ASSERT_EQ(entered->get_future().wait_for(kConcurrencyTimeout), std::future_status::ready);
-  ASSERT_TRUE(test_support::finishesWithin(kConcurrencyTimeout, tick));
-  const auto retired = leases->session.unpublishedDataTrackNames();
-  ASSERT_EQ(retired.size(), 1U);
-
-  // The older prune must leave a replacement for the already retired key alone.
-  const auto topic = retired.front() == "lkros.data.first" ? "/first" : "/second";
-  ASSERT_TRUE(
-    test_support::finishesWithin(kConcurrencyTimeout, heartbeatTask(leases, "bob", {makeTopicDemand(topic)})));
-  ASSERT_EQ(leases->state.published_data_track_names.size(), 3U);
-  release.set_value();
-  ASSERT_TRUE(stalled.waitFor(kConcurrencyTimeout));
-  stalled.get();
-  EXPECT_EQ(leases->session.unpublishedDataTrackNames().size(), 2U);
-}
-
 TEST(SubscriptionLeaseManagerTest, PruneKeepsRenewedTargetWhileEarlierPublicationIsBlocked)
 {
   constexpr auto lease = std::chrono::milliseconds(500);
@@ -1820,26 +1781,13 @@ TEST_F(SubscriptionLeaseManagerHeartbeatTest, AdmissionBindsSessionAndRenewsNewT
   EXPECT_TRUE(state_->unpublished_data_track_names.empty());
 }
 
-TEST_F(SubscriptionLeaseManagerHeartbeatTest, PruneReclaimsDemandWithoutACompletionWorker)
-{
-  auto manager = makeLeaseManager(*node_, *fake_room_connection_, nullptr, nullptr, std::chrono::seconds(0));
-  ASSERT_TRUE(manager.acceptHeartbeat("alice", heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand("/queued")}))));
-  EXPECT_TRUE(manager.needsPrune());
-  manager.pruneExpiredLeases();
-  EXPECT_FALSE(manager.needsPrune());
-}
-
 TEST_F(SubscriptionLeaseManagerHeartbeatTest, ExpiredSessionCannotAuthenticateWhileWaitingForPrune)
 {
   auto manager = makeLeaseManager(*node_, *fake_room_connection_, nullptr, nullptr, std::chrono::seconds(0));
   const auto heartbeat = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand("/battery")}, "tab"));
-  EXPECT_FALSE(manager.needsPrune());
   EXPECT_FALSE(manager.acceptHeartbeat("alice", heartbeatPayloadBytes(makeHeartbeat({}, "tab"))));
-  EXPECT_TRUE(manager.needsPrune());
   EXPECT_FALSE(manager.acceptHeartbeat("", heartbeat));
   EXPECT_TRUE(manager.acceptHeartbeat("bob", heartbeat));
-  manager.pruneExpiredLeases();
-  EXPECT_FALSE(manager.needsPrune());
 }
 
 TEST_F(SubscriptionLeaseManagerHeartbeatTest, CompletionAfterShutdownDoesNotSendAStatus)
@@ -2241,12 +2189,13 @@ TEST_F(SubscriptionLeaseManagerEchoOnceTest, DispatchStopsAtLeaseExpiryEvenBefor
   const auto message = makeBatteryState();
   ASSERT_TRUE(publishUntil(executor_, publisher, message, [&]() { return !state_->pushed_data_track_frames.empty(); }));
 
-  sendHeartbeatAndClear(manager, "requester-1", heartbeat);
+  auto renewal = manager.acceptHeartbeat("requester-1", heartbeatPayloadBytes(heartbeat));
+  ASSERT_TRUE(renewal);
   EXPECT_EQ(manager.dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "requester-1"), EchoOnceResult::Sent);
   state_->sent_byte_streams.clear();
 
   // Direct RPCs can arrive while the executor has yet to run the prune timer.
-  ASSERT_TRUE(waitUntil([&]() { return manager.needsPrune(); }));
+  std::this_thread::sleep_until(renewal->expiry);
   EXPECT_TRUE(state_->unpublished_data_track_names.empty());
   EXPECT_EQ(manager.dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "requester-1"), EchoOnceResult::None);
   EXPECT_TRUE(state_->sent_byte_streams.empty());

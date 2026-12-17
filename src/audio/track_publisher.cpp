@@ -56,10 +56,9 @@ void tryUnpublish(RoomConnection & connection, const std::shared_ptr<livekit::Lo
 }  // namespace
 
 std::shared_ptr<TrackPublisher> TrackPublisher::create(
-  RoomConnection & connection, StreamSpec spec, ForwardingLease lease)
+  RoomConnection & connection, StreamSpec spec, std::chrono::milliseconds publish_retry_interval)
 {
-  auto publisher =
-    std::make_shared<TrackPublisher>(connection, std::move(spec), kDefaultPublishRetryInterval, std::move(lease));
+  auto publisher = std::make_shared<TrackPublisher>(connection, std::move(spec), publish_retry_interval);
   auto stream = std::make_unique<GStreamerStream>(publisher->spec_, *publisher);
   stream->start();
   publisher->gstreamer_stream_ = std::move(stream);
@@ -67,10 +66,9 @@ std::shared_ptr<TrackPublisher> TrackPublisher::create(
 }
 
 TrackPublisher::TrackPublisher(
-  RoomConnection & connection, StreamSpec spec, std::chrono::milliseconds publish_retry_interval, ForwardingLease lease)
+  RoomConnection & connection, StreamSpec spec, std::chrono::milliseconds publish_retry_interval)
 : connection_(connection)
 , spec_(std::move(spec))
-, lease_(std::move(lease))
 , publish_retry_interval_(publish_retry_interval)
 {}
 
@@ -112,16 +110,13 @@ void TrackPublisher::capture(const livekit::AudioFrame & frame)
     // risk is an SDK republish failure, which surfaces as a silent track gap
     // rather than being handled here.
     const auto now = std::chrono::steady_clock::now();
-    if (now < next_publish_attempt_ || lease_.expired()) {
+    if (now < next_publish_attempt_) {
       return;
     }
 
     try {
       auto source =
         std::make_shared<livekit::AudioSource>(frame.sampleRate(), frame.numChannels(), kAudioSourceQueueSizeMs);
-      if (lease_.expired()) {
-        return;
-      }
       auto track = connection_.publishAudioTrack(spec_.track_name, source, spec_.publish_options);
       source_ = std::move(source);
       track_ = std::move(track);
@@ -133,10 +128,6 @@ void TrackPublisher::capture(const livekit::AudioFrame & frame)
     }
   }
 
-  // Publishing can block past the deadline.
-  if (lease_.expired()) {
-    return;
-  }
   try {
     source_->captureFrame(frame);
   } catch (const std::exception & exc) {
