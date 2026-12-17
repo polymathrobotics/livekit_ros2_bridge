@@ -743,18 +743,23 @@ TEST_F(RuntimeTest, StopTimeCallbacksDoNotSubmitNewIngressAfterShutdownStarts)
   [[maybe_unused]] auto publisher =
     observer->create_publisher<sensor_msgs::msg::BatteryState>("/battery", rclcpp::QoS(10));
 
-  rclcpp::executors::SingleThreadedExecutor executor;
-  executor.add_node(harness->node);
-  executor.add_node(observer);
-  ASSERT_TRUE(waitForTopicType(executor, harness->node, "/battery", "sensor_msgs/msg/BatteryState"));
+  auto executor = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
+  executor->add_node(harness->node);
+  executor->add_node(observer);
+  ASSERT_TRUE(waitForTopicType(*executor, harness->node, "/battery", "sensor_msgs/msg/BatteryState"));
 
   test_support::ScopedLogCapture logs;
-  std::thread executor_thread([&executor]() { executor.spin(); });
-  EXPECT_TRUE(waitUntil([&executor]() { return executor.is_spinning(); }));
+  std::promise<void> stop;
+  DetachedTask spin([executor, node = harness->node, observer, stopped = stop.get_future()]() {
+    executor->spin_until_future_complete(stopped, std::chrono::seconds(5));
+  });
+  EXPECT_TRUE(waitUntil([&executor]() { return executor->is_spinning(); }));
   const bool destroyed =
     test_support::finishesWithin(std::chrono::seconds(1), [harness]() { harness->runtime.reset(); });
-  executor.cancel();
-  executor_thread.join();
+  stop.set_value();
+  executor->cancel();
+  ASSERT_TRUE(spin.waitFor(std::chrono::seconds(1))) << "Executor did not stop after runtime destruction";
+  spin.get();
 
   ASSERT_TRUE(destroyed);
   EXPECT_EQ(logs.countLines({"event=connection_state_changed"}), 0U);
