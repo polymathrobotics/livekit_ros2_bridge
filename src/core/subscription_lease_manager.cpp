@@ -719,10 +719,7 @@ void SubscriptionLeaseManager::pruneLeases()
     removeExpiredLeases(session_leases_, last_prune_);
     for (auto & [key, target] : subscriptions_) {
       const bool removed = removeExpiredLeases(target.leases, last_prune_);
-      if (target.busy) {
-        continue;
-      }
-      if (target.leases.empty()) {
+      if (target.needsRetirement()) {
         expired.push_back(key);
       } else if (removed) {
         target.applyInterval();
@@ -736,7 +733,7 @@ void SubscriptionLeaseManager::pruneLeases()
     {
       std::lock_guard<std::mutex> lock(mutex_);
       const auto it = subscriptions_.find(key);
-      if (it == subscriptions_.end() || it->second.busy || !it->second.leases.empty()) {
+      if (it == subscriptions_.end() || !it->second.needsRetirement()) {
         continue;
       }
       if (!it->second.subscription) {
