@@ -1082,6 +1082,37 @@ TEST(SubscriptionLeaseManagerTest, FailedLookupDoesNotContributeToSharedInterval
   EXPECT_EQ(extractPublishedStatusEntry(leases.state, "alice")["status"], "error");
 }
 
+TEST(SubscriptionLeaseManagerTest, RolledBackLeaseDoesNotWaitForAnotherRequestersPublication)
+{
+  auto leases = std::make_shared<ConcurrentLeases>();
+  leases->advertise("/independent");
+  const auto late = makeTopicDemand("/late");
+  auto older = leases->manager.acceptHeartbeat(
+    "alice", heartbeatPayloadBytes(makeHeartbeat({late, makeTopicDemand("/independent")})));
+  ASSERT_TRUE(older);
+  const auto failed = sendHeartbeatAndExtractStatus(leases->manager, leases->state, "alice", makeHeartbeat({late}));
+  ASSERT_EQ(failed["error"]["reason"], "not_found");
+  leases->state.published_data_calls.clear();
+
+  leases->advertise("/late");
+  BlockFirstPublication blocked(leases->session);
+  DetachedTask bob(heartbeatTask(leases, "bob", {late}));
+  ASSERT_TRUE(blocked.waitForEntry());
+
+  ASSERT_TRUE(test_support::finishesWithin(
+    kConcurrencyTimeout,
+    [leases, heartbeat = std::move(*older)]() mutable { leases->manager.completeHeartbeat(std::move(heartbeat)); }))
+    << "Alice waited for Bob's publication after losing her /late lease";
+  const auto statuses = extractPublishedStatusEnvelope(leases->state, "alice").at("subscriptions");
+  ASSERT_EQ(statuses.size(), 2U);
+  expectStatusEntry(statuses[0], "topic", "/late", "error");
+  expectStatusEntry(statuses[1], "topic", "/independent", "active");
+
+  blocked.release();
+  ASSERT_TRUE(bob.waitFor(kConcurrencyTimeout));
+  bob.get();
+}
+
 TEST(SubscriptionLeaseManagerTest, FailedLookupKeepsNewerLeaseForSameRequester)
 {
   ConcurrentLeases leases;
