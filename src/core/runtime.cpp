@@ -14,6 +14,7 @@
 
 #include "core/runtime.hpp"
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -21,9 +22,9 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -35,7 +36,6 @@
 #include "rclcpp/create_publisher.hpp"
 #include "rclcpp/create_timer.hpp"
 #include "utils/log_event.hpp"
-#include "utils/scope_exit.hpp"
 
 namespace livekit_ros2_bridge
 {
@@ -78,91 +78,7 @@ uint8_t diagnosticLevel(livekit::ConnectionState state)
   return diagnostic_msgs::msg::DiagnosticStatus::STALE;
 }
 
-template <typename Callback>
-void runGuardedCallback(
-  const rclcpp::Logger & logger, EventThrottle & throttle, const char * event_name, Callback && callback)
-{
-  try {
-    callback();
-  } catch (...) {
-    const std::size_t pending = throttle.record();
-    if (pending == 0U) {
-      return;
-    }
-
-    LogEvent(logger, event_name).fieldException("error", std::current_exception()).field("count", pending).error();
-  }
-}
-
 }  // namespace
-
-// LiveKit can block a publish until the SDK callback returns. A late operation
-// owns everything the manager borrows and never refers back to Runtime.
-struct Runtime::LeaseState : std::enable_shared_from_this<LeaseState>
-{
-  LeaseState(
-    NodeInterfaces interfaces,
-    std::unique_ptr<RoomConnection> connection,
-    RuntimeConfig runtime_config,
-    SubscriptionLeaseManager::Clock::duration duration)
-  : nodes(std::move(interfaces))
-  , config(std::move(runtime_config))
-  , room(std::move(connection))
-  , manager(
-      nodes.get_node_parameters_interface(),
-      nodes.get_node_topics_interface(),
-      nodes.get_node_graph_interface(),
-      *room,
-      config.access_policy,
-      &config.subscription_qos,
-      &config.video_stream,
-      &config.audio_stream,
-      duration)
-  {}
-
-  // Bound outstanding SDK calls even if the server never responds. The timer
-  // has its own allowance so a burst of reports cannot prevent expiry.
-  template <typename Callback>
-  void launch(
-    std::atomic<std::size_t> & active,
-    std::size_t limit,
-    EventThrottle & throttle,
-    const char * event,
-    Callback callback)
-  {
-    if (active.fetch_add(1) >= limit) {
-      --active;
-      if (const auto count = throttle.record()) {
-        LogEvent(nodes.get_node_logging_interface()->get_logger(), event)
-          .field("reason", "too_many_in_flight")
-          .field("limit", limit)
-          .field("count", count)
-          .warn();
-      }
-      return;
-    }
-    try {
-      std::thread([self = shared_from_this(), &active, &throttle, event, callback = std::move(callback)]() mutable {
-        const ScopeExit release([&active]() { --active; });
-        runGuardedCallback(
-          self->nodes.get_node_logging_interface()->get_logger(), throttle, event, [&]() { callback(self->manager); });
-      }).detach();
-    } catch (...) {
-      --active;
-      throw;
-    }
-  }
-
-  NodeInterfaces nodes;
-  RuntimeConfig config;
-  std::unique_ptr<RoomConnection> room;
-  SubscriptionLeaseManager manager;
-  EventThrottle prune_failed{kLogThrottle};
-  EventThrottle heartbeat_failed{kLogThrottle};
-  // Slots stay occupied across component reloads if the SDK never returns.
-  inline static std::atomic<std::size_t> prunes{0};
-  inline static std::atomic<std::size_t> heartbeats{0};
-};
 
 Runtime::Runtime(
   Runtime::NodeInterfaces interfaces,
@@ -171,21 +87,32 @@ Runtime::Runtime(
   SubscriptionLeaseManager::Clock::duration heartbeat_lease_duration)
 : clock_(interfaces.get_node_clock_interface()->get_clock())
 , logger_(interfaces.get_node_logging_interface()->get_logger())
-, leases_(std::make_shared<LeaseState>(interfaces, std::move(connection), std::move(config), heartbeat_lease_duration))
+, config_(std::move(config))
+, room_connection_(std::move(connection))
 , ros_topic_publisher_(
-    interfaces.get_node_topics_interface(), interfaces.get_node_graph_interface(), leases_->config.access_policy)
+    interfaces.get_node_topics_interface(), interfaces.get_node_graph_interface(), config_.access_policy)
 , ros_service_caller_(
     interfaces.get_node_base_interface(),
     interfaces.get_node_graph_interface(),
     interfaces.get_node_waitables_interface(),
-    leases_->config.rpc.service_call_default_timeout)
+    config_.rpc.service_call_default_timeout)
+, subscription_lease_manager_(
+    interfaces.get_node_parameters_interface(),
+    interfaces.get_node_topics_interface(),
+    interfaces.get_node_graph_interface(),
+    *room_connection_,
+    config_.access_policy,
+    &config_.subscription_qos,
+    &config_.video_stream,
+    &config_.audio_stream,
+    heartbeat_lease_duration)
 , rpc_router_(
     interfaces.get_node_graph_interface(),
-    leases_->config.access_policy,
+    config_.access_policy,
     ros_service_caller_,
-    leases_->manager,
-    makeCapabilityFeatures(leases_->config))
-, watchdog_(leases_->config.watchdog, logger_)
+    subscription_lease_manager_,
+    makeCapabilityFeatures(config_))
+, watchdog_(config_.watchdog, logger_)
 {
   try {
     start(interfaces);
@@ -196,30 +123,45 @@ Runtime::Runtime(
   }
 }
 
+// LiveKit may need the packet callback to return before a publish can finish.
+// Start each operation immediately or decline it. Runtime joins all started work.
+template <std::size_t Limit, typename Callback>
+void Runtime::startLeaseWork(
+  std::array<std::future<void>, Limit> & tasks, EventThrottle & throttle, const char * event, Callback callback)
+{
+  std::lock_guard<std::mutex> lock(lease_tasks_mutex_);
+  for (auto & task : tasks) {
+    if (!task.valid() || task.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+      task = std::async(std::launch::async, [this, &throttle, event, callback = std::move(callback)]() mutable {
+        runGuardedCallback(throttle, event, callback);
+      });
+      return;
+    }
+  }
+  if (const auto count = throttle.record()) {
+    LogEvent(logger_, event).field("reason", "too_many_in_flight").field("limit", Limit).field("count", count).warn();
+  }
+}
+
 void Runtime::start(NodeInterfaces interfaces)
 {
-  leases_->manager.startPruneTimer(
+  subscription_lease_manager_.startPruneTimer(
     interfaces.get_node_base_interface(), interfaces.get_node_timers_interface(), [this, gate = callback_gate_]() {
       (void)gate->run([this]() {
-        runGuardedCallback(logger_, leases_->prune_failed, "subscription_prune_failed", [this]() {
-          if (leases_->manager.needsPrune()) {
-            // Continue pruning unrelated targets while an earlier unpublish is stalled.
-            constexpr std::size_t kMaxPruneCalls = 4;
-            leases_->launch(
-              LeaseState::prunes,
-              kMaxPruneCalls,
-              leases_->prune_failed,
-              "subscription_prune_failed",
-              [](auto & manager) { manager.pruneExpiredLeases(); });
+        runGuardedCallback(prune_failed_throttle_, "subscription_prune_failed", [this]() {
+          if (subscription_lease_manager_.needsPrune()) {
+            startLeaseWork(prune_tasks_, prune_failed_throttle_, "subscription_prune_failed", [this]() {
+              subscription_lease_manager_.pruneExpiredLeases();
+            });
           }
         });
       });
     });
 
   // Created only when a sink is configured, so an unconfigured bridge ignores track events.
-  if (!leases_->config.audio_output.sink_fragment.empty()) {
+  if (!config_.audio_output.sink_fragment.empty()) {
     audio_output_manager_ =
-      std::make_unique<audio::AudioOutputManager>(*leases_->room, leases_->config.audio_output.sink_fragment);
+      std::make_unique<audio::AudioOutputManager>(*room_connection_, config_.audio_output.sink_fragment);
     LogEvent(logger_, "audio_out_enabled").info();
   }
 
@@ -232,12 +174,12 @@ void Runtime::start(NodeInterfaces interfaces)
     interfaces.get_node_base_interface().get(),
     interfaces.get_node_timers_interface().get());
 
-  const bool rpcs_registered = rpc_router_.registerRpcs(*leases_->room);
+  const bool rpcs_registered = rpc_router_.registerRpcs(*room_connection_);
   if (!rpcs_registered) {
     throw std::runtime_error("Failed to register required RPC methods");
   }
 
-  leases_->room->start(leases_->config.livekit, makeRoomCallbacks());
+  room_connection_->start(config_.livekit, makeRoomCallbacks());
 }
 
 Runtime::~Runtime()
@@ -251,33 +193,38 @@ void Runtime::shutdown()
   // Recovery callbacks are closed. Teardown can block past the watchdog deadline.
   watchdog_.stop();
   rpc_router_.beginShutdown();
-  leases_->manager.beginShutdown();
+  subscription_lease_manager_.beginShutdown();
   LogEvent(logger_, "node_shutdown_start").info();
   ros_service_caller_.shutdown();
   diagnostics_timer_.reset();
   callback_gate_->waitForIdle();
   rpc_router_.waitForHandlers();
-  // Normally retire tracks before disconnect. If an SDK call stalls, stopping
-  // the room must still be able to cancel it. No worker captures this Runtime.
-  constexpr auto kLeaseShutdownGrace = std::chrono::milliseconds(250);
-  try {
-    std::packaged_task<void()> retire([leases = leases_]() { leases->manager.shutdown(); });
-    auto done = retire.get_future();
-    std::thread(std::move(retire)).detach();
-    if (done.wait_for(kLeaseShutdownGrace) == std::future_status::ready) {
-      done.get();
-    } else {
-      LogEvent(logger_, "subscription_shutdown_timeout").warn();
-    }
-  } catch (...) {
-    LogEvent(logger_, "subscription_shutdown_failed").fieldException("error", std::current_exception()).error();
-  }
+  subscription_lease_manager_.shutdown();
+  // No callback can add work now. Releasing the last std::async futures joins
+  // the running calls while the manager, room and SDK are all still alive.
+  heartbeat_tasks_ = {};
+  prune_tasks_ = {};
   ros_topic_publisher_.shutdown();
   // Destroy the audio output manager before the room stops: it flips every
   // reader's stop flag and closes the streams so no reader thread outlives
   // this Runtime.
   audio_output_manager_.reset();
-  leases_->room->stop();
+  room_connection_->stop();
+}
+
+template <typename Callback>
+void Runtime::runGuardedCallback(EventThrottle & throttle, const char * event_name, Callback && callback)
+{
+  try {
+    callback();
+  } catch (...) {
+    const std::size_t pending = throttle.record();
+    if (pending == 0U) {
+      return;
+    }
+
+    LogEvent(logger_, event_name).fieldException("error", std::current_exception()).field("count", pending).error();
+  }
 }
 
 RoomEventCallbacks Runtime::makeRoomCallbacks()
@@ -289,7 +236,7 @@ RoomEventCallbacks Runtime::makeRoomCallbacks()
   };
   callbacks.on_user_packet_received = [this, gate](const livekit::UserDataPacketEvent & event) {
     (void)gate->run([this, &event]() {
-      runGuardedCallback(logger_, packet_handler_failed_throttle_, "livekit_packet_handler_failed", [this, &event]() {
+      runGuardedCallback(packet_handler_failed_throttle_, "livekit_packet_handler_failed", [this, &event]() {
         onUserPacketReceived(event);
       });
     });
@@ -297,10 +244,7 @@ RoomEventCallbacks Runtime::makeRoomCallbacks()
   callbacks.on_participant_disconnected = [this, gate](const livekit::ParticipantDisconnectedEvent & event) {
     (void)gate->run([this, &event]() {
       runGuardedCallback(
-        logger_,
-        participant_disconnected_failed_throttle_,
-        "livekit_participant_disconnected_failed",
-        [this, &event]() {
+        participant_disconnected_failed_throttle_, "livekit_participant_disconnected_failed", [this, &event]() {
           if (audio_output_manager_ != nullptr) {
             audio_output_manager_->onParticipantDisconnected(event);
           }
@@ -353,16 +297,14 @@ void Runtime::onUserPacketReceived(const livekit::UserDataPacketEvent & event)
   }
 
   if (topic == protocol::kHeartbeatTopic) {
-    // Renew in receipt order. Only the SDK-dependent work may finish out of order.
-    if (auto accepted = leases_->manager.acceptHeartbeat(requester, event.data)) {
-      constexpr std::size_t kMaxHeartbeatCalls = 64;
-      leases_->launch(
-        LeaseState::heartbeats,
-        kMaxHeartbeatCalls,
-        leases_->heartbeat_failed,
+    // Renew in receipt order before any slow track or status publication.
+    if (auto accepted = subscription_lease_manager_.acceptHeartbeat(requester, event.data)) {
+      startLeaseWork(
+        heartbeat_tasks_,
+        packet_handler_failed_throttle_,
         "livekit_packet_handler_failed",
-        [heartbeat = std::move(*accepted)](auto & manager) mutable {
-          manager.completeHeartbeat(std::move(heartbeat));
+        [this, heartbeat = std::move(*accepted)]() mutable {
+          subscription_lease_manager_.completeHeartbeat(std::move(heartbeat));
         });
     }
     return;

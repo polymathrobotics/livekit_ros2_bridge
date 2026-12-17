@@ -14,9 +14,13 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
+#include <future>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "core/connection_watchdog.hpp"
@@ -85,16 +89,24 @@ private:
   void onConnectionStateChanged(livekit::ConnectionState state);
   void publishDiagnostics();
   RoomEventCallbacks makeRoomCallbacks();
+  template <typename Callback>
+  void runGuardedCallback(EventThrottle & throttle, const char * event_name, Callback && callback);
+
+  template <std::size_t Limit, typename Callback>
+  void startLeaseWork(
+    std::array<std::future<void>, Limit> & tasks, EventThrottle & throttle, const char * event, Callback callback);
+
   static constexpr auto kLogThrottle = std::chrono::seconds(5);
 
   rclcpp::Clock::SharedPtr clock_;
   rclcpp::Logger logger_;
+  RuntimeConfig config_;
   // SDK callbacks and timers retain the gate and can only use this while it is open.
   std::shared_ptr<CallbackGate> callback_gate_ = std::make_shared<CallbackGate>();
-  struct LeaseState;
-  std::shared_ptr<LeaseState> leases_;
+  std::unique_ptr<RoomConnection> room_connection_;
   RosTopicPublisher ros_topic_publisher_;
   RosServiceCaller ros_service_caller_;
+  SubscriptionLeaseManager subscription_lease_manager_;
   std::unique_ptr<audio::AudioOutputManager> audio_output_manager_;
   RpcRouter rpc_router_;
   ConnectionWatchdog watchdog_;
@@ -102,8 +114,15 @@ private:
   rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diagnostics_publisher_;
   rclcpp::TimerBase::SharedPtr diagnostics_timer_;
 
+  // Only running operations occupy slots. Reserve separate capacity for expiry
+  // so a burst of heartbeats cannot prevent the timer from retiring tracks.
+  std::mutex lease_tasks_mutex_;
+  std::array<std::future<void>, 64> heartbeat_tasks_;
+  std::array<std::future<void>, 4> prune_tasks_;
+
   // Packets arrive on LiveKit SDK delegate threads, which the bridge cannot assume are serialized.
   EventThrottle unsupported_topic_throttle_{kLogThrottle};
+  EventThrottle prune_failed_throttle_{kLogThrottle};
   EventThrottle packet_handler_failed_throttle_{kLogThrottle};
   EventThrottle participant_disconnected_failed_throttle_{kLogThrottle};
 };
