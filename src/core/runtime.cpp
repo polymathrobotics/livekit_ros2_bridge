@@ -19,7 +19,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -44,6 +43,7 @@ namespace
 {
 
 constexpr auto kDiagnosticsPeriod = std::chrono::milliseconds(1000);
+constexpr auto kPruneInterval = std::chrono::seconds(1);
 
 template <typename StreamConfig>
 std::vector<std::string> otherSourceIds(const StreamConfig & config)
@@ -145,8 +145,9 @@ void Runtime::startLeaseWork(
 
 void Runtime::start(NodeInterfaces interfaces)
 {
-  subscription_lease_manager_.startPruneTimer(
-    interfaces.get_node_base_interface(), interfaces.get_node_timers_interface(), [this, gate = callback_gate_]() {
+  prune_timer_ = rclcpp::create_wall_timer(
+    kPruneInterval,
+    [this, gate = callback_gate_]() {
       (void)gate->run([this]() {
         runGuardedCallback(prune_failed_throttle_, "subscription_prune_failed", [this]() {
           if (subscription_lease_manager_.needsPrune()) {
@@ -156,7 +157,10 @@ void Runtime::start(NodeInterfaces interfaces)
           }
         });
       });
-    });
+    },
+    nullptr,
+    interfaces.get_node_base_interface().get(),
+    interfaces.get_node_timers_interface().get());
 
   // Created only when a sink is configured, so an unconfigured bridge ignores track events.
   if (!config_.audio_output.sink_fragment.empty()) {
@@ -197,6 +201,7 @@ void Runtime::shutdown()
   LogEvent(logger_, "node_shutdown_start").info();
   ros_service_caller_.shutdown();
   diagnostics_timer_.reset();
+  prune_timer_.reset();
   callback_gate_->waitForIdle();
   rpc_router_.waitForHandlers();
   subscription_lease_manager_.shutdown();

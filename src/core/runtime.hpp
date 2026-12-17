@@ -113,6 +113,7 @@ private:
   std::atomic<livekit::ConnectionState> connection_state_{livekit::ConnectionState::Disconnected};
   rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diagnostics_publisher_;
   rclcpp::TimerBase::SharedPtr diagnostics_timer_;
+  rclcpp::TimerBase::SharedPtr prune_timer_;
 
   // Only running operations occupy slots. Reserve separate capacity for expiry
   // so a burst of heartbeats cannot prevent the timer from retiring tracks.

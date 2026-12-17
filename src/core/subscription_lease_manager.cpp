@@ -33,7 +33,6 @@
 #include "protocol/constants.hpp"
 #include "protocol/subscriptions_json.hpp"
 #include "protocol/validation_error.hpp"
-#include "rclcpp/create_timer.hpp"
 #include "rclcpp/logging.hpp"
 #include "ros_interfaces/graph_lookup.hpp"
 #include "utils/log_event.hpp"
@@ -49,7 +48,6 @@ namespace
 {
 
 const auto kLogger = rclcpp::get_logger("livekit_ros2_bridge.subscription_lease_manager");
-constexpr auto kPruneInterval = std::chrono::seconds(1);
 constexpr const char * kLeaseExpiredReason = "lease_expired";
 constexpr const char * kShutdownError = "Subscription registry is shut down.";
 
@@ -282,28 +280,6 @@ void SubscriptionLeaseManager::handleHeartbeatPayload(
   if (auto accepted = acceptHeartbeat(requester_identity, payload)) {
     completeHeartbeat(std::move(*accepted));
   }
-}
-
-void SubscriptionLeaseManager::startPruneTimer(
-  rclcpp::node_interfaces::NodeBaseInterface::SharedPtr base,
-  rclcpp::node_interfaces::NodeTimersInterface::SharedPtr timers,
-  std::function<void()> run_prune)
-{
-  rclcpp::TimerBase::SharedPtr timer = rclcpp::create_wall_timer(
-    kPruneInterval,
-    [run_prune = std::move(run_prune)]() {
-      if (run_prune) {
-        run_prune();
-      }
-    },
-    nullptr,
-    base.get(),
-    timers.get());
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (shutdown_started_) {
-    return;
-  }
-  prune_timer_.swap(timer);
 }
 
 std::optional<std::string> SubscriptionLeaseManager::resolveIdentity(
@@ -619,7 +595,10 @@ void SubscriptionLeaseManager::Target::renew(const std::string & requester_ident
 {
   // Out-of-order completions must not overwrite a newer interval or shorten its lease.
   auto [it, inserted] = leases.try_emplace(requester_identity, lease);
-  if (!inserted && it->second.expiry < lease.expiry) {
+  if (!inserted) {
+    if (it->second.expiry >= lease.expiry) {
+      return;
+    }
     it->second = lease;
   }
   if (subscription) {
@@ -891,11 +870,9 @@ void SubscriptionLeaseManager::shutdown()
       ready.push_back(std::move(target.subscription));
     }
   }
-  auto timer = std::move(prune_timer_);
   session_leases_.clear();
   lock.unlock();
 
-  timer.reset();
   if (!ready.empty()) {
     LogEvent(kLogger, "subscription_registry_shutdown_begin").field("subscription_count", ready.size()).info();
     ready.clear();

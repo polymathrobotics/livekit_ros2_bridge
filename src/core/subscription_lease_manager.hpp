@@ -17,7 +17,6 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
-#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -31,13 +30,10 @@
 #include "core/access_policy.hpp"
 #include "protocol/echo_once.hpp"
 #include "protocol/subscriptions.hpp"
-#include "rclcpp/node_interfaces/node_base_interface.hpp"
 #include "rclcpp/node_interfaces/node_graph_interface.hpp"
 #include "rclcpp/node_interfaces/node_interfaces.hpp"
 #include "rclcpp/node_interfaces/node_parameters_interface.hpp"
-#include "rclcpp/node_interfaces/node_timers_interface.hpp"
 #include "rclcpp/node_interfaces/node_topics_interface.hpp"
-#include "rclcpp/timer.hpp"
 #include "utils/event_throttle.hpp"
 #include "video/stream_spec.hpp"
 
@@ -88,12 +84,6 @@ public:
     const audio::StreamConfig * audio_stream_config = nullptr,
     Clock::duration heartbeat_lease_duration = kDefaultLeaseDuration);
   ~SubscriptionLeaseManager();
-
-  // Creates the prune timer and invokes run_prune on each tick.
-  void startPruneTimer(
-    rclcpp::node_interfaces::NodeBaseInterface::SharedPtr base,
-    rclcpp::node_interfaces::NodeTimersInterface::SharedPtr timers,
-    std::function<void()> run_prune);
 
   struct AcceptedHeartbeat
   {
@@ -181,7 +171,6 @@ private:
   bool cleanup_started_ = false;
   bool shutdown_complete_ = false;
   std::size_t active_calls_ = 0U;
-  rclcpp::TimerBase::SharedPtr prune_timer_;
 
   // Browser-tab scoped leases resolve anonymous heartbeats when LiveKit omits identity.
   std::unordered_map<std::string, SessionLease> session_leases_;
