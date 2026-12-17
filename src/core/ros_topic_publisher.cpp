@@ -84,7 +84,9 @@ void RosTopicPublisher::handlePayload(const std::string & requester_identity, co
   }
 
   try {
-    publish(requester_identity, protocol::topic_publish::parse(payload));
+    // Keep a later packet from overtaking this one while it is decoded.
+    std::lock_guard<std::mutex> lock(mutex_);
+    publishLocked(requester_identity, protocol::topic_publish::parse(payload));
   } catch (const std::exception & exc) {
     const std::size_t pending = invalid_publish_request_throttle_.record();
     if (pending == 0U) {
@@ -104,8 +106,12 @@ void RosTopicPublisher::handlePayload(const std::string & requester_identity, co
 
 void RosTopicPublisher::publish(const std::string & requester_identity, const RosPublishRequest & request)
 {
-  // One critical section keeps create-and-publish atomic and preserves message order.
   std::lock_guard<std::mutex> lock(mutex_);
+  publishLocked(requester_identity, request);
+}
+
+void RosTopicPublisher::publishLocked(const std::string & requester_identity, const RosPublishRequest & request)
+{
   if (is_shutdown_) {
     return;
   }

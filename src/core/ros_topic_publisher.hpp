@@ -70,12 +70,14 @@ private:
 
   static constexpr auto kLogThrottle = std::chrono::seconds(5);
 
+  void publishLocked(const std::string & requester_identity, const RosPublishRequest & request);
+
   rclcpp::node_interfaces::NodeTopicsInterface::SharedPtr topics_;
   rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph_;
   AccessPolicy policy_;
   std::size_t max_topics_;
 
-  // Serializes the whole resolve-create-publish sequence and shutdown.
+  // Serializes packet decoding through publication with shutdown.
   std::mutex mutex_;
   bool is_shutdown_ = false;
   std::unordered_map<std::string, Entry> publishers_;

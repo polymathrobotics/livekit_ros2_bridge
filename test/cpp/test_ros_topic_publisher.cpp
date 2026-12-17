@@ -697,7 +697,7 @@ struct PausedPublishState final
   RosTopicPublisher publisher;
 };
 
-TEST(TopicPublisherTest, ConcurrentFirstPublishesCreateOnePublisherAndPreserveOrder)
+TEST(TopicPublisherTest, ConcurrentPayloadsCreateOnePublisherAndPreserveOrder)
 {
   const std::string topic =
     "/battery/concurrent_first_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
@@ -708,11 +708,11 @@ TEST(TopicPublisherTest, ConcurrentFirstPublishesCreateOnePublisherAndPreserveOr
   first_message.voltage = 48.5F;
   sensor_msgs::msg::BatteryState second_message;
   second_message.voltage = 49.5F;
-  const RosPublishRequest first_request = makeRequest(topic, first_message);
-  const RosPublishRequest second_request = makeRequest(topic, second_message);
+  const auto first_payload = makePayload(topic, first_message);
+  const auto second_payload = makePayload(topic, second_message);
   const ScopeExit release_pause_hook([state]() { state->pause_hook.release(); });
 
-  DetachedTask first_task([state, first_request]() { state->publisher.publish("alice", first_request); });
+  DetachedTask first_task([state, first_payload]() { state->publisher.handlePayload("alice", first_payload); });
   const auto sender = state->pause_hook.waitUntilPaused(kHangTimeout);
   ASSERT_TRUE(sender) << "first publish did not reach the pause hook";
   // ROS graph discovery can precede the DDS match needed for the first volatile sample.
@@ -720,10 +720,16 @@ TEST(TopicPublisherTest, ConcurrentFirstPublishesCreateOnePublisherAndPreserveOr
     [&]() { return sender->get_subscription_count() == 1U && state->subscription->get_publisher_count() == 1U; }))
     << "publisher did not match the observer subscription";
 
-  DetachedTask second_task([state, second_request]() { state->publisher.publish("alice", second_request); });
+  test_support::ScopedLogCapture logs;
+  DetachedTask second_task([state, second_payload]() {
+    state->publisher.handlePayload("alice", payloadBytes("{"));
+    state->publisher.handlePayload("alice", second_payload);
+  });
   ASSERT_TRUE(second_task.waitForStart(kHangTimeout)) << "second publish task did not start";
   EXPECT_FALSE(second_task.waitFor(kBlockedObservationWindow))
     << "second publish finished while the first publish was paused";
+  EXPECT_EQ(logs.countLines({"livekit_packet_rejected", "reason=invalid_publish_request"}), 0U)
+    << "the next packet was decoded while the first publish was paused";
 
   state->pause_hook.release();
   ASSERT_TRUE(first_task.waitFor(kHangTimeout)) << "first publish did not finish";
@@ -731,6 +737,7 @@ TEST(TopicPublisherTest, ConcurrentFirstPublishesCreateOnePublisherAndPreserveOr
   first_task.get();
   second_task.get();
 
+  EXPECT_EQ(logs.countLines({"livekit_packet_rejected", "reason=invalid_publish_request"}), 1U);
   ASSERT_TRUE(state->harness.spinUntil([&]() { return state->received_voltages.size() >= 2U; }));
   EXPECT_EQ(state->received_voltages, (std::vector<float>{48.5F, 49.5F}));
   EXPECT_EQ(state->harness.countPublishers(topic), 1U);
