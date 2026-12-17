@@ -622,45 +622,6 @@ TEST_F(RosServiceCallerTest, CancelForRequesterOnlySettlesMatchingCalls)
   caller.shutdown();
 }
 
-void expectDisconnectDuringDispatch(RosServiceCaller & caller, std::function<void()> & pause_dispatch)
-{
-  auto pending = caller.call("requester-1", makeSetBoolRequest("/pending", kStandardRequestTimeoutMs));
-  expectFuturePending(pending);
-
-  std::promise<void> paused;
-  std::promise<void> release;
-  pause_dispatch = [&paused, resume = release.get_future().share()]() {
-    paused.set_value();
-    EXPECT_EQ(resume.wait_for(kSpinTimeout), std::future_status::ready);
-  };
-  auto sending = std::async(std::launch::async, [&caller]() {
-    return caller.call("requester-2", makeSetBoolRequest("/new_client", kStandardRequestTimeoutMs));
-  });
-  EXPECT_EQ(paused.get_future().wait_for(kShutdownCoordinationTimeout), std::future_status::ready);
-  auto disconnect = std::async(std::launch::async, [&caller]() {
-    caller.cancelForRequester("requester-1");
-    caller.cancelForRequester("requester-2");
-  });
-  const auto disconnected = disconnect.wait_for(kShutdownCoordinationTimeout);
-  const auto settled = pending.wait_for(std::chrono::milliseconds(0));
-  release.set_value();
-  disconnect.get();
-  auto interrupted = sending.get();
-  pause_dispatch = nullptr;
-  EXPECT_EQ(disconnected, std::future_status::ready);
-  ASSERT_EQ(settled, std::future_status::ready);
-  EXPECT_EQ(expectRuntimeErrorMessage(pending), "Requester identity disconnected.");
-  ASSERT_EQ(interrupted.wait_for(std::chrono::milliseconds(0)), std::future_status::ready);
-  EXPECT_EQ(expectRuntimeErrorMessage(interrupted), "Requester identity disconnected.");
-}
-
-void expectInterruptedCallReleasedQuota(RosServiceCaller & caller)
-{
-  const auto request = makeSetBoolRequest("/new_client", kStandardRequestTimeoutMs);
-  saturateInflightQuota(caller, "requester-2", request, kMaxInflightPerRequester - 1);
-  expectReleasedInflightSlot(caller, "requester-2", request);
-}
-
 struct BlockingDispatch
 {
   class BlockingNodeBase final : public rclcpp::node_interfaces::NodeBase
@@ -756,13 +717,48 @@ TEST_F(RosServiceCallerTest, OtherClientsAndTheExecutorProgressWhileASendAwaitsR
   }));
 }
 
+void expectDisconnectDuringDispatch(
+  BlockingDispatch & dispatch, std::function<void()> & pause_dispatch, int expected_sends)
+{
+  auto & caller = dispatch.caller;
+  auto pending = caller.call("requester-1", makeSetBoolRequest("/pending", kStandardRequestTimeoutMs));
+  expectFuturePending(pending);
+
+  std::promise<void> paused;
+  std::promise<void> release;
+  pause_dispatch = [&paused, resume = release.get_future().share()]() {
+    paused.set_value();
+    EXPECT_EQ(resume.wait_for(kSpinTimeout), std::future_status::ready);
+  };
+  const auto request = makeSetBoolRequest("/new_client", kStandardRequestTimeoutMs);
+  auto sending = std::async(std::launch::async, [&]() { return caller.call("requester-2", request); });
+  EXPECT_EQ(paused.get_future().wait_for(kShutdownCoordinationTimeout), std::future_status::ready);
+  auto disconnect = std::async(std::launch::async, [&caller]() {
+    caller.cancelForRequester("requester-1");
+    caller.cancelForRequester("requester-2");
+  });
+  const auto disconnected = disconnect.wait_for(kShutdownCoordinationTimeout);
+  const auto settled = pending.wait_for(std::chrono::milliseconds(0));
+  release.set_value();
+  disconnect.get();
+  auto interrupted = sending.get();
+  pause_dispatch = nullptr;
+  EXPECT_EQ(dispatch.sent, expected_sends);
+  EXPECT_EQ(disconnected, std::future_status::ready);
+  ASSERT_EQ(settled, std::future_status::ready);
+  EXPECT_EQ(expectRuntimeErrorMessage(pending), "Requester identity disconnected.");
+  ASSERT_EQ(interrupted.wait_for(std::chrono::milliseconds(0)), std::future_status::ready);
+  EXPECT_EQ(expectRuntimeErrorMessage(interrupted), "Requester identity disconnected.");
+
+  saturateInflightQuota(caller, "requester-2", request, kMaxInflightPerRequester - 1);
+  expectReleasedInflightSlot(caller, "requester-2", request);
+}
+
 TEST_F(RosServiceCallerTest, DisconnectSettlesInflightCallWhileAnotherClientIsBeingCreated)
 {
   ASSERT_TRUE(test_support::finishesWithin(2 * kSpinTimeout + kShutdownCoordinationTimeout, []() {
     BlockingDispatch dispatch;
-    expectDisconnectDuringDispatch(dispatch.caller, dispatch.base->on_create);
-    EXPECT_EQ(dispatch.sent, 1);  // Only requester-1 reached ROS.
-    expectInterruptedCallReleasedQuota(dispatch.caller);
+    expectDisconnectDuringDispatch(dispatch, dispatch.base->on_create, 1);  // Only requester-1 reached ROS.
   }));
 }
 
@@ -770,8 +766,7 @@ TEST_F(RosServiceCallerTest, DisconnectSettlesInflightCallWhileAnotherRequestIsB
 {
   ASSERT_TRUE(test_support::finishesWithin(2 * kSpinTimeout + kShutdownCoordinationTimeout, []() {
     BlockingDispatch dispatch;
-    expectDisconnectDuringDispatch(dispatch.caller, dispatch.on_send);
-    expectInterruptedCallReleasedQuota(dispatch.caller);
+    expectDisconnectDuringDispatch(dispatch, dispatch.on_send, 2);
   }));
 }
 

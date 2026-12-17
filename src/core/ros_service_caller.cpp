@@ -509,6 +509,36 @@ public:
     return {};
   }
 
+private:
+  void setDeadline(std::optional<std::chrono::steady_clock::time_point> deadline)
+  {
+    std::lock_guard<std::mutex> lock(timer_mutex_);
+    if (!deadline.has_value()) {
+      const rcl_ret_t ret = rcl_timer_cancel(&deadline_timer_);
+      if (ret != RCL_RET_OK) {
+        rclcpp::exceptions::throw_from_rcl_error(ret, "Failed to cancel service deadline timer");
+      }
+      return;
+    }
+
+    auto duration = std::chrono::duration_cast<std::chrono::nanoseconds>(*deadline - std::chrono::steady_clock::now());
+    if (duration < std::chrono::nanoseconds(1)) {
+      duration = std::chrono::nanoseconds(1);
+    }
+
+    int64_t old_period = 0;
+    rcl_ret_t ret = rcl_timer_exchange_period(&deadline_timer_, duration.count(), &old_period);
+    if (ret != RCL_RET_OK) {
+      rclcpp::exceptions::throw_from_rcl_error(ret, "Failed to update service deadline timer period");
+    }
+
+    ret = rcl_timer_reset(&deadline_timer_);
+    if (ret != RCL_RET_OK) {
+      rclcpp::exceptions::throw_from_rcl_error(ret, "Failed to reset service deadline timer");
+    }
+  }
+
+public:
   void wake()
   {
     if (!beginUse()) {
@@ -650,34 +680,6 @@ private:
     callReadyDeadlineTimer();
     impl_.drainResponses(clients_);
     setDeadline(impl_.expireCallsAndNextDeadline());
-  }
-
-  void setDeadline(std::optional<std::chrono::steady_clock::time_point> deadline)
-  {
-    std::lock_guard<std::mutex> lock(timer_mutex_);
-    if (!deadline.has_value()) {
-      const rcl_ret_t ret = rcl_timer_cancel(&deadline_timer_);
-      if (ret != RCL_RET_OK) {
-        rclcpp::exceptions::throw_from_rcl_error(ret, "Failed to cancel service deadline timer");
-      }
-      return;
-    }
-
-    auto duration = std::chrono::duration_cast<std::chrono::nanoseconds>(*deadline - std::chrono::steady_clock::now());
-    if (duration < std::chrono::nanoseconds(1)) {
-      duration = std::chrono::nanoseconds(1);
-    }
-
-    int64_t old_period = 0;
-    rcl_ret_t ret = rcl_timer_exchange_period(&deadline_timer_, duration.count(), &old_period);
-    if (ret != RCL_RET_OK) {
-      rclcpp::exceptions::throw_from_rcl_error(ret, "Failed to update service deadline timer period");
-    }
-
-    ret = rcl_timer_reset(&deadline_timer_);
-    if (ret != RCL_RET_OK) {
-      rclcpp::exceptions::throw_from_rcl_error(ret, "Failed to reset service deadline timer");
-    }
   }
 
   void callReadyDeadlineTimer()
