@@ -17,10 +17,12 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -51,7 +53,6 @@
 #include "ros_interfaces/message_type_support.hpp"
 #include "ros_interfaces/service_type_support.hpp"
 #include "rosidl_runtime_cpp/message_initialization.hpp"
-#include "utils/callback_gate.hpp"
 #include "utils/event_throttle.hpp"
 #include "utils/log_event.hpp"
 #include "utils/scope_exit.hpp"
@@ -70,6 +71,8 @@ constexpr int kMaxInflightPerRequester = 4;
 constexpr std::size_t kMaxCachedServiceClients = 256U;
 constexpr char kAnyServiceLogValue[] = "*";
 constexpr char kInflightLimitReachedError[] = "Requester identity service call limit reached.";
+constexpr char kRequesterDisconnectedError[] = "Requester identity disconnected.";
+constexpr char kShutdownError[] = "Service caller shut down.";
 constexpr int kReadyEntityId = 0;
 const auto kLogger = rclcpp::get_logger("livekit_ros2_bridge.ros_service_caller");
 
@@ -164,6 +167,9 @@ struct ServiceClient : public rclcpp::ClientBase
 
   std::string interface_type;
   std::shared_ptr<ServiceTypeSupport> support;
+  // A response can arrive before send_request returns its sequence number.
+  std::mutex dispatch_mutex;
+  std::atomic<bool> sending{false};
 };
 
 struct InflightKey
@@ -190,6 +196,12 @@ struct InflightKeyHash
 
 struct RosServiceCaller::Impl
 {
+  struct PendingCall
+  {
+    std::string requester;
+    bool disconnected = false;
+  };
+
   struct InflightCall
   {
     // Keep the rcl client and type support alive until settlement.
@@ -199,37 +211,6 @@ struct RosServiceCaller::Impl
     std::string requester;
     std::promise<Response> promise;
     std::chrono::steady_clock::time_point deadline;
-  };
-
-  class InflightReservation
-  {
-  public:
-    InflightReservation(Impl & impl, const std::string & requester)
-    : impl_(impl)
-    , requester_(requester)
-    {
-      impl_.reserveInflightSlot(requester_);
-    }
-
-    ~InflightReservation()
-    {
-      if (active_) {
-        impl_.releaseInflightSlot(requester_);
-      }
-    }
-
-    InflightReservation(const InflightReservation &) = delete;
-    InflightReservation & operator=(const InflightReservation &) = delete;
-
-    void commit()
-    {
-      active_ = false;
-    }
-
-  private:
-    Impl & impl_;
-    const std::string & requester_;
-    bool active_ = true;
   };
 
   class ServiceWaitable;
@@ -242,15 +223,16 @@ struct RosServiceCaller::Impl
     rclcpp::node_interfaces::NodeBaseInterface::SharedPtr base,
     rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
     rclcpp::node_interfaces::NodeWaitablesInterface::SharedPtr waitables,
-    std::chrono::milliseconds default_timeout);
+    std::chrono::milliseconds default_timeout,
+    SendRequest send_request);
 
   ClientPtr getClient(const std::string & service, const std::string & interface_type);
   void reserveInflightSlot(const std::string & requester);
   void releaseInflightSlot(const std::string & requester);
-  void executeWaitable();
-  void drainResponses();
-  void syncWaitableLocked(bool wake = true);
-  void detachWaitable();
+  std::vector<ClientPtr> snapshotClients();
+  void drainResponses(const std::vector<ClientPtr> & clients);
+  InflightIter findLiveCall(const InflightKey & key);
+  std::optional<std::chrono::steady_clock::time_point> expireCallsAndNextDeadline();
 
   template <typename ShouldFailFn>
   void failMatchingCalls(
@@ -303,19 +285,26 @@ struct RosServiceCaller::Impl
   rclcpp::node_interfaces::NodeWaitablesInterface::SharedPtr waitables;
   // Deadline of a request without a positive timeout.
   std::chrono::milliseconds default_timeout;
-  rclcpp::CallbackGroup::SharedPtr callback_group;
+  SendRequest send_request;
+  const rclcpp::CallbackGroup::SharedPtr callback_group;
+  // Serialize type support lookup and rcl_client_init only on cache misses.
+  std::mutex creation_mutex;
+  ros_interfaces::ServiceTypeSupportCache type_supports;
+  // rmw_deserialize does not guarantee thread safety for shared type support.
+  std::mutex deserialize_mutex;
+  // Never wait for client creation, dispatch or a response under state_mutex.
+  std::mutex state_mutex;
   std::shared_ptr<ServiceWaitable> waitable;
   std::unordered_map<std::string, ClientPtr> cached_clients;
-  ros_interfaces::ServiceTypeSupportCache type_supports;
+  std::condition_variable pending_idle;
+  bool shutting_down = false;
+  std::list<PendingCall> pending_calls;
   InflightMap inflight_calls;
   std::unordered_map<std::string, int> inflight_counts;
-  std::mutex state_mutex;
-  CallbackGate waitable_callback_gate{CallbackGate::Concurrency::Exclusive};
-  std::mutex waitable_lifecycle_mutex;
   EventThrottle late_response_throttle{kLogThrottle};
 };
 
-// Executor-owned wait sets consume client snapshots published by caller threads.
+// The executor refreshes its client snapshot and deadline together on each wake.
 class RosServiceCaller::Impl::ServiceWaitable final : public rclcpp::Waitable
 {
 public:
@@ -520,22 +509,9 @@ public:
     return {};
   }
 
-  void setClients(std::vector<ClientPtr> clients)
-  {
-    if (!beginUse()) {
-      return;
-    }
-    const ScopeExit finish([this]() { endUse(); });
-    std::lock_guard<std::mutex> lock(clients_mutex_);
-    pending_clients_.emplace(std::move(clients));
-  }
-
+private:
   void setDeadline(std::optional<std::chrono::steady_clock::time_point> deadline)
   {
-    if (!beginUse()) {
-      return;
-    }
-    const ScopeExit finish([this]() { endUse(); });
     std::lock_guard<std::mutex> lock(timer_mutex_);
     if (!deadline.has_value()) {
       const rcl_ret_t ret = rcl_timer_cancel(&deadline_timer_);
@@ -562,12 +538,14 @@ public:
     }
   }
 
+public:
   void wake()
   {
     if (!beginUse()) {
       return;
     }
     const ScopeExit finish([this]() { endUse(); });
+    refresh_pending_ = true;
     guard_condition_->trigger();
     std::function<void(size_t, int)> callback;
 
@@ -617,9 +595,20 @@ private:
       throw std::invalid_argument("wait set is null");
     }
 
+    // A ready reply, deadline or pending refresh would repeatedly wake the
+    // executor while this group is busy. rclcpp wakes it when the group is free.
+    if (!impl_.callback_group->can_be_taken_from()) {
+      return;
+    }
+
     {
       std::lock_guard<std::mutex> lock(clients_mutex_);
       for (const auto & client : clients_) {
+        // A ready reply would otherwise spin the executor until registration.
+        // The sending thread wakes us again after releasing dispatch_mutex.
+        if (client->sending) {
+          continue;
+        }
         const rcl_ret_t ret = rcl_wait_set_add_client(wait_set, client->get_client_handle().get(), nullptr);
         if (ret != RCL_RET_OK) {
           rclcpp::exceptions::throw_from_rcl_error(ret, "Failed to add service client to wait set");
@@ -640,6 +629,11 @@ private:
 #else
     guard_condition_->add_to_wait_set(wait_set);
 #endif
+    // spin_once() can consume a guard trigger but execute a different ready
+    // callback. Keep the refresh ready until executeReady() actually runs.
+    if (refresh_pending_) {
+      guard_condition_->trigger();
+    }
   }
 
   bool isReady(const rcl_wait_set_t * wait_set)
@@ -682,20 +676,16 @@ private:
 
   void executeReady()
   {
-    applyPendingClients();
-    callReadyDeadlineTimer();
-    impl_.executeWaitable();
-  }
-
-  void applyPendingClients()
-  {
-    std::lock_guard<std::mutex> lock(clients_mutex_);
-    if (!pending_clients_.has_value()) {
-      return;
+    refresh_pending_ = false;
+    // The default mutually exclusive callback group serializes executions.
+    // Wait-set construction and readiness checks can also read the snapshot.
+    {
+      std::lock_guard<std::mutex> lock(clients_mutex_);
+      clients_ = impl_.snapshotClients();
     }
-
-    clients_ = std::move(*pending_clients_);
-    pending_clients_.reset();
+    callReadyDeadlineTimer();
+    impl_.drainResponses(clients_);
+    setDeadline(impl_.expireCallsAndNextDeadline());
   }
 
   void callReadyDeadlineTimer()
@@ -731,11 +721,11 @@ private:
 
   rclcpp::Context::SharedPtr context_;
   rclcpp::GuardCondition::SharedPtr guard_condition_;
+  std::atomic<bool> refresh_pending_{false};
   rclcpp::Clock::SharedPtr deadline_clock_;
   rcl_timer_t deadline_timer_;
   std::mutex clients_mutex_;
   std::vector<ClientPtr> clients_;
-  std::optional<std::vector<ClientPtr>> pending_clients_;
   std::mutex timer_mutex_;
   std::mutex callback_mutex_;
   std::function<void(size_t, int)> on_ready_;
@@ -747,11 +737,13 @@ RosServiceCaller::Impl::Impl(
   rclcpp::node_interfaces::NodeBaseInterface::SharedPtr base,
   rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
   rclcpp::node_interfaces::NodeWaitablesInterface::SharedPtr waitables,
-  std::chrono::milliseconds default_timeout)
+  std::chrono::milliseconds default_timeout,
+  SendRequest send_request)
 : base(std::move(base))
 , graph(std::move(graph))
 , waitables(std::move(waitables))
 , default_timeout(default_timeout)
+, send_request(std::move(send_request))
 , callback_group(this->base->get_default_callback_group())
 {
   waitable = std::make_shared<ServiceWaitable>(*this, this->base->get_context());
@@ -762,8 +754,10 @@ RosServiceCaller::RosServiceCaller(
   rclcpp::node_interfaces::NodeBaseInterface::SharedPtr base,
   rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
   rclcpp::node_interfaces::NodeWaitablesInterface::SharedPtr waitables,
-  std::chrono::milliseconds default_timeout)
-: impl_(std::make_unique<Impl>(std::move(base), std::move(graph), std::move(waitables), default_timeout))
+  std::chrono::milliseconds default_timeout,
+  SendRequest send_request)
+: impl_(std::make_unique<Impl>(
+    std::move(base), std::move(graph), std::move(waitables), default_timeout, std::move(send_request)))
 {}
 
 RosServiceCaller::~RosServiceCaller()
@@ -777,52 +771,77 @@ std::future<RosServiceCaller::Response> RosServiceCaller::call(
   std::promise<Response> promise;
   auto future = promise.get_future();
 
-  std::string interface_type;
-
-  if (impl_->waitable_callback_gate.isClosed()) {
-    const std::runtime_error exc("Service caller is shut down.");
-    logRejectedCall(request, requester, interface_type, "shutdown", exc, false);
-    promise.set_exception(std::make_exception_ptr(exc));
-    return future;
-  }
-
-  if (requester.empty()) {
-    const std::invalid_argument exc("requester_identity is required");
-    logRejectedCall(request, requester, interface_type, "missing_requester_identity", exc, false);
-    promise.set_exception(std::make_exception_ptr(exc));
-    return future;
-  }
-
+  Impl::ClientPtr client;
+  std::unique_lock<std::mutex> dispatch_lock;
+  std::shared_ptr<Impl::ServiceWaitable> waitable;
+  std::unique_ptr<MessageBuffer> body;
   try {
-    try {
-      interface_type = request.interface_type;
-      if (interface_type.empty()) {
-        interface_type =
-          ros_interfaces::requireSingleType(impl_->graph->get_service_names_and_types(), request.name, "service");
+    std::unique_lock<std::mutex> lock(impl_->state_mutex);
+    std::string interface_type = request.interface_type;
+    const auto reject_if_shutdown = [&]() {
+      if (!impl_->shutting_down) {
+        return false;
       }
-    } catch (const std::exception & exc) {
-      logRejectedCall(request, requester, interface_type, "interface_type_resolution_failed", exc);
-      throw;
-    }
-
-    std::lock_guard<std::mutex> lock(impl_->state_mutex);
-    if (impl_->waitable_callback_gate.isClosed()) {
       const std::runtime_error exc("Service caller is shut down.");
       logRejectedCall(request, requester, interface_type, "shutdown", exc, false);
+      promise.set_exception(std::make_exception_ptr(exc));
+      return true;
+    };
+    if (reject_if_shutdown()) {
+      return future;
+    }
+    if (requester.empty()) {
+      const std::invalid_argument exc("requester_identity is required");
+      logRejectedCall(request, requester, interface_type, "missing_requester_identity", exc, false);
       throw exc;
     }
 
-    // Hold quota until inflight_calls takes over release ownership.
-    Impl::InflightReservation reservation = [&]() -> Impl::InflightReservation {
+    // Keep the call visible to disconnects from discovery through the send.
+    auto & pending = impl_->pending_calls;
+    const auto call = pending.insert(pending.end(), {requester});
+    bool reserved = false;
+    const ScopeExit remove_call([&]() {
+      if (!lock.owns_lock()) {
+        lock.lock();
+      }
+      pending.erase(call);
+      if (reserved) {
+        impl_->releaseInflightSlot(requester);
+      }
+      if (impl_->shutting_down && pending.empty()) {
+        impl_->pending_idle.notify_all();
+      }
+    });
+
+    if (interface_type.empty()) {
+      lock.unlock();
       try {
-        return Impl::InflightReservation(*impl_, requester);
-      } catch (const std::runtime_error & exc) {
-        logRejectedCall(request, requester, interface_type, "requester_inflight_limit_reached", exc, false);
+        interface_type =
+          ros_interfaces::requireSingleType(impl_->graph->get_service_names_and_types(), request.name, "service");
+      } catch (const std::exception & exc) {
+        logRejectedCall(request, requester, interface_type, "interface_type_resolution_failed", exc);
         throw;
       }
-    }();
+      lock.lock();
+      if (reject_if_shutdown()) {
+        return future;
+      }
+      if (call->disconnected) {
+        throw std::runtime_error(kRequesterDisconnectedError);
+      }
+    }
+
+    // Hold quota until inflight_calls takes over release ownership.
+    try {
+      impl_->reserveInflightSlot(requester);
+      reserved = true;
+    } catch (const std::runtime_error & exc) {
+      logRejectedCall(request, requester, interface_type, "requester_inflight_limit_reached", exc, false);
+      throw;
+    }
+    lock.unlock();
+
     InflightKey key;
-    Impl::ClientPtr client;
     try {
       try {
         client = impl_->getClient(request.name, interface_type);
@@ -830,18 +849,32 @@ std::future<RosServiceCaller::Response> RosServiceCaller::call(
         throw std::runtime_error(std::string("Failed creating service client: ") + exc.what());
       }
 
-      std::unique_ptr<MessageBuffer> body;
       try {
         auto serialized = request.payload;
         body = std::make_unique<MessageBuffer>(
           client->support->request.members, rosidl_runtime_cpp::MessageInitialization::ZERO);
+        std::lock_guard<std::mutex> deserialize_lock(impl_->deserialize_mutex);
         client->support->request.serializer.deserialize_message(&serialized, body->data());
       } catch (const std::exception & exc) {
         throw std::runtime_error(std::string("Failed to build service request: ") + exc.what());
       }
 
+      // Exclude takes on this client until the sequence number is registered.
+      dispatch_lock = std::unique_lock<std::mutex>(client->dispatch_mutex);
+      lock.lock();
+      if (reject_if_shutdown()) {
+        return future;
+      }
+      if (call->disconnected) {
+        promise.set_exception(std::make_exception_ptr(std::runtime_error(kRequesterDisconnectedError)));
+        return future;
+      }
+      client->sending = true;
+      waitable = impl_->waitable;
+      lock.unlock();
+
       std::int64_t sequence_number = 0;
-      const rcl_ret_t ret = rcl_send_request(client->get_client_handle().get(), body->data(), &sequence_number);
+      const rcl_ret_t ret = impl_->send_request(client->get_client_handle().get(), body->data(), &sequence_number);
       if (ret != RCL_RET_OK) {
         rclcpp::exceptions::throw_from_rcl_error(ret, "failed to send request");
       }
@@ -858,6 +891,14 @@ std::future<RosServiceCaller::Response> RosServiceCaller::call(
       throw;
     }
 
+    // Shutdown or a disconnect may have settled all other calls during the send.
+    lock.lock();
+    if (call->disconnected) {
+      throw std::runtime_error(kRequesterDisconnectedError);
+    }
+    if (impl_->shutting_down) {
+      throw std::runtime_error(kShutdownError);
+    }
     if (impl_->inflight_calls.find(key) != impl_->inflight_calls.end()) {
       throw std::runtime_error("Duplicate pending service call key.");
     }
@@ -876,13 +917,17 @@ std::future<RosServiceCaller::Response> RosServiceCaller::call(
         std::move(promise),
         std::chrono::steady_clock::now() + timeout,
       });
-    reservation.commit();
-    impl_->syncWaitableLocked();
-  } catch (const std::exception &) {
+    reserved = false;
+  } catch (...) {
     promise.set_exception(std::current_exception());
-    return future;
   }
 
+  // Even a failed or cancelled send may have kept another reply out of the wait set.
+  if (waitable != nullptr) {
+    client->sending = false;
+    dispatch_lock.unlock();
+    waitable->wake();
+  }
   return future;
 }
 
@@ -892,24 +937,38 @@ void RosServiceCaller::cancelForRequester(const std::string & requester)
     return;
   }
   std::lock_guard<std::mutex> lock(impl_->state_mutex);
+  for (auto & call : impl_->pending_calls) {
+    if (call.requester == requester) {
+      call.disconnected = true;
+    }
+  }
   impl_->failMatchingCalls(
     [&requester](const Impl::InflightCall & call) { return call.requester == requester; },
-    "Requester identity disconnected.",
+    kRequesterDisconnectedError,
     "requester_disconnected",
     false,
     requester.c_str());
-  impl_->syncWaitableLocked();
+  // Removing calls can only postpone the next deadline. Let the executor
+  // refresh the timer on its next wake without waiting on any ROS client.
 }
 
 void RosServiceCaller::shutdown()
 {
-  // shutdown() may run from executeWaitable(); same-thread reentry must not wait on itself.
-  (void)impl_->waitable_callback_gate.closeAndWait(CallbackGate::WaitMode::ExcludingCurrentThread);
-  impl_->detachWaitable();
+  std::unique_lock<std::mutex> lock(impl_->state_mutex);
+  impl_->shutting_down = true;
+  impl_->failMatchingCalls([](const Impl::InflightCall &) { return true; }, kShutdownError, "shutdown");
+  impl_->pending_idle.wait(lock, [this]() { return impl_->pending_calls.empty(); });
+  if (impl_->waitable == nullptr) {
+    return;
+  }
 
-  std::lock_guard<std::mutex> lock(impl_->state_mutex);
-  impl_->failMatchingCalls([](const Impl::InflightCall &) { return true; }, "Service caller shut down.", "shutdown");
+  auto waitable = std::move(impl_->waitable);
+  auto node_waitables = std::move(impl_->waitables);
 
+  lock.unlock();
+  node_waitables->remove_waitable(waitable, impl_->callback_group);
+  waitable->stopAndWait();
+  // No pending dispatch or active waitable can access the cache now.
   impl_->cached_clients.clear();
 }
 
@@ -917,17 +976,28 @@ RosServiceCaller::Impl::ClientPtr RosServiceCaller::Impl::getClient(
   const std::string & service, const std::string & interface_type)
 {
   const std::string key = service + ":" + interface_type;
-  auto it = cached_clients.find(key);
-  if (it != cached_clients.end()) {
-    return it->second;
-  }
+  const auto find_cached = [&]() -> ClientPtr {
+    std::lock_guard<std::mutex> lock(state_mutex);
+    if (auto it = cached_clients.find(key); it != cached_clients.end()) {
+      return it->second;
+    }
+    if (cached_clients.size() >= kMaxCachedServiceClients) {
+      throw std::runtime_error("Service client cache limit reached.");
+    }
+    return nullptr;
+  };
 
-  if (cached_clients.size() >= kMaxCachedServiceClients) {
-    throw std::runtime_error("Service client cache limit reached.");
+  if (auto client = find_cached()) {
+    return client;
+  }
+  std::lock_guard<std::mutex> creation_lock(creation_mutex);
+  if (auto client = find_cached()) {
+    return client;
   }
 
   auto support = type_supports.get(interface_type);
   auto entry = std::make_shared<ServiceClient>(service, interface_type, support, base.get(), graph);
+  std::lock_guard<std::mutex> lock(state_mutex);
   return cached_clients.emplace(key, std::move(entry)).first->second;
 }
 
@@ -953,35 +1023,9 @@ void RosServiceCaller::Impl::releaseInflightSlot(const std::string & requester)
   it->second -= 1;
 }
 
-void RosServiceCaller::Impl::executeWaitable()
+std::vector<RosServiceCaller::Impl::ClientPtr> RosServiceCaller::Impl::snapshotClients()
 {
-  (void)waitable_callback_gate.run([this]() {
-    std::lock_guard<std::mutex> lock(state_mutex);
-    if (waitable_callback_gate.isClosed()) {
-      return;
-    }
-
-    drainResponses();
-    const auto now = std::chrono::steady_clock::now();
-    failMatchingCalls(
-      [now](const InflightCall & call) { return now >= call.deadline; }, "Service call timed out.", "timeout", true);
-
-    syncWaitableLocked(false);
-  });
-}
-
-void RosServiceCaller::Impl::syncWaitableLocked(bool wake)
-{
-  std::shared_ptr<ServiceWaitable> current;
-  {
-    std::lock_guard<std::mutex> lock(waitable_lifecycle_mutex);
-    current = waitable;
-  }
-
-  if (current == nullptr) {
-    return;
-  }
-
+  std::lock_guard<std::mutex> lock(state_mutex);
   std::vector<ClientPtr> clients;
   clients.reserve(cached_clients.size());
   for (const auto & [key, client] : cached_clients) {
@@ -989,8 +1033,15 @@ void RosServiceCaller::Impl::syncWaitableLocked(bool wake)
     clients.push_back(client);
   }
 
-  current->setClients(std::move(clients));
+  return clients;
+}
 
+std::optional<std::chrono::steady_clock::time_point> RosServiceCaller::Impl::expireCallsAndNextDeadline()
+{
+  std::lock_guard<std::mutex> lock(state_mutex);
+  const auto now = std::chrono::steady_clock::now();
+  failMatchingCalls(
+    [now](const InflightCall & call) { return now >= call.deadline; }, "Service call timed out.", "timeout", true);
   std::optional<std::chrono::steady_clock::time_point> earliest_deadline;
   for (const auto & [key, call] : inflight_calls) {
     (void)key;
@@ -998,46 +1049,38 @@ void RosServiceCaller::Impl::syncWaitableLocked(bool wake)
       earliest_deadline = call.deadline;
     }
   }
-
-  current->setDeadline(earliest_deadline);
-  if (wake) {
-    current->wake();
-  }
+  return earliest_deadline;
 }
 
-void RosServiceCaller::Impl::detachWaitable()
+RosServiceCaller::Impl::InflightIter RosServiceCaller::Impl::findLiveCall(const InflightKey & key)
 {
-  std::shared_ptr<ServiceWaitable> removed;
-  rclcpp::node_interfaces::NodeWaitablesInterface::SharedPtr node_waitables;
-  rclcpp::CallbackGroup::SharedPtr group;
-
-  {
-    std::lock_guard<std::mutex> lock(waitable_lifecycle_mutex);
-    removed = std::move(waitable);
-    node_waitables = std::move(waitables);
-    group = std::move(callback_group);
+  // Leave expired calls for the waitable to settle together as timeouts.
+  auto it = inflight_calls.find(key);
+  if (it != inflight_calls.end() && std::chrono::steady_clock::now() >= it->second.deadline) {
+    return inflight_calls.end();
   }
-
-  if (removed != nullptr) {
-    node_waitables->remove_waitable(removed, group);
-    removed->stopAndWait();
-  }
+  return it;
 }
 
-void RosServiceCaller::Impl::drainResponses()
+void RosServiceCaller::Impl::drainResponses(const std::vector<ClientPtr> & clients)
 {
-  for (auto & [cache_key, client] : cached_clients) {
-    (void)cache_key;
+  for (const auto & client : clients) {
     while (true) {
+      std::unique_lock<std::mutex> dispatch_lock(client->dispatch_mutex, std::try_to_lock);
+      if (!dispatch_lock.owns_lock()) {
+        break;
+      }
       MessageBuffer response(client->support->response.members, rosidl_runtime_cpp::MessageInitialization::ZERO);
       rmw_request_id_t header{};
       if (!client->take_type_erased_response(response.data(), header)) {
         break;
       }
+      dispatch_lock.unlock();
 
       const InflightKey key{client.get(), header.sequence_number};
-      auto it = inflight_calls.find(key);
-      if (it == inflight_calls.end()) {
+      std::unique_lock<std::mutex> lock(state_mutex);
+      if (findLiveCall(key) == inflight_calls.end()) {
+        lock.unlock();
         // Never match late responses by service name; a newer call on the same
         // service may now be inflight.
         if (const std::size_t pending = late_response_throttle.record(); pending > 0U) {
@@ -1051,21 +1094,32 @@ void RosServiceCaller::Impl::drainResponses()
         continue;
       }
 
-      settle(it, [&](InflightCall & call) {
-        try {
-          rclcpp::SerializedMessage serialized;
-          client->support->response.serializer.serialize_message(response.data(), &serialized);
-          std::vector<std::uint8_t> payload;
-          const auto & raw = serialized.get_rcl_serialized_message();
-          if (raw.buffer != nullptr && raw.buffer_length > 0U) {
-            payload.assign(raw.buffer, raw.buffer + raw.buffer_length);
-          }
-          call.promise.set_value(Response{call.service, call.interface_type, std::move(payload)});
-        } catch (const std::exception & exc) {
-          call.promise.set_exception(std::make_exception_ptr(
-            std::runtime_error(std::string("Failed to convert service response: ") + exc.what())));
+      lock.unlock();
+      std::vector<std::uint8_t> payload;
+      std::exception_ptr error;
+      try {
+        rclcpp::SerializedMessage serialized;
+        client->support->response.serializer.serialize_message(response.data(), &serialized);
+        const auto & raw = serialized.get_rcl_serialized_message();
+        if (raw.buffer != nullptr && raw.buffer_length > 0U) {
+          payload.assign(raw.buffer, raw.buffer + raw.buffer_length);
         }
-      });
+      } catch (const std::exception & exc) {
+        error =
+          std::make_exception_ptr(std::runtime_error(std::string("Failed to convert service response: ") + exc.what()));
+      }
+
+      // Serialization can cross the deadline or race a disconnect.
+      lock.lock();
+      if (auto it = findLiveCall(key); it != inflight_calls.end()) {
+        settle(it, [&](InflightCall & call) {
+          if (error) {
+            call.promise.set_exception(error);
+          } else {
+            call.promise.set_value(Response{call.service, call.interface_type, std::move(payload)});
+          }
+        });
+      }
     }
   }
 }

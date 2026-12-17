@@ -105,7 +105,7 @@ bool ConnectionWatchdog::startOutageTimer()
   const auto now = SteadyClock::now();
   const bool started = [&]() {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (outage_.has_value()) {
+    if (stop_requested_ || outage_.has_value()) {
       // Do not extend outage deadlines; reconnect failure may never emit a terminal event.
       return false;
     }

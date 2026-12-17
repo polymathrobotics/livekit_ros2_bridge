@@ -34,6 +34,7 @@
 #include "rclcpp/logging.hpp"
 #include "rclcpp/qos.hpp"
 #include "rclcpp/time.hpp"
+#include "ros_interfaces/topic_creation.hpp"
 #include "sensor_msgs/image_encodings.hpp"
 #include "utils/log_event.hpp"
 #include "utils/trim.hpp"
@@ -193,6 +194,7 @@ void RosStream::start()
   logSubscriptionQos(spec_, qos);
 
   std::weak_ptr<RosStream> weak = shared_from_this();
+  std::lock_guard<std::mutex> creation_lock(ros_interfaces::topic_creation_mutex);
   switch (input.ingest_mode) {
     case RosIngestMode::RawImage:
       raw_subscription_ = rclcpp::create_subscription<sensor_msgs::msg::Image>(

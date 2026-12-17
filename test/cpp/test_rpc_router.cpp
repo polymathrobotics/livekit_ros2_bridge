@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -25,7 +26,6 @@
 #include <vector>
 
 #include "core/access_policy.hpp"
-#include "core/ros_executor_queue.hpp"
 #include "core/ros_service_caller.hpp"
 #include "core/rpc_router.hpp"
 #include "core/subscription_lease_manager.hpp"
@@ -40,9 +40,11 @@
 #include "rclcpp/serialization.hpp"
 #include "sensor_msgs/msg/battery_state.hpp"
 #include "std_srvs/srv/set_bool.hpp"
+#include "support/detached_task.hpp"
 #include "support/fake_room_connection.hpp"
 #include "support/ros_test_support.hpp"
 #include "support/scoped_log_capture.hpp"
+#include "utils/scope_exit.hpp"
 #include "utils/serialized_message.hpp"
 
 namespace livekit_ros2_bridge
@@ -107,12 +109,16 @@ class ScopedExecutorThread
 public:
   explicit ScopedExecutorThread(rclcpp::executors::SingleThreadedExecutor & executor)
   : executor_(executor)
-  , thread_([this]() { executor_.spin(); })
+  , thread_([this]() {
+    while (!stop_requested_.load()) {
+      executor_.spin_once(std::chrono::milliseconds(5));
+    }
+  })
   {}
 
   ~ScopedExecutorThread()
   {
-    executor_.cancel();
+    stop_requested_.store(true);
     if (thread_.joinable()) {
       thread_.join();
     }
@@ -120,6 +126,7 @@ public:
 
 private:
   rclcpp::executors::SingleThreadedExecutor & executor_;
+  std::atomic<bool> stop_requested_{false};
   std::thread thread_;
 };
 
@@ -194,7 +201,6 @@ class RpcRouterHarness
 public:
   explicit RpcRouterHarness(const AccessPolicy & policy = AccessPolicy(), CapabilityFeatures features = {})
   : node(std::make_shared<rclcpp::Node>(nextNodeName("rpc_router_test_node")))
-  , queue(RosExecutorQueue::NodeInterfaces(*node))
   , caller(node->get_node_base_interface(), node->get_node_graph_interface(), node->get_node_waitables_interface())
   // The lease manager owns the per-topic cache; it allows all subscribes so a test can populate the
   // cache regardless of the router's (separately supplied) access policy.
@@ -204,7 +210,7 @@ public:
       node->get_node_graph_interface(),
       connection,
       makeSubscribePolicy({"*"}))
-  , router(node->get_node_graph_interface(), policy, queue, caller, lease_manager, std::move(features))
+  , router(node->get_node_graph_interface(), policy, caller, lease_manager, std::move(features))
   {
     router.registerRpcs(connection);
   }
@@ -219,7 +225,6 @@ public:
   }
 
   std::shared_ptr<rclcpp::Node> node;
-  RosExecutorQueue queue;
   RosServiceCaller caller;
   FakeRoomConnection connection;
   SubscriptionLeaseManager lease_manager;
@@ -409,7 +414,6 @@ TEST_F(RpcRouterTest, ResourceListRpcsMapNonPositiveLimitToInvalidRequest)
 TEST_F(RpcRouterTest, RegisterRpcsIsBestEffortAndUnregistersAllEntrypoints)
 {
   auto node = std::make_shared<rclcpp::Node>(nextNodeName("rpc_router_registration_node"));
-  RosExecutorQueue queue{RosExecutorQueue::NodeInterfaces(*node)};
   RosServiceCaller caller(
     node->get_node_base_interface(), node->get_node_graph_interface(), node->get_node_waitables_interface());
   FakeRoomConnection connection;
@@ -431,7 +435,7 @@ TEST_F(RpcRouterTest, RegisterRpcsIsBestEffortAndUnregistersAllEntrypoints)
   };
 
   {
-    RpcRouter router(node->get_node_graph_interface(), AccessPolicy(), queue, caller, lease_manager);
+    RpcRouter router(node->get_node_graph_interface(), AccessPolicy(), caller, lease_manager);
 
     EXPECT_FALSE(router.registerRpcs(connection));
     EXPECT_EQ(connection.state->registered_rpc_methods, expected_methods);
@@ -447,7 +451,96 @@ TEST_F(RpcRouterTest, RegisterRpcsIsBestEffortAndUnregistersAllEntrypoints)
   EXPECT_EQ(connection.state->unregistered_rpc_methods, expected_methods);
 
   caller.shutdown();
-  queue.shutdown();
+}
+
+TEST_F(RpcRouterTest, SavedHandlerRejectsCallsAfterShutdownAndRouterDestruction)
+{
+  std::optional<RpcRouterHarness> harness(std::in_place);
+  const auto capability = harness->connection.state->rpc_handlers.at(protocol::kCapabilityMethod);
+  const auto invoke_saved = [&]() { (void)capability(makeRpcInvocation("", R"({})")); };
+
+  harness->router.beginShutdown();
+  EXPECT_TRUE(harness->connection.state->rpc_handlers.empty());
+  expectRpcError(invoke_saved, protocol::kInternalRpcCode, "Bridge is shutting down.");
+
+  // Reuse the storage so a stale handler cannot accidentally enter a new router's open gate.
+  harness.emplace();
+  expectRpcError(invoke_saved, protocol::kInternalRpcCode, "Bridge is shutting down.");
+}
+
+TEST_F(RpcRouterTest, WaitForHandlersBlocksUntilActiveHandlerCompletes)
+{
+  auto harness = std::make_shared<RpcRouterHarness>(makeServicePolicy({"*"}));
+  const auto call_service = harness->connection.state->rpc_handlers.at(protocol::kCallServiceMethod);
+
+  const std::string service_name = "/rpc_router/wait_for_handlers_blocked_service";
+  auto received = std::make_shared<std::atomic<bool>>(false);
+  std::promise<void> release;
+  const auto resume = release.get_future().share();
+  auto server_node = std::make_shared<rclcpp::Node>(nextNodeName("rpc_router_wait_for_handlers_server"));
+  const auto service = server_node->create_service<std_srvs::srv::SetBool>(
+    service_name,
+    [received, resume](
+      const std_srvs::srv::SetBool::Request::SharedPtr, std_srvs::srv::SetBool::Response::SharedPtr response) {
+      *received = true;
+      EXPECT_EQ(resume.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+      response->success = true;
+      response->message = "released";
+    });
+
+  auto executor = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
+  executor->add_node(harness->node);
+  executor->add_node(server_node);
+  ASSERT_TRUE(test_support::spinUntil(
+    *executor, [&]() { return harness->node->get_service_names_and_types().count(service_name) > 0U; }));
+
+  const auto invocation =
+    makeRpcInvocation("participant-1", makeSetBoolRequestPayload(service_name, true, 10000), "wait-for-handlers");
+  const auto response = std::make_shared<std::optional<std::string>>();
+
+  std::promise<void> stop;
+  test_support::DetachedTask executor_task([executor, harness, server_node, service, stopped = stop.get_future()]() {
+    executor->spin_until_future_complete(stopped, std::chrono::seconds(10));
+  });
+  test_support::DetachedTask handler_task(
+    [harness, call_service, invocation, response]() { *response = call_service(invocation); });
+  const ScopeExit cleanup([&]() {
+    if (resume.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+      release.set_value();
+      handler_task.waitFor(std::chrono::seconds(2));
+    }
+    stop.set_value();
+    EXPECT_NO_THROW(executor->cancel());
+    ASSERT_TRUE(executor_task.waitFor(std::chrono::seconds(2))) << "Executor task did not finish within timeout.";
+    EXPECT_NO_THROW(executor_task.get());
+  });
+
+  ASSERT_TRUE(test_support::waitUntil([&]() { return received->load(); })) << "ROS service request was not received.";
+  ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(2), [harness]() { harness->router.beginShutdown(); }))
+    << "beginShutdown blocked on the active handler.";
+  EXPECT_TRUE(harness->connection.state->rpc_handlers.empty());
+
+  test_support::DetachedTask wait_task([harness]() { harness->router.waitForHandlers(); });
+  ASSERT_TRUE(wait_task.waitForStart(std::chrono::seconds(2))) << "waitForHandlers task did not start.";
+  EXPECT_FALSE(wait_task.waitFor(std::chrono::milliseconds(100)))
+    << "waitForHandlers returned while the active handler was still blocked.";
+  EXPECT_FALSE(handler_task.ready()) << "Active handler returned before the service response was released.";
+
+  release.set_value();
+  ASSERT_TRUE(handler_task.waitFor(std::chrono::seconds(2))) << "Active handler did not finish after release.";
+  ASSERT_TRUE(wait_task.waitFor(std::chrono::seconds(2))) << "waitForHandlers did not finish after handler did.";
+  handler_task.get();
+  wait_task.get();
+
+  ASSERT_TRUE(response->has_value());
+  const auto body = nlohmann::json::parse(response->value());
+  EXPECT_EQ(body.at("service").get<std::string>(), service_name);
+  const auto decoded = protocol::detail::base64::decode(body.at("response").at("payload_base64").get<std::string>());
+  ASSERT_EQ(decoded.status, protocol::detail::base64::Status::Ok);
+  const auto response_message =
+    deserializeMessage<std_srvs::srv::SetBool::Response>(makeSerializedMessage(decoded.bytes));
+  EXPECT_TRUE(response_message.success);
+  EXPECT_EQ(response_message.message, "released");
 }
 
 TEST_F(RpcRouterTest, ServiceCallRpcDispatchesAndReturnsResponse)
@@ -508,7 +601,7 @@ TEST_F(RpcRouterTest, ServiceCallRpcReturnsInternalErrorWhenServiceCallTimesOut)
     "Service call timed out.");
 }
 
-TEST_F(RpcRouterTest, ServicesListRpcFiltersAllowedResourcesOnRosExecutorThread)
+TEST_F(RpcRouterTest, ServicesListRpcFiltersAllowedResources)
 {
   RpcRouterHarness harness(makeServicePolicy({"/rpc_router/allowed_service"}));
   [[maybe_unused]] const auto allowed_service = harness.node->create_service<std_srvs::srv::SetBool>(
@@ -530,7 +623,6 @@ TEST_F(RpcRouterTest, ServicesListRpcFiltersAllowedResourcesOnRosExecutorThread)
     return services.count("/rpc_router/allowed_service") > 0U && services.count("/rpc_router/blocked_service") > 0U;
   }));
 
-  ScopedExecutorThread executor_thread(executor);
   const auto response =
     harness.invokeRpc(protocol::kListServicesMethod, makeRpcInvocation("participant-1", R"({"query":"rpc_router"})"));
   ASSERT_TRUE(response.has_value());
@@ -556,7 +648,6 @@ TEST_F(RpcRouterTest, TopicsListRpcMatchesInterfaceTypeQueryAndAppliesLimitAfter
     return topics.count("/rpc_router/a_blocked_topic") > 0U && topics.count("/rpc_router/visible_topic") > 0U;
   }));
 
-  ScopedExecutorThread executor_thread(executor);
   const auto response = harness.invokeRpc(
     protocol::kListTopicsMethod, makeRpcInvocation("participant-1", R"({"query":"BatteryState","limit":1})"));
   ASSERT_TRUE(response.has_value());
@@ -588,7 +679,6 @@ TEST_F(RpcRouterTest, TopicEchoOnceRpcSendsStreamToCallerForCachedTransientLocal
     return !harness.connection.state->pushed_data_track_frames.empty();
   }));
 
-  ScopedExecutorThread executor_thread(executor);
   const auto response = harness.invokeRpc(
     protocol::kTopicEchoOnceMethod, makeRpcInvocation("participant-1", makeEchoOnceRequest("topic", topic)));
   ASSERT_TRUE(response.has_value());
@@ -609,10 +699,6 @@ TEST_F(RpcRouterTest, TopicEchoOnceRpcReturnsNoneWhenNothingCached)
 {
   RpcRouterHarness harness(makeSubscribePolicy({"*"}));
 
-  rclcpp::executors::SingleThreadedExecutor executor;
-  executor.add_node(harness.node);
-
-  ScopedExecutorThread executor_thread(executor);
   const auto response = harness.invokeRpc(
     protocol::kTopicEchoOnceMethod,
     makeRpcInvocation("participant-1", makeEchoOnceRequest("topic", "/rpc_router/echo_once_uncached")));

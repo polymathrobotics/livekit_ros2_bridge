@@ -35,6 +35,7 @@
 #include "rclcpp/logging.hpp"
 #include "rclcpp/qos.hpp"
 #include "rclcpp/serialized_message.hpp"
+#include "ros_interfaces/topic_creation.hpp"
 #include "utils/callback_gate.hpp"
 #include "utils/event_throttle.hpp"
 #include "utils/log_event.hpp"
@@ -267,6 +268,7 @@ private:
 
     state_->setTransientLocal(qos.qos.durability() == rclcpp::DurabilityPolicy::TransientLocal);
 
+    std::lock_guard<std::mutex> creation_lock(ros_interfaces::topic_creation_mutex);
     subscription_ = rclcpp::create_generic_subscription(
       topics_,
       ros_topic_,

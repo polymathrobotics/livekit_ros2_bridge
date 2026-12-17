@@ -14,10 +14,10 @@
 
 #pragma once
 
-#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -37,6 +37,8 @@ namespace livekit_ros2_bridge
 class RosTopicPublisher final
 {
 public:
+  using BeforePublishHook = std::function<void(const std::shared_ptr<rclcpp::GenericPublisher> &)>;
+
   RosTopicPublisher(
     rclcpp::node_interfaces::NodeTopicsInterface::SharedPtr topics,
     rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
@@ -45,15 +47,12 @@ public:
     rclcpp::node_interfaces::NodeTopicsInterface::SharedPtr topics,
     rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
     AccessPolicy policy,
-    std::size_t max_topics);
+    std::size_t max_topics,
+    BeforePublishHook before_publish_hook = {});
   ~RosTopicPublisher();
 
-  // Invalid or denied requests, ROS publisher errors, and calls after shutdown
-  // are dropped without throwing. `request.message` is serialized ROS CDR bytes
-  // for `request.interface_type`; first publish pins the topic to its graph type.
-  void publish(const std::string & requester_identity, const RosPublishRequest & request);
-
-  // Malformed payloads and missing requester identities are logged and dropped.
+  // Decode and publish in one critical section. The first write pins the topic
+  // to its ROS graph type. Malformed or denied requests are logged and dropped.
   void handlePayload(const std::string & requester_identity, const std::vector<std::uint8_t> & payload);
 
   void shutdown();
@@ -67,18 +66,21 @@ private:
 
   static constexpr auto kLogThrottle = std::chrono::seconds(5);
 
+  void publishLocked(const std::string & requester_identity, const RosPublishRequest & request);
+
   rclcpp::node_interfaces::NodeTopicsInterface::SharedPtr topics_;
   rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph_;
   AccessPolicy policy_;
-  std::atomic<bool> is_shutdown_{false};
   std::size_t max_topics_;
 
+  // Serializes packet decoding through publication with shutdown.
   std::mutex mutex_;
-  // shared_ptr lets an in-flight publish finish after shutdown() clears the map.
+  bool is_shutdown_ = false;
   std::unordered_map<std::string, Entry> publishers_;
+  // Optional test hook invoked under the mutex before each publish.
+  BeforePublishHook before_publish_hook_;
 
   // One throttle per rejection site, so a repeated reason is counted on its own and never hides another.
-  // Sites run on the ROS executor through RosExecutorQueue.
   EventThrottle missing_requester_identity_throttle_{kLogThrottle};
   EventThrottle invalid_publish_request_throttle_{kLogThrottle};
   EventThrottle unresolvable_topic_throttle_{kLogThrottle};

@@ -14,15 +14,16 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
-#include <functional>
+#include <future>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "core/connection_watchdog.hpp"
 #include "core/room_connection.hpp"
-#include "core/ros_executor_queue.hpp"
 #include "core/ros_service_caller.hpp"
 #include "core/ros_topic_publisher.hpp"
 #include "core/rpc_router.hpp"
@@ -67,7 +68,12 @@ public:
     rclcpp::node_interfaces::NodeTopicsInterface,
     rclcpp::node_interfaces::NodeWaitablesInterface>;
 
-  Runtime(NodeInterfaces interfaces, std::unique_ptr<RoomConnection> connection, RuntimeConfig config);
+  Runtime(
+    NodeInterfaces interfaces,
+    std::unique_ptr<RoomConnection> connection,
+    RuntimeConfig config,
+    SubscriptionLeaseManager::Clock::duration heartbeat_lease_duration =
+      SubscriptionLeaseManager::kDefaultLeaseDuration);
   ~Runtime();
 
   Runtime(const Runtime &) = delete;
@@ -76,20 +82,24 @@ public:
   Runtime & operator=(Runtime &&) = delete;
 
 private:
+  void start(NodeInterfaces interfaces);
+  void shutdown();
   void onUserPacketReceived(const livekit::UserDataPacketEvent & event);
-  void submitRosWork(std::function<void()> work);
+  void startHeartbeat(SubscriptionLeaseManager::AcceptedHeartbeat heartbeat);
   void onConnectionStateChanged(livekit::ConnectionState state);
   void publishDiagnostics();
   RoomEventCallbacks makeRoomCallbacks();
+  template <typename Callback>
+  void runGuardedCallback(EventThrottle & throttle, const char * event_name, Callback && callback);
 
   static constexpr auto kLogThrottle = std::chrono::seconds(5);
 
   rclcpp::Clock::SharedPtr clock_;
   rclcpp::Logger logger_;
   RuntimeConfig config_;
-  CallbackGate callback_gate_;
+  // SDK callbacks and timers retain the gate and can only use this while it is open.
+  std::shared_ptr<CallbackGate> callback_gate_ = std::make_shared<CallbackGate>();
   std::unique_ptr<RoomConnection> room_connection_;
-  RosExecutorQueue ros_executor_queue_;
   RosTopicPublisher ros_topic_publisher_;
   RosServiceCaller ros_service_caller_;
   SubscriptionLeaseManager subscription_lease_manager_;
@@ -99,9 +109,16 @@ private:
   std::atomic<livekit::ConnectionState> connection_state_{livekit::ConnectionState::Disconnected};
   rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diagnostics_publisher_;
   rclcpp::TimerBase::SharedPtr diagnostics_timer_;
+  rclcpp::TimerBase::SharedPtr prune_timer_;
+
+  std::mutex heartbeat_tasks_mutex_;
+  std::array<std::future<void>, 64> heartbeat_tasks_;
 
   // Packets arrive on LiveKit SDK delegate threads, which the bridge cannot assume are serialized.
   EventThrottle unsupported_topic_throttle_{kLogThrottle};
+  EventThrottle prune_failed_throttle_{kLogThrottle};
+  EventThrottle packet_handler_failed_throttle_{kLogThrottle};
+  EventThrottle participant_disconnected_failed_throttle_{kLogThrottle};
 };
 
 }  // namespace livekit_ros2_bridge

@@ -17,7 +17,10 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
+#include <future>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -39,6 +42,7 @@ namespace
 {
 
 constexpr auto kDiagnosticsPeriod = std::chrono::milliseconds(1000);
+constexpr auto kPruneInterval = std::chrono::seconds(1);
 
 template <typename StreamConfig>
 std::vector<std::string> otherSourceIds(const StreamConfig & config)
@@ -75,12 +79,15 @@ uint8_t diagnosticLevel(livekit::ConnectionState state)
 
 }  // namespace
 
-Runtime::Runtime(Runtime::NodeInterfaces interfaces, std::unique_ptr<RoomConnection> connection, RuntimeConfig config)
+Runtime::Runtime(
+  Runtime::NodeInterfaces interfaces,
+  std::unique_ptr<RoomConnection> connection,
+  RuntimeConfig config,
+  SubscriptionLeaseManager::Clock::duration heartbeat_lease_duration)
 : clock_(interfaces.get_node_clock_interface()->get_clock())
 , logger_(interfaces.get_node_logging_interface()->get_logger())
 , config_(std::move(config))
 , room_connection_(std::move(connection))
-, ros_executor_queue_(interfaces)
 , ros_topic_publisher_(
     interfaces.get_node_topics_interface(), interfaces.get_node_graph_interface(), config_.access_policy)
 , ros_service_caller_(
@@ -96,20 +103,39 @@ Runtime::Runtime(Runtime::NodeInterfaces interfaces, std::unique_ptr<RoomConnect
     config_.access_policy,
     &config_.subscription_qos,
     &config_.video_stream,
-    &config_.audio_stream)
+    &config_.audio_stream,
+    heartbeat_lease_duration)
 , rpc_router_(
     interfaces.get_node_graph_interface(),
     config_.access_policy,
-    ros_executor_queue_,
     ros_service_caller_,
     subscription_lease_manager_,
     makeCapabilityFeatures(config_))
 , watchdog_(config_.watchdog, logger_)
 {
-  subscription_lease_manager_.startPruneTimer(
-    interfaces.get_node_base_interface(), interfaces.get_node_timers_interface(), [this](std::function<void()> work) {
-      submitRosWork(std::move(work));
-    });
+  try {
+    start(interfaces);
+  } catch (...) {
+    // A failed constructor has no destructor to close the callback gate.
+    shutdown();
+    throw;
+  }
+}
+
+void Runtime::start(NodeInterfaces interfaces)
+{
+  prune_timer_ = rclcpp::create_wall_timer(
+    kPruneInterval,
+    [this, gate = callback_gate_]() {
+      (void)gate->run([this]() {
+        runGuardedCallback(prune_failed_throttle_, "subscription_prune_failed", [this]() {
+          subscription_lease_manager_.pruneExpiredLeases();
+        });
+      });
+    },
+    nullptr,
+    interfaces.get_node_base_interface().get(),
+    interfaces.get_node_timers_interface().get());
 
   // Created only when a sink is configured, so an unconfigured bridge ignores track events.
   if (!config_.audio_output.sink_fragment.empty()) {
@@ -122,7 +148,7 @@ Runtime::Runtime(Runtime::NodeInterfaces interfaces, std::unique_ptr<RoomConnect
     rclcpp::create_publisher<diagnostic_msgs::msg::DiagnosticArray>(interfaces, "/diagnostics", rclcpp::QoS(10));
   diagnostics_timer_ = rclcpp::create_wall_timer(
     kDiagnosticsPeriod,
-    [this]() { (void)callback_gate_.run([this]() { publishDiagnostics(); }); },
+    [this, gate = callback_gate_]() { (void)gate->run([this]() { publishDiagnostics(); }); },
     nullptr,
     interfaces.get_node_base_interface().get(),
     interfaces.get_node_timers_interface().get());
@@ -137,14 +163,27 @@ Runtime::Runtime(Runtime::NodeInterfaces interfaces, std::unique_ptr<RoomConnect
 
 Runtime::~Runtime()
 {
-  if (callback_gate_.closeAndWait()) {
-    LogEvent(logger_, "node_shutdown_start").info();
-  }
+  shutdown();
+}
 
+void Runtime::shutdown()
+{
+  callback_gate_->close();
+  // Recovery callbacks are closed. Teardown can block past the watchdog deadline.
   watchdog_.stop();
-  ros_executor_queue_.shutdown();
+  rpc_router_.beginShutdown();
+  subscription_lease_manager_.beginShutdown();
+  LogEvent(logger_, "node_shutdown_start").info();
+  ros_service_caller_.shutdown();
+  diagnostics_timer_.reset();
+  prune_timer_.reset();
+  callback_gate_->waitForIdle();
+  rpc_router_.waitForHandlers();
   subscription_lease_manager_.shutdown();
-  rpc_router_.unregisterRpcs();
+  // No callback can add work now. Releasing the last std::async futures joins
+  // the running calls while the manager, room and SDK are all still alive.
+  heartbeat_tasks_ = {};
+  ros_topic_publisher_.shutdown();
   // Destroy the audio output manager before the room stops: it flips every
   // reader's stop flag and closes the streams so no reader thread outlives
   // this Runtime.
@@ -152,22 +191,45 @@ Runtime::~Runtime()
   room_connection_->stop();
 }
 
+template <typename Callback>
+void Runtime::runGuardedCallback(EventThrottle & throttle, const char * event_name, Callback && callback)
+{
+  try {
+    callback();
+  } catch (...) {
+    const std::size_t pending = throttle.record();
+    if (pending == 0U) {
+      return;
+    }
+
+    LogEvent(logger_, event_name).fieldException("error", std::current_exception()).field("count", pending).error();
+  }
+}
+
 RoomEventCallbacks Runtime::makeRoomCallbacks()
 {
+  const auto gate = callback_gate_;
   RoomEventCallbacks callbacks;
-  callbacks.on_state_changed = [this](livekit::ConnectionState state) {
-    (void)callback_gate_.run([this, state]() { onConnectionStateChanged(state); });
+  callbacks.on_state_changed = [this, gate](livekit::ConnectionState state) {
+    (void)gate->run([this, state]() { onConnectionStateChanged(state); });
   };
-  callbacks.on_user_packet_received = [this](const livekit::UserDataPacketEvent & event) {
-    (void)callback_gate_.run([this, &event]() { onUserPacketReceived(event); });
+  callbacks.on_user_packet_received = [this, gate](const livekit::UserDataPacketEvent & event) {
+    (void)gate->run([this, &event]() {
+      runGuardedCallback(packet_handler_failed_throttle_, "livekit_packet_handler_failed", [this, &event]() {
+        onUserPacketReceived(event);
+      });
+    });
   };
-  callbacks.on_participant_disconnected = [this](const livekit::ParticipantDisconnectedEvent & event) {
-    (void)callback_gate_.run([this, &event]() {
-      if (audio_output_manager_ != nullptr) {
-        audio_output_manager_->onParticipantDisconnected(event);
-      }
-      std::string identity = event.participant->identity();
-      submitRosWork([this, identity = std::move(identity)]() { ros_service_caller_.cancelForRequester(identity); });
+  callbacks.on_participant_disconnected = [this, gate](const livekit::ParticipantDisconnectedEvent & event) {
+    (void)gate->run([this, &event]() {
+      runGuardedCallback(
+        participant_disconnected_failed_throttle_, "livekit_participant_disconnected_failed", [this, &event]() {
+          if (audio_output_manager_ != nullptr) {
+            audio_output_manager_->onParticipantDisconnected(event);
+          }
+          const std::string identity = event.participant->identity();
+          ros_service_caller_.cancelForRequester(identity);
+        });
     });
   };
 
@@ -178,28 +240,24 @@ RoomEventCallbacks Runtime::makeRoomCallbacks()
     audio::AudioOutputManager * audio_output_manager = audio_output_manager_.get();
     // Readers survive a reconnect; catching up only subscribes output tracks
     // the snapshot reports as not yet subscribed, including re-announced ones.
-    callbacks.on_remote_tracks_ready = [this, audio_output_manager]() {
-      (void)callback_gate_.run([audio_output_manager]() { audio_output_manager->onConnected(); });
+    callbacks.on_remote_tracks_ready = [gate, audio_output_manager]() {
+      (void)gate->run([audio_output_manager]() { audio_output_manager->onConnected(); });
     };
-    callbacks.on_remote_track_published = [this, audio_output_manager](const RemoteTrackEvent & event) {
-      (void)callback_gate_.run(
-        [audio_output_manager, &event]() { audio_output_manager->onRemoteTrackPublished(event); });
+    callbacks.on_remote_track_published = [gate, audio_output_manager](const RemoteTrackEvent & event) {
+      (void)gate->run([audio_output_manager, &event]() { audio_output_manager->onRemoteTrackPublished(event); });
     };
-    callbacks.on_remote_track_unpublished = [this, audio_output_manager](const RemoteTrackEvent & event) {
-      (void)callback_gate_.run(
-        [audio_output_manager, &event]() { audio_output_manager->onRemoteTrackUnpublished(event); });
+    callbacks.on_remote_track_unpublished = [gate, audio_output_manager](const RemoteTrackEvent & event) {
+      (void)gate->run([audio_output_manager, &event]() { audio_output_manager->onRemoteTrackUnpublished(event); });
     };
-    callbacks.on_remote_track_subscribed = [this, audio_output_manager](const RemoteTrackEvent & event) {
-      (void)callback_gate_.run(
-        [audio_output_manager, &event]() { audio_output_manager->onRemoteTrackSubscribed(event); });
+    callbacks.on_remote_track_subscribed = [gate, audio_output_manager](const RemoteTrackEvent & event) {
+      (void)gate->run([audio_output_manager, &event]() { audio_output_manager->onRemoteTrackSubscribed(event); });
     };
-    callbacks.on_remote_track_unsubscribed = [this, audio_output_manager](const RemoteTrackEvent & event) {
-      (void)callback_gate_.run(
-        [audio_output_manager, &event]() { audio_output_manager->onRemoteTrackUnsubscribed(event); });
+    callbacks.on_remote_track_unsubscribed = [gate, audio_output_manager](const RemoteTrackEvent & event) {
+      (void)gate->run([audio_output_manager, &event]() { audio_output_manager->onRemoteTrackUnsubscribed(event); });
     };
     callbacks.on_remote_track_subscription_failed =
-      [this, audio_output_manager](const RemoteTrackSubscriptionFailedEvent & event) {
-        (void)callback_gate_.run(
+      [gate, audio_output_manager](const RemoteTrackSubscriptionFailedEvent & event) {
+        (void)gate->run(
           [audio_output_manager, &event]() { audio_output_manager->onRemoteTrackSubscriptionFailed(event); });
       };
   }
@@ -209,20 +267,19 @@ RoomEventCallbacks Runtime::makeRoomCallbacks()
 
 void Runtime::onUserPacketReceived(const livekit::UserDataPacketEvent & event)
 {
-  const std::string topic = event.topic;
+  const auto & topic = event.topic;
   const std::string requester = event.participant == nullptr ? "" : event.participant->identity();
 
-  // SDK event and participant lifetimes do not extend to queued ROS work.
   if (topic == protocol::kPublishRequestTopic) {
-    submitRosWork(
-      [this, requester, payload = event.data]() { ros_topic_publisher_.handlePayload(requester, payload); });
+    ros_topic_publisher_.handlePayload(requester, event.data);
     return;
   }
 
   if (topic == protocol::kHeartbeatTopic) {
-    submitRosWork([this, requester, payload = event.data]() {
-      subscription_lease_manager_.handleHeartbeatPayload(requester, payload);
-    });
+    // Renew in receipt order before any slow track or status publication.
+    if (auto accepted = subscription_lease_manager_.acceptHeartbeat(requester, event.data)) {
+      startHeartbeat(std::move(*accepted));
+    }
     return;
   }
 
@@ -237,6 +294,30 @@ void Runtime::onUserPacketReceived(const livekit::UserDataPacketEvent & event)
     .fieldOr("requester_identity", requester)
     .field("count", pending)
     .warn();
+}
+
+// LiveKit may need the packet callback to return before a publish can finish.
+// Start each heartbeat immediately or decline it. Shutdown joins all started work.
+void Runtime::startHeartbeat(SubscriptionLeaseManager::AcceptedHeartbeat heartbeat)
+{
+  std::lock_guard<std::mutex> lock(heartbeat_tasks_mutex_);
+  for (auto & task : heartbeat_tasks_) {
+    if (!task.valid() || task.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+      task = std::async(std::launch::async, [this, heartbeat = std::move(heartbeat)]() mutable {
+        runGuardedCallback(packet_handler_failed_throttle_, "livekit_packet_handler_failed", [this, &heartbeat]() {
+          subscription_lease_manager_.completeHeartbeat(std::move(heartbeat));
+        });
+      });
+      return;
+    }
+  }
+  if (const auto count = packet_handler_failed_throttle_.record()) {
+    LogEvent(logger_, "livekit_packet_handler_failed")
+      .field("reason", "too_many_in_flight")
+      .field("limit", heartbeat_tasks_.size())
+      .field("count", count)
+      .warn();
+  }
 }
 
 void Runtime::onConnectionStateChanged(livekit::ConnectionState state)
@@ -266,12 +347,6 @@ void Runtime::publishDiagnostics()
   array.header.stamp = clock_->now();
   array.status.push_back(std::move(status));
   diagnostics_publisher_->publish(array);
-}
-
-void Runtime::submitRosWork(std::function<void()> work)
-{
-  (void)callback_gate_.run(
-    [this, work = std::move(work)]() mutable { (void)ros_executor_queue_.submit(std::move(work)); });
 }
 
 }  // namespace livekit_ros2_bridge
