@@ -695,7 +695,7 @@ bool SubscriptionLeaseManager::needsPrune() const
     return true;
   }
   for (const auto & [key, target] : subscriptions_) {
-    if ((!target.busy && target.leases.empty()) || std::any_of(target.leases.begin(), target.leases.end(), expired)) {
+    if (target.needsRetirement() || std::any_of(target.leases.begin(), target.leases.end(), expired)) {
       return true;
     }
   }
