@@ -140,7 +140,6 @@ add_library(${PROJECT_NAME} SHARED
   src/core/connection_watchdog.cpp
   src/core/data_track_publisher.cpp
   src/core/room_connection.cpp
-  src/core/ros_executor_queue.cpp
   src/core/ros_service_caller.cpp
   src/core/ros_topic_publisher.cpp
   src/core/rpc_router.cpp
@@ -261,7 +260,6 @@ if(BUILD_TESTING)
     test/cpp/test_resource_list_payloads.cpp
     nlohmann_json::nlohmann_json
   )
-  livekit_ros2_bridge_add_test(test_ros_executor_queue test/cpp/test_ros_executor_queue.cpp)
   livekit_ros2_bridge_add_test(test_ros_resource_name_utils test/cpp/test_ros_resource_name_utils.cpp)
   livekit_ros2_bridge_add_test(test_ros_service_caller test/cpp/test_ros_service_caller.cpp ${std_srvs_TARGETS})
   livekit_ros2_bridge_add_test(test_rpc_router test/cpp/test_rpc_router.cpp ${std_srvs_TARGETS})

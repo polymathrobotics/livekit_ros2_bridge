@@ -21,7 +21,6 @@
 
 #include "core/connection_watchdog.hpp"
 #include "core/room_connection.hpp"
-#include "core/ros_executor_queue.hpp"
 #include "core/ros_service_caller.hpp"
 #include "core/ros_topic_publisher.hpp"
 #include "core/rpc_router.hpp"
@@ -86,21 +85,16 @@ private:
   void onConnectionStateChanged(livekit::ConnectionState state);
   void publishDiagnostics();
   RoomEventCallbacks makeRoomCallbacks();
-  template <typename Callback>
-  void runGuardedCallback(EventThrottle & throttle, const char * event_name, Callback && callback);
-
   static constexpr auto kLogThrottle = std::chrono::seconds(5);
 
   rclcpp::Clock::SharedPtr clock_;
   rclcpp::Logger logger_;
-  RuntimeConfig config_;
   // SDK callbacks and timers retain the gate and can only use this while it is open.
   std::shared_ptr<CallbackGate> callback_gate_ = std::make_shared<CallbackGate>();
-  std::unique_ptr<RoomConnection> room_connection_;
-  RosExecutorQueue lease_queue_;
+  struct LeaseState;
+  std::shared_ptr<LeaseState> leases_;
   RosTopicPublisher ros_topic_publisher_;
   RosServiceCaller ros_service_caller_;
-  SubscriptionLeaseManager subscription_lease_manager_;
   std::unique_ptr<audio::AudioOutputManager> audio_output_manager_;
   RpcRouter rpc_router_;
   ConnectionWatchdog watchdog_;
@@ -110,7 +104,6 @@ private:
 
   // Packets arrive on LiveKit SDK delegate threads, which the bridge cannot assume are serialized.
   EventThrottle unsupported_topic_throttle_{kLogThrottle};
-  EventThrottle prune_failed_throttle_{kLogThrottle};
   EventThrottle packet_handler_failed_throttle_{kLogThrottle};
   EventThrottle participant_disconnected_failed_throttle_{kLogThrottle};
 };
