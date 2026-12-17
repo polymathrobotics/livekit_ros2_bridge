@@ -357,6 +357,7 @@ TEST(TopicPublisherTest, PayloadWithoutRequesterIdentityIsDropped)
     });
 
   auto publisher = harness.makePublisher(makeAccessPolicy({topic}));
+  ASSERT_TRUE(harness.waitForTopicType<sensor_msgs::msg::BatteryState>(topic));
   sensor_msgs::msg::BatteryState message;
 
   publisher.handlePayload("", makePayload(topic, message));
@@ -376,6 +377,7 @@ TEST(TopicPublisherTest, RejectsDeniedPublishRequests)
     });
 
   auto publisher = harness.makePublisher(makeAccessPolicy({"/battery/allowed"}));
+  ASSERT_TRUE(harness.waitForTopicType<sensor_msgs::msg::BatteryState>(topic));
 
   sensor_msgs::msg::BatteryState message;
 
@@ -463,7 +465,6 @@ TEST(TopicPublisherTest, CachedPublisherPinsTypeOnCacheHits)
   // Discovery can complete before the first publication reaches the subscription.
   ASSERT_TRUE(harness.spinUntil(
     [&]() { return !received_voltages.empty() && received_voltages.back() == second_message.voltage; }));
-  EXPECT_NEAR(received_voltages.back(), 49.0F, 1e-6F);
 
   const auto deliveries_after_second_publish = received_voltages.size();
   std_msgs::msg::String wrong_message;

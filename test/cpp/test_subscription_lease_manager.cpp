@@ -2232,13 +2232,16 @@ TEST_F(SubscriptionLeaseManagerEchoOnceTest, DispatchStopsAtLeaseExpiryEvenBefor
   ASSERT_TRUE(waitForTopic<sensor_msgs::msg::BatteryState>(executor_, node_, topic));
 
   auto manager = makeManager(makeSubscribePolicy({"*"}), kShortHeartbeatLeaseDuration);
-  sendHeartbeatAndClear(manager, "requester-1", makeHeartbeat({makeTopicDemand(topic)}));
+  const auto heartbeat = makeHeartbeat({makeTopicDemand(topic)});
+  sendHeartbeatAndClear(manager, "requester-1", heartbeat);
+  ASSERT_TRUE(spinUntil(executor_, [&]() { return publisher->get_subscription_count() == 1U; }));
 
+  // Discovery can take longer than the lease. Renew before filling the cache.
+  sendHeartbeatAndClear(manager, "requester-1", heartbeat);
   const auto message = makeBatteryState();
   ASSERT_TRUE(publishUntil(executor_, publisher, message, [&]() { return !state_->pushed_data_track_frames.empty(); }));
 
-  // Discovery can take longer than this short lease. Start the expiry check with a fresh renewal.
-  sendHeartbeatAndClear(manager, "requester-1", makeHeartbeat({makeTopicDemand(topic)}));
+  sendHeartbeatAndClear(manager, "requester-1", heartbeat);
   EXPECT_EQ(manager.dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "requester-1"), EchoOnceResult::Sent);
   state_->sent_byte_streams.clear();
 
