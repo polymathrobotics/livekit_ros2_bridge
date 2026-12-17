@@ -104,12 +104,6 @@ void RosTopicPublisher::handlePayload(const std::string & requester_identity, co
   }
 }
 
-void RosTopicPublisher::publish(const std::string & requester_identity, const RosPublishRequest & request)
-{
-  std::lock_guard<std::mutex> lock(mutex_);
-  publishLocked(requester_identity, request);
-}
-
 void RosTopicPublisher::publishLocked(const std::string & requester_identity, const RosPublishRequest & request)
 {
   if (is_shutdown_) {

@@ -64,22 +64,6 @@ std::vector<std::uint8_t> serializedMessageBytes(const rclcpp::SerializedMessage
   return std::vector<std::uint8_t>(rcl_msg.buffer, rcl_msg.buffer + rcl_msg.buffer_length);
 }
 
-RosPublishRequest makeRequest(
-  const std::string & ros_topic, const std::string & interface_type, rclcpp::SerializedMessage message)
-{
-  RosPublishRequest request;
-  request.ros_topic = ros_topic;
-  request.interface_type = interface_type;
-  request.message = std::move(message);
-  return request;
-}
-
-template <typename MessageT>
-RosPublishRequest makeRequest(const std::string & ros_topic, const MessageT & message)
-{
-  return makeRequest(ros_topic, rosidl_generator_traits::name<MessageT>(), serializeMessage(message));
-}
-
 std::vector<std::uint8_t> payloadBytes(const std::string & payload)
 {
   return std::vector<std::uint8_t>(payload.begin(), payload.end());
@@ -328,33 +312,6 @@ void expectTopicNotPublished(
   EXPECT_EQ(harness.countPublishers(topic), 0U);
 }
 
-TEST(TopicPublisherTest, PublishesMessagesToRequestedTopic)
-{
-  RosTopicPublisherHarness harness;
-  const std::string topic = "/battery/cmd";
-
-  std::optional<sensor_msgs::msg::BatteryState> received_message;
-  [[maybe_unused]] const auto subscription = harness.observerNode().create_subscription<sensor_msgs::msg::BatteryState>(
-    topic, rclcpp::QoS(10), [&received_message](const sensor_msgs::msg::BatteryState & message) {
-      received_message = message;
-    });
-
-  auto publisher = harness.makePublisher(makeAccessPolicy({topic}));
-  ASSERT_TRUE(harness.waitForTopicType<sensor_msgs::msg::BatteryState>(topic));
-  sensor_msgs::msg::BatteryState message;
-  message.voltage = 48.5F;
-  message.percentage = 0.75F;
-
-  publisher.publish("alice", makeRequest(topic, message));
-  ASSERT_TRUE(harness.waitForPublisherSubscriberMatch(topic));
-  received_message.reset();
-  publisher.publish("alice", makeRequest(topic, message));
-
-  ASSERT_TRUE(harness.spinUntil([&]() { return received_message.has_value(); }));
-  EXPECT_NEAR(received_message->voltage, 48.5F, 1e-6F);
-  EXPECT_NEAR(received_message->percentage, 0.75F, 1e-6F);
-}
-
 TEST(TopicPublisherTest, PayloadParsesAndPublishesMessageToRequestedTopic)
 {
   RosTopicPublisherHarness harness;
@@ -464,7 +421,7 @@ TEST(TopicPublisherTest, RejectsDeniedPublishRequests)
 
   sensor_msgs::msg::BatteryState message;
 
-  publisher.publish("alice", makeRequest(topic, message));
+  publisher.handlePayload("alice", makePayload(topic, message));
 
   expectTopicNotPublished(harness, topic, received_message);
 }
@@ -494,10 +451,10 @@ TEST(TopicPublisherTest, CacheSizeOneRejectsNewTopicAndKeepsExistingPublisher)
 
   sensor_msgs::msg::BatteryState message;
   message.voltage = 48.5F;
-  publisher.publish("alice", makeRequest(first_topic, message));
+  publisher.handlePayload("alice", makePayload(first_topic, message));
   ASSERT_TRUE(harness.waitForPublisherSubscriberMatch(first_topic));
   const auto first_topic_deliveries_before_confirmed_publish = first_topic_voltages.size();
-  publisher.publish("alice", makeRequest(first_topic, message));
+  publisher.handlePayload("alice", makePayload(first_topic, message));
 
   ASSERT_TRUE(
     harness.spinUntil([&]() { return first_topic_voltages.size() > first_topic_deliveries_before_confirmed_publish; }));
@@ -505,7 +462,7 @@ TEST(TopicPublisherTest, CacheSizeOneRejectsNewTopicAndKeepsExistingPublisher)
   EXPECT_EQ(harness.countPublishers(first_topic), 1U);
 
   message.voltage = 47.0F;
-  publisher.publish("alice", makeRequest(second_topic, message));
+  publisher.handlePayload("alice", makePayload(second_topic, message));
 
   EXPECT_FALSE(harness.spinUntil([&]() { return second_topic_voltages.size() == 1U; }, std::chrono::milliseconds(200)));
   EXPECT_EQ(harness.countPublishers(first_topic), 1U);
@@ -513,7 +470,7 @@ TEST(TopicPublisherTest, CacheSizeOneRejectsNewTopicAndKeepsExistingPublisher)
 
   const auto first_topic_deliveries_before_final_publish = first_topic_voltages.size();
   message.voltage = 50.0F;
-  publisher.publish("alice", makeRequest(first_topic, message));
+  publisher.handlePayload("alice", makePayload(first_topic, message));
 
   ASSERT_TRUE(
     harness.spinUntil([&]() { return first_topic_voltages.size() > first_topic_deliveries_before_final_publish; }));
@@ -538,12 +495,12 @@ TEST(TopicPublisherTest, CachedPublisherPinsTypeOnCacheHits)
 
   sensor_msgs::msg::BatteryState first_message;
   first_message.voltage = 48.5F;
-  publisher.publish("alice", makeRequest(topic, first_message));
+  publisher.handlePayload("alice", makePayload(topic, first_message));
   ASSERT_TRUE(harness.waitForPublisherSubscriberMatch(topic));
 
   sensor_msgs::msg::BatteryState second_message;
   second_message.voltage = 49.0F;
-  publisher.publish("alice", makeRequest(topic, second_message));
+  publisher.handlePayload("alice", makePayload(topic, second_message));
 
   // Discovery can complete before the first publication reaches the subscription.
   ASSERT_TRUE(harness.spinUntil(
@@ -553,7 +510,7 @@ TEST(TopicPublisherTest, CachedPublisherPinsTypeOnCacheHits)
   const auto deliveries_after_second_publish = received_voltages.size();
   std_msgs::msg::String wrong_message;
   wrong_message.data = "wrong type";
-  publisher.publish("alice", makeRequest(topic, wrong_message));
+  publisher.handlePayload("alice", makePayload(topic, wrong_message));
 
   EXPECT_FALSE(harness.spinUntil(
     [&]() { return received_voltages.size() > deliveries_after_second_publish; }, std::chrono::milliseconds(200)));
@@ -576,7 +533,7 @@ TEST(TopicPublisherTest, RejectsRequestsWhoseDeclaredTypeDoesNotMatchTheGraph)
 
   std_msgs::msg::String wrong_message;
 
-  publisher.publish("alice", makeRequest(topic, wrong_message));
+  publisher.handlePayload("alice", makePayload(topic, wrong_message));
 
   expectTopicNotPublished(harness, topic, received_message);
 }
@@ -590,7 +547,7 @@ TEST(TopicPublisherTest, RejectsRequestsForTopicsMissingFromTheGraph)
 
   sensor_msgs::msg::BatteryState message;
 
-  publisher.publish("alice", makeRequest(topic, message));
+  publisher.handlePayload("alice", makePayload(topic, message));
 
   EXPECT_FALSE(harness.spinUntil(
     [&]() { return harness.observerNode().count_publishers(topic) != 0U; }, std::chrono::milliseconds(200)));
@@ -609,9 +566,9 @@ TEST(TopicPublisherTest, RejectionSitesThrottleIndependentlyWithinOneWindow)
   sensor_msgs::msg::BatteryState message;
 
   for (int repeat = 0; repeat < 2; ++repeat) {
-    publisher.publish("alice", makeRequest(unresolvable_topic, message));
-    publisher.publish("alice", makeRequest(missing_topic, message));
-    publisher.publish("alice", makeRequest(blocked_topic, message));
+    publisher.handlePayload("alice", makePayload(unresolvable_topic, message));
+    publisher.handlePayload("alice", makePayload(missing_topic, message));
+    publisher.handlePayload("alice", makePayload(blocked_topic, message));
   }
 
   // Exactly one line per site, so each repeat was folded and none was hidden by another site.
@@ -641,18 +598,18 @@ TEST(TopicPublisherTest, CacheFullAndTypeMismatchRejectionsThrottleSeparately)
   ASSERT_TRUE(harness.waitForTopicType<sensor_msgs::msg::BatteryState>(cached_topic));
 
   sensor_msgs::msg::BatteryState message;
-  publisher.publish("alice", makeRequest(cached_topic, message));
+  publisher.handlePayload("alice", makePayload(cached_topic, message));
 
   test_support::ScopedLogCapture logs;
-  publisher.publish("alice", makeRequest(rejected_topic, message));
-  publisher.publish("alice", makeRequest(rejected_topic, message));
+  publisher.handlePayload("alice", makePayload(rejected_topic, message));
+  publisher.handlePayload("alice", makePayload(rejected_topic, message));
 
   EXPECT_EQ(
     logs.fieldValues({"topic_publish_request_rejected", "reason=publisher_cache_full"}, "count"),
     std::vector<std::string>{"1"});
 
   // A type mismatch on the cached topic reaches the invalid_request site, a different throttle.
-  publisher.publish("alice", makeRequest(cached_topic, std_msgs::msg::String{}));
+  publisher.handlePayload("alice", makePayload(cached_topic, std_msgs::msg::String{}));
 
   EXPECT_EQ(
     logs.fieldValues({"topic_publish_request_rejected", "reason=invalid_request"}, "count"),
@@ -751,10 +708,10 @@ TEST(TopicPublisherTest, ShutdownWaitsForInFlightPublishAndBlocksLaterPublishes)
 
   sensor_msgs::msg::BatteryState message;
   message.voltage = 48.5F;
-  const RosPublishRequest request = makeRequest(topic, message);
+  const auto payload = makePayload(topic, message);
   const ScopeExit release_pause_hook([state]() { state->pause_hook.release(); });
 
-  DetachedTask publish_task([state, request]() { state->publisher.publish("alice", request); });
+  DetachedTask publish_task([state, payload]() { state->publisher.handlePayload("alice", payload); });
   ASSERT_TRUE(state->pause_hook.waitUntilPaused(kHangTimeout)) << "publish did not reach the pause hook";
 
   DetachedTask shutdown_task([state]() { state->publisher.shutdown(); });
@@ -772,7 +729,7 @@ TEST(TopicPublisherTest, ShutdownWaitsForInFlightPublishAndBlocksLaterPublishes)
 
   sensor_msgs::msg::BatteryState late_message;
   late_message.voltage = 49.5F;
-  state->publisher.publish("alice", makeRequest(topic, late_message));
+  state->publisher.handlePayload("alice", makePayload(topic, late_message));
 
   // The in-flight publish may still reach the observer after shutdown.
   const auto & voltages = state->received_voltages;

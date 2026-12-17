@@ -51,12 +51,8 @@ public:
     BeforePublishHook before_publish_hook = {});
   ~RosTopicPublisher();
 
-  // Invalid or denied requests, ROS publisher errors, and calls after shutdown
-  // are dropped without throwing. `request.message` is serialized ROS CDR bytes
-  // for `request.interface_type`; first publish pins the topic to its graph type.
-  void publish(const std::string & requester_identity, const RosPublishRequest & request);
-
-  // Malformed payloads and missing requester identities are logged and dropped.
+  // Decode and publish in one critical section. The first write pins the topic
+  // to its ROS graph type. Malformed or denied requests are logged and dropped.
   void handlePayload(const std::string & requester_identity, const std::vector<std::uint8_t> & payload);
 
   void shutdown();
