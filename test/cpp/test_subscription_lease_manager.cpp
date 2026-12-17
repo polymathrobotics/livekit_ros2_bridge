@@ -726,7 +726,9 @@ TEST(SubscriptionLeaseManagerTest, PruneKeepsRenewedTargetWhileEarlierPublicatio
   DetachedTask delayed([node, session, registry, renewal]() { registry->handleHeartbeatPayload("", renewal); });
   ASSERT_TRUE(blocked.waitForEntry());
   std::this_thread::sleep_until(seeded + lease);
-  registry->pruneExpiredLeases();
+  ASSERT_TRUE(
+    test_support::finishesWithin(kConcurrencyTimeout, [node, session, registry]() { registry->pruneExpiredLeases(); }))
+    << "Prune blocked on the in-flight publication";
   EXPECT_EQ(session->state->unpublished_data_track_names, std::vector<std::string>{"lkros.data.omit"});
 
   blocked.release();
@@ -750,7 +752,9 @@ TEST(SubscriptionLeaseManagerTest, PruneDiscardsInFlightPublicationAndSkipsRemai
   const auto payload = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand("/slow"), makeTopicDemand("/other")}));
   DetachedTask delayed([node, session, registry, payload]() { registry->handleHeartbeatPayload("alice", payload); });
   ASSERT_TRUE(blocked.waitForEntry());
-  registry->pruneExpiredLeases();
+  ASSERT_TRUE(
+    test_support::finishesWithin(kConcurrencyTimeout, [node, session, registry]() { registry->pruneExpiredLeases(); }))
+    << "Prune blocked on the in-flight publication";
   blocked.release();
   ASSERT_TRUE(delayed.waitFor(kConcurrencyTimeout));
   delayed.get();

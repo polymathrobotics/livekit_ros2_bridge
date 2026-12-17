@@ -518,6 +518,7 @@ TEST_F(RuntimeTest, DataTrackTeardownHappensBeforeRoomStop)
   harness.fake_room_connection->emitUserPacket(heartbeat, protocol::kHeartbeatTopic, "participant-1");
 
   ASSERT_TRUE(waitUntil([&]() { return harness.fake_room_connection->publishedStatusCount() == 1U; }));
+  ASSERT_EQ(harness.state->published_data_track_names.size(), 1U);
   const std::string track_name = harness.state->published_data_track_names.front();
 
   harness.runtime.reset();
@@ -656,6 +657,7 @@ TEST_F(RuntimeTest, ParticipantRefreshReusesDataTrackOnNextHeartbeat)
   harness.fake_room_connection->emitUserPacket(heartbeat, protocol::kHeartbeatTopic, "participant-1");
 
   ASSERT_TRUE(waitUntil([&]() { return harness.fake_room_connection->publishedStatusCount() == 1U; }));
+  ASSERT_EQ(harness.state->published_data_track_names.size(), 1U);
   const auto track_name = harness.state->published_data_track_names.front();
 
   harness.fake_room_connection->emitParticipantDisconnected("participant-1");
