@@ -1014,6 +1014,37 @@ TEST(SubscriptionLeaseManagerTest, HeartbeatStatusOmitsTrackNameUntilFailedPubli
   EXPECT_EQ(publish_attempt_count, 2);
 }
 
+TEST(SubscriptionLeaseManagerTest, FailedLookupDoesNotContributeToSharedInterval)
+{
+  ConcurrentLeases leases;
+  const auto failed =
+    sendHeartbeatAndExtractStatus(leases.manager, leases.state, "alice", makeHeartbeat({makeTopicDemand("/late", 1)}));
+  ASSERT_EQ(failed["error"]["reason"], "not_found");
+
+  leases.advertise("/late");
+  const auto active =
+    sendHeartbeatAndExtractStatus(leases.manager, leases.state, "bob", makeHeartbeat({makeTopicDemand("/late", 1000)}));
+  EXPECT_EQ(active["delivery"]["interval_ms"], 1000);
+}
+
+TEST(SubscriptionLeaseManagerTest, FailedLookupKeepsNewerLeaseForSameRequester)
+{
+  ConcurrentLeases leases;
+  const auto admit = [&](int interval) {
+    return leases.manager.acceptHeartbeat(
+      "alice", heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand("/late", interval)})));
+  };
+  auto first = admit(1);
+  ASSERT_TRUE(first);
+  ASSERT_TRUE(admit(200));
+  leases.manager.completeHeartbeat(std::move(*first));
+
+  leases.advertise("/late");
+  const auto shared =
+    sendHeartbeatAndExtractStatus(leases.manager, leases.state, "bob", makeHeartbeat({makeTopicDemand("/late", 1000)}));
+  EXPECT_EQ(shared["delivery"]["interval_ms"], 200);
+}
+
 TEST(SubscriptionLeaseManagerTest, PruneExpiredLeasesKeepsSubscriptionAndRecomputesInterval)
 {
   constexpr auto lease = std::chrono::milliseconds(500);
