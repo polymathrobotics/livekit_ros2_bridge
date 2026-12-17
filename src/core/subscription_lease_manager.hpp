@@ -154,7 +154,7 @@ private:
     bool needsRetirement() const
     {
       // A heartbeat admitted after a gap may never reach a worker to retire the old publication.
-      return !busy && (leases.empty() || (subscription && replace_subscription));
+      return !busy && (leases.empty() || replace_subscription);
     }
 
     void applyInterval() const;
