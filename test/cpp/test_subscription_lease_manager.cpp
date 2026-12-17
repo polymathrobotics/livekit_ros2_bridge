@@ -823,13 +823,13 @@ TEST(SubscriptionLeaseManagerTest, BlockedNotFoundStatusCannotOvertakeRecoveryFo
   DetachedTask missing(heartbeatTask(leases, "alice", {makeTopicDemand("/late")}, "tab"));
   ASSERT_EQ(entered.wait_for(kConcurrencyTimeout), std::future_status::ready);
   auto publisher = leases->advertise("/late");
-  DetachedTask recovered(heartbeatTask(leases, "", {makeTopicDemand("/late")}, "tab"));
+  DetachedTask recovered(heartbeatTask(leases, "", {makeTopicDemand("/late", 500)}, "tab"));
   EXPECT_TRUE(recovered.waitFor(kConcurrencyTimeout));
   ASSERT_TRUE(spinUntil(leases->executor, [&]() { return publisher->get_subscription_count() == 1U; }));
   EXPECT_EQ(leases->session.publishedStatusCount(), 0U);
   // Only this tab's status publication should wait. Other tabs still get replies.
   ASSERT_TRUE(test_support::finishesWithin(
-    kConcurrencyTimeout, heartbeatTask(leases, "alice", {makeTopicDemand("/late")}, "another-tab")));
+    kConcurrencyTimeout, heartbeatTask(leases, "alice", {makeTopicDemand("/late", 100)}, "another-tab")));
   EXPECT_EQ(leases->session.publishedStatusCount(), 1U);
 
   release.set_value();
@@ -841,7 +841,9 @@ TEST(SubscriptionLeaseManagerTest, BlockedNotFoundStatusCannotOvertakeRecoveryFo
   ASSERT_EQ(calls.size(), 3U);
   const auto latest = nlohmann::json::parse(calls.back().payload);
   EXPECT_EQ(latest.at("session_id"), "tab");
-  expectStatusEntry(extractStatusEntry(latest), "topic", "/late", "active");
+  const auto active = extractStatusEntry(latest);
+  expectStatusEntry(active, "topic", "/late", "active");
+  EXPECT_EQ(active.at("delivery").at("interval_ms"), 100);
   const auto error = extractStatusEntry(nlohmann::json::parse(calls[1].payload));
   ASSERT_EQ(error.at("status"), "error");
   EXPECT_EQ(error.at("error").at("reason"), "not_found");
@@ -2040,8 +2042,14 @@ TEST_F(SubscriptionLeaseManagerHeartbeatTest, LateResolutionFailureReflectsOnlyT
   executor.add_node(node_);
   auto publisher = advertiseTopic<sensor_msgs::msg::BatteryState>(executor, node_, "/recovered");
   const auto heartbeat = makeHeartbeat({makeTopicDemand("/broken")});
-  for (const std::string requester : {"alice", "bob"}) {
+  const std::pair<std::string, bool> cases[] = {{"alice", false}, {"bob", false}, {"bob", true}};
+  for (const auto & [requester, older_alice_lease] : cases) {
     auto manager = makeManagerWithFailingTopics();
+    if (older_alice_lease) {
+      const auto prior =
+        sendHeartbeatAndExtractStatus(manager, *state_, "alice", makeHeartbeat({makeTopicDemand("/recovered")}));
+      expectStatusEntry(prior, "topic", "/recovered", "active");
+    }
     auto delayed = manager.acceptHeartbeat("alice", heartbeatPayloadBytes(heartbeat));
     ASSERT_TRUE(delayed);
     const auto active = sendHeartbeatAndExtractStatus(manager, *state_, requester, heartbeat);
