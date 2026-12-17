@@ -227,6 +227,7 @@ struct RosServiceCaller::Impl
   void releaseInflightSlot(const std::string & requester);
   void executeWaitable();
   void drainResponses();
+  InflightIter findLiveCall(const InflightKey & key);
   void syncWaitableLocked(bool wake = true);
 
   template <typename ShouldFailFn>
@@ -1049,6 +1050,16 @@ void RosServiceCaller::Impl::syncWaitableLocked(bool wake)
   }
 }
 
+RosServiceCaller::Impl::InflightIter RosServiceCaller::Impl::findLiveCall(const InflightKey & key)
+{
+  // Leave expired calls for executeWaitable() to settle together as timeouts.
+  auto it = inflight_calls.find(key);
+  if (it != inflight_calls.end() && std::chrono::steady_clock::now() >= it->second.deadline) {
+    return inflight_calls.end();
+  }
+  return it;
+}
+
 void RosServiceCaller::Impl::drainResponses()
 {
   for (auto & [cache_key, client] : cached_clients) {
@@ -1062,7 +1073,7 @@ void RosServiceCaller::Impl::drainResponses()
 
       const InflightKey key{client.get(), header.sequence_number};
       std::unique_lock<std::mutex> lock(state_mutex);
-      if (inflight_calls.find(key) == inflight_calls.end()) {
+      if (findLiveCall(key) == inflight_calls.end()) {
         lock.unlock();
         // Never match late responses by service name; a newer call on the same
         // service may now be inflight.
@@ -1092,9 +1103,9 @@ void RosServiceCaller::Impl::drainResponses()
           std::make_exception_ptr(std::runtime_error(std::string("Failed to convert service response: ") + exc.what()));
       }
 
-      // A disconnect can settle the call during serialization.
+      // Serialization can cross the deadline or race a disconnect.
       lock.lock();
-      if (auto it = inflight_calls.find(key); it != inflight_calls.end()) {
+      if (auto it = findLiveCall(key); it != inflight_calls.end()) {
         settle(it, [&](InflightCall & call) {
           if (error) {
             call.promise.set_exception(error);

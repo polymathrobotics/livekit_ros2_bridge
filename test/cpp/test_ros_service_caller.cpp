@@ -29,6 +29,7 @@
 #include "gtest/gtest.h"
 #include "protocol/services.hpp"
 #include "rcl/client.h"
+#include "rcl/wait.h"
 #include "rclcpp/executors/single_threaded_executor.hpp"
 #include "rclcpp/node_interfaces/node_base.hpp"
 #include "rclcpp/node_interfaces/node_graph.hpp"
@@ -39,6 +40,7 @@
 #include "support/detached_task.hpp"
 #include "support/ros_test_support.hpp"
 #include "support/scoped_log_capture.hpp"
+#include "utils/scope_exit.hpp"
 #include "utils/serialized_message.hpp"
 
 namespace livekit_ros2_bridge
@@ -410,6 +412,52 @@ TEST_F(RosServiceCallerTest, ReleasesRequesterIdentityInflightQuotaWhenCallTimes
   expectReleasedInflightSlot(caller, "requester-1", holding_request);
 
   caller.shutdown();
+}
+
+TEST_F(RosServiceCallerTest, TimesOutWhenALateResponseIsQueuedBeforeTheExecutorResumes)
+{
+  auto caller_node = std::make_shared<rclcpp::Node>("paused_caller");
+  auto server_node = std::make_shared<rclcpp::Node>("late_server");
+  bool served = false;
+  auto service = server_node->create_service<std_srvs::srv::SetBool>(
+    "/queued_late_response",
+    [&served](std_srvs::srv::SetBool::Request::SharedPtr, std_srvs::srv::SetBool::Response::SharedPtr) {
+      served = true;
+    });
+  rclcpp::executors::SingleThreadedExecutor server_executor;
+  server_executor.add_node(server_node);
+  ASSERT_TRUE(waitForService(server_executor, *caller_node, "/queued_late_response"));
+
+  const rcl_client_t * client = nullptr;
+  RosServiceCaller caller(
+    caller_node->get_node_base_interface(),
+    caller_node->get_node_graph_interface(),
+    caller_node->get_node_waitables_interface(),
+    RosServiceCaller::kDefaultTimeout,
+    [&client](const auto * handle, const void * request, std::int64_t * sequence_number) {
+      client = handle;
+      return rcl_send_request(handle, request, sequence_number);
+    });
+  const auto request = makeSetBoolRequest("/queued_late_response", 50);
+  auto future = caller.call("requester", request);
+  ASSERT_NE(client, nullptr);
+  std::this_thread::sleep_for(*request.timeout);
+  ASSERT_TRUE(test_support::spinUntil(server_executor, [&]() { return served; }));
+
+  // Observe the queued reply without consuming it or running the caller's deadline timer.
+  auto wait_set = rcl_get_zero_initialized_wait_set();
+  const auto context = caller_node->get_node_base_interface()->get_context()->get_rcl_context();
+  ASSERT_EQ(rcl_wait_set_init(&wait_set, 0, 0, 0, 1, 0, 0, context.get(), rcl_get_default_allocator()), RCL_RET_OK);
+  const ScopeExit cleanup([&]() { EXPECT_EQ(rcl_wait_set_fini(&wait_set), RCL_RET_OK); });
+  ASSERT_EQ(rcl_wait_set_add_client(&wait_set, client, nullptr), RCL_RET_OK);
+  ASSERT_EQ(rcl_wait(&wait_set, std::chrono::nanoseconds(kSpinTimeout).count()), RCL_RET_OK);
+  ASSERT_EQ(wait_set.clients[0], client);
+  expectFuturePending(future);
+
+  rclcpp::executors::SingleThreadedExecutor caller_executor;
+  caller_executor.add_node(caller_node);
+  ASSERT_TRUE(waitForFutureReady(caller_executor, future));
+  EXPECT_EQ(expectRuntimeErrorMessage(future), "Service call timed out.");
 }
 
 TEST_F(RosServiceCallerTest, DropsLateTimedOutResponseBeforeSettlingLaterCallOnSameService)
