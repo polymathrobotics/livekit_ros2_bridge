@@ -35,6 +35,7 @@ class RosServiceCaller final
 {
 public:
   using Response = ServiceCallResponse;
+  // Calls on different ROS clients can invoke this function concurrently.
   using SendRequest = std::function<rcl_ret_t(const rcl_client_t *, const void *, std::int64_t *)>;
 
   static constexpr std::chrono::milliseconds kDefaultTimeout{2000};
@@ -58,8 +59,8 @@ public:
 
   void cancelForRequester(const std::string & requester);
 
-  // Rejects new calls, fails inflight calls and clears clients, then detaches
-  // the waitable and waits for its active entry points.
+  // Rejects new calls, fails inflight calls and waits for pending dispatches.
+  // Detaches the waitable and waits for its active entry points before clearing clients.
   void shutdown();
 
 private:

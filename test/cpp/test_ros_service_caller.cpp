@@ -312,6 +312,28 @@ TEST_F(RosServiceCallerTest, UsesDefaultAndExplicitTimeoutsWhenServiceUnavailabl
   caller.shutdown();
 }
 
+TEST_F(RosServiceCallerTest, SpinOnceKeepsTheServiceDeadlineWhenAnotherTimerIsAlsoReady)
+{
+  auto node = std::make_shared<rclcpp::Node>("service_caller_competing_timer");
+  auto caller = makeServiceCaller(node);
+  rclcpp::TimerBase::SharedPtr timer;
+  timer = node->create_wall_timer(std::chrono::milliseconds(1), [&timer]() { timer->cancel(); });
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node);
+  auto pending = caller.call("requester", makeSetBoolRequest("/unavailable", 100));
+  ASSERT_TRUE(test_support::waitUntil([&]() { return timer->is_ready(); }));
+
+  const auto limit = std::chrono::steady_clock::now() + kShutdownCoordinationTimeout;
+  while (pending.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready &&
+         std::chrono::steady_clock::now() < limit)
+  {
+    executor.spin_once(std::chrono::milliseconds(50));
+  }
+  EXPECT_TRUE(timer->is_canceled());
+  ASSERT_EQ(pending.wait_for(std::chrono::milliseconds(0)), std::future_status::ready);
+  EXPECT_EQ(expectRuntimeErrorMessage(pending), "Service call timed out.");
+}
+
 TEST_F(RosServiceCallerTest, UsesTheConfiguredDefaultTimeoutForRequestsWithoutOne)
 {
   auto caller_node = std::make_shared<rclcpp::Node>("ros_service_caller_configured_timeout_node");
@@ -684,6 +706,54 @@ struct BlockingDispatch
       return result;
     }};
 };
+
+TEST_F(RosServiceCallerTest, OtherClientsAndTheExecutorProgressWhileASendAwaitsRegistration)
+{
+  ASSERT_TRUE(test_support::finishesWithin(3 * kSpinTimeout, []() {
+    BlockingDispatch dispatch;
+    auto server = std::make_shared<rclcpp::Node>("independent_service_server");
+    auto alpha = server->create_service<std_srvs::srv::SetBool>(
+      "/alpha", [](std_srvs::srv::SetBool::Request::SharedPtr, std_srvs::srv::SetBool::Response::SharedPtr) {});
+    int beta_requests = 0;
+    auto beta = server->create_service<std_srvs::srv::SetBool>(
+      "/beta",
+      [&beta_requests](std_srvs::srv::SetBool::Request::SharedPtr, std_srvs::srv::SetBool::Response::SharedPtr) {
+        ++beta_requests;
+      });
+    rclcpp::executors::SingleThreadedExecutor executor;
+    executor.add_node(dispatch.base);
+    executor.add_node(server);
+
+    // Put beta in the wait set before pausing its next send with a reply on the way.
+    const auto beta_request = makeSetBoolRequest("/beta", kStandardRequestTimeoutMs);
+    auto warmup = dispatch.caller.call("beta", beta_request);
+    ASSERT_TRUE(waitForFutureReady(executor, warmup));
+    ASSERT_NO_THROW(warmup.get());
+
+    const auto alpha_request = makeSetBoolRequest("/alpha", kStandardRequestTimeoutMs);
+    auto pending = dispatch.caller.call("alpha", alpha_request);
+    auto expiring = dispatch.caller.call("alpha", makeSetBoolRequest("/unavailable", 100));
+    std::future<void> progress;
+    dispatch.on_send = [&]() {
+      progress = std::async(std::launch::async, [&]() {
+        ASSERT_TRUE(waitForFutureReady(executor, pending));
+        EXPECT_NO_THROW(pending.get());
+        ASSERT_TRUE(waitForFutureReady(executor, expiring));
+        EXPECT_EQ(expectRuntimeErrorMessage(expiring), "Service call timed out.");
+        auto next = dispatch.caller.call("alpha", alpha_request);
+        ASSERT_TRUE(waitForFutureReady(executor, next));
+        EXPECT_NO_THROW(next.get());
+        EXPECT_EQ(beta_requests, 2);
+      });
+      EXPECT_EQ(progress.wait_for(kShutdownCoordinationTimeout), std::future_status::ready);
+    };
+    auto sending = dispatch.caller.call("beta", beta_request);
+    ASSERT_TRUE(progress.valid());
+    progress.get();
+    ASSERT_TRUE(waitForFutureReady(executor, sending));
+    EXPECT_NO_THROW(sending.get());
+  }));
+}
 
 TEST_F(RosServiceCallerTest, DisconnectSettlesInflightCallWhileAnotherClientIsBeingCreated)
 {
