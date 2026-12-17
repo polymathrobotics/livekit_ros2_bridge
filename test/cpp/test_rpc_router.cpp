@@ -111,7 +111,7 @@ public:
   : executor_(executor)
   , thread_([this]() {
     while (!stop_requested_.load()) {
-      executor_.spin_some(std::chrono::milliseconds(5));
+      executor_.spin_once(std::chrono::milliseconds(5));
     }
   })
   {}

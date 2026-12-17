@@ -743,7 +743,8 @@ TEST(SubscriptionLeaseManagerTest, PruneDestroysOutsideLockAndBlocksOnlySameKeyR
   const std::string other_topic = "/battery/prune_other_topic";
   auto executor = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
   executor->add_node(node);
-  auto publisher = advertiseTopic<sensor_msgs::msg::BatteryState>(*executor, node, topic);
+  auto publisher = node->create_publisher<sensor_msgs::msg::BatteryState>(topic, rclcpp::QoS(1).transient_local());
+  ASSERT_TRUE(waitForTopic<sensor_msgs::msg::BatteryState>(*executor, node, topic));
   auto other_publisher = advertiseTopic<sensor_msgs::msg::BatteryState>(*executor, node, other_topic);
 
   // A zero-duration lease is eligible for the first explicit prune.
@@ -755,20 +756,36 @@ TEST(SubscriptionLeaseManagerTest, PruneDestroysOutsideLockAndBlocksOnlySameKeyR
   session->state->published_data_calls.clear();
   auto entered = std::make_shared<std::promise<void>>();
   std::promise<void> release;
-  session->state->try_push_data_track_handler = [entered, released = release.get_future().share()](
+  auto released = release.get_future().share();
+  session->state->try_push_data_track_handler = [entered, released](
                                                   const std::string &, const livekit::DataTrackFrame &) {
     entered->set_value();
     released.wait();
     return livekit::Result<void, livekit::LocalDataTrackTryPushError>::success();
   };
-  DetachedTask spin_task([executor, node, publisher, other_publisher]() { executor->spin(); });
-  ScopeExit cancel([executor]() { executor->cancel(); });
+  ASSERT_TRUE(spinUntil(*executor, [&]() { return publisher->get_subscription_count() == 1U; }));
+  DetachedTask spin_task([executor, node, publisher, other_publisher, released]() {
+    executor->spin_until_future_complete(released, kConcurrencyTimeout);
+  });
+  ScopeExit stop_spin([&]() {
+    if (released.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
+      release.set_value();
+      executor->cancel();
+      EXPECT_TRUE(spin_task.waitFor(kConcurrencyTimeout));
+    }
+  });
   publisher->publish(makeBatteryState());
   ASSERT_EQ(entered->get_future().wait_for(kConcurrencyTimeout), std::future_status::ready);
 
-  test_support::ScopedLogCapture logs;
+  // The cache becomes unavailable as soon as prune reserves this key for destruction.
+  const auto echo = [node, session, registry, topic]() {
+    return registry->dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "alice");
+  };
+  ASSERT_TRUE(test_support::finishesWithin(kConcurrencyTimeout, [echo]() { EXPECT_EQ(echo(), EchoOnceResult::Sent); }));
   DetachedTask prune_task([node, session, registry]() { registry->pruneExpiredLeases(); });
-  ASSERT_TRUE(waitUntil([&]() { return logs.countLines({"event=subscription_pruned", topic.c_str()}) > 0U; }));
+  ASSERT_TRUE(test_support::finishesWithin(
+    2 * kConcurrencyTimeout, [echo]() { EXPECT_TRUE(waitUntil([&]() { return echo() == EchoOnceResult::None; })); }))
+    << "Reading the cache blocked during destruction";
 
   const auto other_payload = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand(other_topic, 0)}));
   DetachedTask other_task(
@@ -786,7 +803,6 @@ TEST(SubscriptionLeaseManagerTest, PruneDestroysOutsideLockAndBlocksOnlySameKeyR
   release.set_value();
   ASSERT_TRUE(prune_task.waitFor(kConcurrencyTimeout)) << "Prune did not return";
   ASSERT_TRUE(recreate_task.waitFor(kConcurrencyTimeout)) << "Same-key recreation did not return";
-  executor->cancel();
   ASSERT_TRUE(spin_task.waitFor(kConcurrencyTimeout)) << "Executor spin did not stop";
   prune_task.get();
   recreate_task.get();
