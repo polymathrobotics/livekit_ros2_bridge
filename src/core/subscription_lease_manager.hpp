@@ -143,6 +143,14 @@ private:
     std::unique_ptr<Subscription> subscription;
     bool busy = false;  // A worker owns this key for creation, retry, or teardown outside the lock.
 
+    // A new lease after a gap must not reuse an installed or in-flight publication.
+    bool replace_subscription = false;
+
+    bool hasLiveSubscription() const
+    {
+      return subscription && !replace_subscription;
+    }
+
     void applyInterval() const;
   };
 
@@ -183,7 +191,7 @@ private:
   EventThrottle echo_once_send_failed_throttle_{kLogThrottle};
   EventThrottle status_publish_failed_throttle_{kLogThrottle};
 
-  Clock::time_point expiryCutoff() const;
+  Clock::time_point expiryCutoff(Clock::time_point now = Clock::now()) const;
   std::optional<SubscriptionHeartbeat> parseHeartbeat(
     const std::string & requester_identity, const std::vector<std::uint8_t> & payload);
   std::optional<std::string> resolveIdentity(
