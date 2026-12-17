@@ -375,9 +375,8 @@ void SubscriptionLeaseManager::reportHeartbeat(AcceptedHeartbeat & accepted)
   auto & pending = sender->second;
   if (!first) {
     // Bound the backlog to one burst of runtime workers, including the sender.
-    constexpr std::size_t kMaxPending = 63;
     pending.emplace_back(std::move(report));
-    if (pending.size() > kMaxPending) {
+    if (pending.size() >= kHeartbeatBurstCapacity) {
       pending.erase(std::min_element(pending.begin(), pending.end(), [](const auto & a, const auto & b) {
         return a.lease_expiry < b.lease_expiry;
       }));
@@ -395,7 +394,7 @@ void SubscriptionLeaseManager::reportHeartbeat(AcceptedHeartbeat & accepted)
     if (report.lease_expiry > expiryCutoff()) {
       refreshStatusReport(accepted.requester_identity, report);
       lock.unlock();
-      publishStatusReport(accepted.requester_identity, accepted.session_id, report);
+      publishStatusReport(accepted.requester_identity, report);
       lock.lock();
     }
     if (pending.empty()) {
@@ -536,9 +535,7 @@ EchoOnceResult SubscriptionLeaseManager::echoCachedMessage(
 }
 
 void SubscriptionLeaseManager::publishStatusReport(
-  const std::string & requester_identity,
-  const std::optional<std::string> & session_id,
-  const SubscriptionStatusReport & report)
+  const std::string & requester_identity, const SubscriptionStatusReport & report)
 {
   // Session-only heartbeats skip status envelopes.
   if (report.statuses.empty()) {
@@ -565,7 +562,7 @@ void SubscriptionLeaseManager::publishStatusReport(
 
     LogEvent(kLogger, "subscription_status_publish_failed")
       .field("requester_identity", requester_identity)
-      .fieldOr("session_id", session_id, "<absent>")
+      .fieldOr("session_id", report.session_id, "<absent>")
       .fieldQuoted("error", exc.what())
       .field("count", pending)
       .warn();

@@ -16,6 +16,7 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <map>
@@ -74,6 +75,7 @@ class SubscriptionLeaseManager final
 public:
   using Clock = std::chrono::steady_clock;
   static constexpr auto kDefaultLeaseDuration = std::chrono::seconds(45);
+  static constexpr std::size_t kHeartbeatBurstCapacity = 64;
 
   SubscriptionLeaseManager(
     rclcpp::node_interfaces::NodeParametersInterface::SharedPtr parameters,
@@ -212,10 +214,7 @@ private:
     SubscriptionStatusReport & report,
     const std::string & requester_identity,
     const UnsupportedSubscription & unsupported);
-  void publishStatusReport(
-    const std::string & requester_identity,
-    const std::optional<std::string> & session_id,
-    const SubscriptionStatusReport & report);
+  void publishStatusReport(const std::string & requester_identity, const SubscriptionStatusReport & report);
 };
 
 }  // namespace livekit_ros2_bridge

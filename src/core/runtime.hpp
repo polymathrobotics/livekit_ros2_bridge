@@ -112,7 +112,7 @@ private:
   rclcpp::TimerBase::SharedPtr prune_timer_;
 
   std::mutex heartbeat_tasks_mutex_;
-  std::array<std::future<void>, 64> heartbeat_tasks_;
+  std::array<std::future<void>, SubscriptionLeaseManager::kHeartbeatBurstCapacity> heartbeat_tasks_;
 
   // Packets arrive on LiveKit SDK delegate threads, which the bridge cannot assume are serialized.
   EventThrottle unsupported_topic_throttle_{kLogThrottle};
