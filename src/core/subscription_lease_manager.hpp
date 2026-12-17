@@ -65,7 +65,6 @@ class SubscriptionLeaseManager final
     std::string name;
     std::string key;
     std::string interface_type;
-    int preferred_interval_ms = 0;
     std::optional<video::StreamSpec> video_spec;
     std::optional<audio::StreamSpec> audio_spec;
   };
@@ -95,7 +94,7 @@ public:
     std::vector<UnsupportedSubscription> unsupported;
   };
 
-  // Admission renews existing leases without waiting for publication. Completion may block on the SDK.
+  // Admission records all leases without waiting for publication. Completion may block on the SDK.
   std::optional<AcceptedHeartbeat> acceptHeartbeat(
     const std::string & requester_identity, const std::vector<std::uint8_t> & payload);
   void completeHeartbeat(AcceptedHeartbeat heartbeat);
@@ -139,11 +138,11 @@ private:
 
   struct Target
   {
-    // Leases stay visible to admission and pruning while a publisher is being created or retried.
+    // Admission can precede the first worker, so a missing subscription can also mean idle.
     std::map<std::string, Lease> leases;
     std::unique_ptr<Subscription> subscription;
+    bool busy = false;  // A worker owns this key for creation, retry, or teardown outside the lock.
 
-    void renew(const std::string & requester_identity, Lease lease);
     void applyInterval() const;
   };
 
@@ -172,7 +171,6 @@ private:
   // Browser-tab scoped leases resolve anonymous heartbeats when LiveKit omits identity.
   std::unordered_map<std::string, SessionLease> session_leases_;
 
-  // A null subscription reserves its key for creation, retry, or teardown outside the lock.
   // Completions older than the last prune cannot recreate an expired lease.
   Clock::time_point last_prune_ = Clock::time_point::min();
   Subscriptions subscriptions_;
@@ -203,6 +201,7 @@ private:
   void resolveDemandDelivery(ResolvedDemand & demand) const;
   Subscription createSubscription(const ResolvedDemand & demand, int interval_ms);
   SubscriptionStatus ensure(const std::string & requester_identity, ResolvedDemand & demand, Clock::time_point expiry);
+  void releaseTarget(const std::string & key);
   SubscriptionStatus status(const Subscription & subscription) const;
   void reportHeartbeat(AcceptedHeartbeat & accepted);
   void appendUnsupportedStatus(

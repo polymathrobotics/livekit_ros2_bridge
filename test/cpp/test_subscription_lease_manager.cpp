@@ -839,6 +839,38 @@ TEST(SubscriptionLeaseManagerTest, DelayedHeartbeatCannotOverwriteANewerLeaseFor
   EXPECT_EQ(status["delivery"]["interval_ms"], 100);
 }
 
+TEST(SubscriptionLeaseManagerTest, DelayedReportReflectsNewIntervalAndRecoveredTopic)
+{
+  auto leases = std::make_shared<ConcurrentLeases>();
+  leases->advertise("/battery");
+  leases->advertise("/slow");
+  sendHeartbeat(leases->manager, leases->state, "alice", makeHeartbeat({makeTopicDemand("/battery", 500)}));
+  leases->state.published_data_calls.clear();
+
+  BlockFirstPublication blocked(leases->session);
+  DetachedTask delayed(heartbeatTask(
+    leases, "alice", {makeTopicDemand("/battery", 500), makeTopicDemand("/late"), makeTopicDemand("/slow")}));
+  ASSERT_TRUE(blocked.waitForEntry());
+
+  // The first report has already seen /battery at 500 ms and failed to find /late.
+  leases->advertise("/late");
+  ASSERT_TRUE(test_support::finishesWithin(
+    kConcurrencyTimeout, heartbeatTask(leases, "alice", {makeTopicDemand("/battery", 100), makeTopicDemand("/late")})));
+  const auto current = extractPublishedStatusEnvelope(leases->state, "alice").at("subscriptions");
+  ASSERT_EQ(current.at(0).at("delivery").at("interval_ms"), 100);
+  ASSERT_EQ(current.at(1).at("status"), "active");
+  leases->state.published_data_calls.clear();
+
+  blocked.release();
+  ASSERT_TRUE(delayed.waitFor(kConcurrencyTimeout));
+  delayed.get();
+  const auto statuses = extractPublishedStatusEnvelope(leases->state, "alice").at("subscriptions");
+  ASSERT_EQ(statuses.size(), 3U);
+  EXPECT_EQ(statuses[0], current[0]);
+  EXPECT_EQ(statuses[1], current[1]);
+  expectStatusEntry(statuses[2], "topic", "/slow", "active");
+}
+
 TEST(SubscriptionLeaseManagerTest, PruneDestroysOutsideLockAndBlocksOnlySameKeyRecreation)
 {
   // A zero-duration lease is eligible for the first explicit prune.
@@ -1762,26 +1794,39 @@ TEST_F(SubscriptionLeaseManagerHeartbeatTest, OmittedHeartbeatTargetRemainsActiv
   (void)battery_b;
 }
 
-TEST_F(SubscriptionLeaseManagerHeartbeatTest, AdmissionBindsSessionBeforeCompletionAndPreservesNewestInterval)
+TEST_F(SubscriptionLeaseManagerHeartbeatTest, AdmissionBindsSessionAndRenewsNewTargetBeforeEitherWorkerRuns)
 {
   rclcpp::executors::SingleThreadedExecutor executor;
   executor.add_node(node_);
   auto publisher = advertiseTopic<sensor_msgs::msg::BatteryState>(executor, node_, "/battery");
-  auto manager = makeManager(access_policy_);
+  constexpr auto lease = std::chrono::milliseconds(500);
+  auto manager = makeLeaseManager(*node_, *fake_room_connection_, access_policy_, nullptr, nullptr, lease);
   auto first =
     manager.acceptHeartbeat("alice", heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand("/battery", 500)}, "tab")));
   ASSERT_TRUE(first);
+  const auto first_expiry = first->expiry;
+  std::this_thread::sleep_until(first_expiry - lease / 2);
   const auto renewal = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand("/battery", 100)}, "tab"));
   EXPECT_FALSE(manager.acceptHeartbeat("bob", renewal));
   auto second = manager.acceptHeartbeat("", renewal);
   ASSERT_TRUE(second);
   EXPECT_TRUE(state_->published_data_calls.empty());
 
-  manager.completeHeartbeat(std::move(*second));
-  EXPECT_EQ(extractPublishedStatusEntry(*state_, "alice")["delivery"]["interval_ms"], 100);
-  state_->published_data_calls.clear();
+  // The first worker must see the renewal even if the second worker never runs.
   manager.completeHeartbeat(std::move(*first));
   EXPECT_EQ(extractPublishedStatusEntry(*state_, "alice")["delivery"]["interval_ms"], 100);
+  std::this_thread::sleep_until(first_expiry);
+  manager.pruneExpiredLeases();
+  EXPECT_TRUE(state_->unpublished_data_track_names.empty());
+}
+
+TEST_F(SubscriptionLeaseManagerHeartbeatTest, PruneReclaimsDemandWithoutACompletionWorker)
+{
+  auto manager = makeLeaseManager(*node_, *fake_room_connection_, nullptr, nullptr, std::chrono::seconds(0));
+  ASSERT_TRUE(manager.acceptHeartbeat("alice", heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand("/queued")}))));
+  EXPECT_TRUE(manager.needsPrune());
+  manager.pruneExpiredLeases();
+  EXPECT_FALSE(manager.needsPrune());
 }
 
 TEST_F(SubscriptionLeaseManagerHeartbeatTest, ExpiredSessionCannotAuthenticateWhileWaitingForPrune)
