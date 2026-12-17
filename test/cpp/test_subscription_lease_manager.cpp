@@ -20,6 +20,7 @@
 #include <future>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -31,6 +32,7 @@
 #include "gtest/gtest.h"
 #include "nlohmann/json.hpp"
 #include "protocol/constants.hpp"
+#include "rclcpp/node_interfaces/node_topics.hpp"
 #include "rclcpp/serialization.hpp"
 #include "rosidl_runtime_cpp/traits.hpp"
 #include "sensor_msgs/msg/battery_state.hpp"
@@ -701,6 +703,76 @@ TEST(SubscriptionLeaseManagerTest, ConcurrentHeartbeatsForOneNewTopicCreateOneSu
   EXPECT_EQ(renewed["delivery"]["interval_ms"], 50);
   EXPECT_EQ(session->state->published_data_track_names.size(), 1U);
   EXPECT_TRUE(session->state->unpublished_data_track_names.empty());
+}
+
+TEST(SubscriptionLeaseManagerTest, SameKeyWaiterExpiresWithoutPruneOrPublicationCompleting)
+{
+  ScopedRclcppInit init;
+  auto node = std::make_shared<rclcpp::Node>("subscription_waiter_expiry_test");
+  auto session = std::make_shared<FakeRoomConnection>();
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node);
+  auto publisher = advertiseTopic<sensor_msgs::msg::BatteryState>(executor, node, "/slow");
+  auto registry = makeSharedLeaseManager(*node, *session, std::chrono::milliseconds(500));
+
+  BlockFirstPublication blocked(*session);
+  const auto payload = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand("/slow")}));
+  const auto renew = [node, session, registry, payload]() { registry->handleHeartbeatPayload("alice", payload); };
+  DetachedTask creator(renew);
+  ASSERT_TRUE(blocked.waitForEntry());
+  DetachedTask waiter(renew);
+  const bool expired = waiter.waitFor(kConcurrencyTimeout);
+  blocked.release();
+  ASSERT_TRUE(creator.waitFor(kConcurrencyTimeout));
+  ASSERT_TRUE(waiter.waitFor(kConcurrencyTimeout));
+  creator.get();
+  waiter.get();
+  EXPECT_TRUE(expired) << "A waiter for an expired heartbeat still held a worker slot";
+  EXPECT_TRUE(session->state->published_data_calls.empty());
+}
+
+TEST(SubscriptionLeaseManagerTest, StalledUnpublishLeavesSimultaneousExpiryAvailableToNextPrune)
+{
+  ScopedRclcppInit init;
+  auto node = std::make_shared<rclcpp::Node>("subscription_simultaneous_expiry_test");
+  auto session = std::make_shared<FakeRoomConnection>();
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node);
+  auto first = advertiseTopic<sensor_msgs::msg::BatteryState>(executor, node, "/first");
+  auto second = advertiseTopic<sensor_msgs::msg::BatteryState>(executor, node, "/second");
+  auto registry = makeSharedLeaseManager(*node, *session, std::chrono::seconds(0));
+  sendHeartbeat(
+    *registry, *session->state, "alice", makeHeartbeat({makeTopicDemand("/first"), makeTopicDemand("/second")}));
+
+  auto entered = std::make_shared<std::promise<void>>();
+  std::promise<void> release;
+  session->state->unpublish_data_track_hook =
+    [block = std::make_shared<std::atomic<bool>>(true), entered, resume = release.get_future().share()](const auto &) {
+      if (block->exchange(false)) {
+        entered->set_value();
+        resume.wait();
+      }
+    };
+  const auto tick = [node, session, registry]() {
+    if (registry->needsPrune()) {
+      registry->pruneExpiredLeases();
+    }
+  };
+  DetachedTask stalled(tick);
+  ASSERT_EQ(entered->get_future().wait_for(kConcurrencyTimeout), std::future_status::ready);
+  ASSERT_TRUE(test_support::finishesWithin(kConcurrencyTimeout, tick));
+  ASSERT_EQ(session->unpublishedDataTrackCount(), 1U);
+
+  // The older prune must leave a replacement for the already retired key alone.
+  const auto topic = session->state->unpublished_data_track_names.front() == "lkros.data.first" ? "/first" : "/second";
+  const auto payload = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand(topic)}));
+  ASSERT_TRUE(test_support::finishesWithin(
+    kConcurrencyTimeout, [node, session, registry, payload]() { registry->handleHeartbeatPayload("bob", payload); }));
+  ASSERT_EQ(session->state->published_data_track_names.size(), 3U);
+  release.set_value();
+  ASSERT_TRUE(stalled.waitFor(kConcurrencyTimeout));
+  stalled.get();
+  EXPECT_EQ(session->unpublishedDataTrackCount(), 2U);
 }
 
 TEST(SubscriptionLeaseManagerTest, PruneKeepsRenewedTargetWhileEarlierPublicationIsBlocked)
@@ -1905,6 +1977,47 @@ TEST_F(SubscriptionLeaseManagerHeartbeatTest, WarningSitesThrottleIndependentlyW
   sendHeartbeat(manager, *state_, "requester-1", makeHeartbeat({makeTopicDemand("/nonexistent_topic", 100)}));
   sendHeartbeat(manager, *state_, "requester-1", makeHeartbeat({makeTopicDemand("/nonexistent_topic", 100)}));
   EXPECT_EQ(logs.fieldValues({"subscription_status_publish_failed"}, "count"), first_line_count);
+}
+
+TEST_F(SubscriptionLeaseManagerHeartbeatTest, TopicResolutionFailureIsReportedAlongsideValidTargets)
+{
+  class FailingTopics final : public rclcpp::node_interfaces::NodeTopics
+  {
+  public:
+    using NodeTopics::NodeTopics;
+
+    std::string resolve_topic_name(const std::string & name, bool only_expand) const override
+    {
+      if (name == "/broken" && !std::exchange(failed_, true)) {
+        throw std::runtime_error("simulated resolution failure");
+      }
+      return NodeTopics::resolve_topic_name(name, only_expand);
+    }
+
+  private:
+    mutable bool failed_ = false;
+  };
+
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node_);
+  auto publisher = advertiseTopic<sensor_msgs::msg::BatteryState>(executor, node_, "/battery");
+  auto topics =
+    std::make_shared<FailingTopics>(node_->get_node_base_interface().get(), node_->get_node_timers_interface().get());
+  SubscriptionLeaseManager manager(
+    node_->get_node_parameters_interface(),
+    topics,
+    node_->get_node_graph_interface(),
+    *fake_room_connection_,
+    access_policy_);
+  const auto envelope = sendHeartbeatAndExtractEnvelope(
+    manager, *state_, "alice", makeHeartbeat({makeTopicDemand("/broken"), makeTopicDemand("/battery")}));
+
+  const auto & entries = envelope.at("subscriptions");
+  ASSERT_EQ(entries.size(), 2U);
+  expectStatusEntry(entries.at(0), "topic", "/broken", "error");
+  EXPECT_EQ(entries.at(0).at("error").at("reason"), "not_found");
+  EXPECT_EQ(entries.at(0).at("error").at("message"), "simulated resolution failure");
+  expectStatusEntry(entries.at(1), "topic", "/battery", "active");
 }
 
 TEST_F(SubscriptionLeaseManagerHeartbeatTest, MixedSubscriptionResultsArePublishedInOneEnvelope)
