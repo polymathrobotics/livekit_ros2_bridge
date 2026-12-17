@@ -31,7 +31,6 @@
 #include "livekit/data_track_error.h"
 #include "livekit/data_track_frame.h"
 #include "livekit/result.h"
-#include "rclcpp/create_generic_subscription.hpp"
 #include "rclcpp/logging.hpp"
 #include "rclcpp/qos.hpp"
 #include "rclcpp/serialized_message.hpp"
@@ -268,8 +267,7 @@ private:
 
     state_->setTransientLocal(qos.qos.durability() == rclcpp::DurabilityPolicy::TransientLocal);
 
-    std::lock_guard<std::mutex> creation_lock(ros_interfaces::topic_creation_mutex);
-    subscription_ = rclcpp::create_generic_subscription(
+    subscription_ = ros_interfaces::createGenericSubscription(
       topics_,
       ros_topic_,
       interface_type_,

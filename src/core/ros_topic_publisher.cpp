@@ -26,7 +26,6 @@
 
 #include "protocol/topic_publish_json.hpp"
 #include "protocol/validation_error.hpp"
-#include "rclcpp/create_generic_publisher.hpp"
 #include "rclcpp/logging.hpp"
 #include "rclcpp/qos.hpp"
 #include "rclcpp/serialized_message.hpp"
@@ -187,8 +186,7 @@ void RosTopicPublisher::publishLocked(const std::string & requester_identity, co
   try {
     if (!was_cached) {
       const rclcpp::QoS qos(kPublisherDepth);
-      std::lock_guard<std::mutex> creation_lock(ros_interfaces::topic_creation_mutex);
-      publisher = rclcpp::create_generic_publisher(topics_, topic, type, qos);
+      publisher = ros_interfaces::createGenericPublisher(topics_, topic, type, qos);
     }
 
     if (before_publish_hook_) {

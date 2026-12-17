@@ -49,6 +49,7 @@
 #include "rclcpp/version.h"
 #include "rclcpp/waitable.hpp"
 #include "rmw/types.h"
+#include "ros_interfaces/entity_lifecycle.hpp"
 #include "ros_interfaces/graph_lookup.hpp"
 #include "ros_interfaces/message_type_support.hpp"
 #include "ros_interfaces/service_type_support.hpp"
@@ -123,6 +124,9 @@ struct ServiceClient : public rclcpp::ClientBase
 
       rclcpp::exceptions::throw_from_rcl_error(ret, "could not create service client");
     }
+#if RCLCPP_VERSION_GTE(28, 0, 0)
+    ros_interfaces::guardFinalRelease(client_handle_);
+#endif
   }
 
   ~ServiceClient() override = default;
@@ -996,7 +1000,11 @@ RosServiceCaller::Impl::ClientPtr RosServiceCaller::Impl::getClient(
   }
 
   auto support = type_supports.get(interface_type);
-  auto entry = std::make_shared<ServiceClient>(service, interface_type, support, base.get(), graph);
+  ClientPtr entry;
+  {
+    std::lock_guard<std::mutex> lifecycle_lock(ros_interfaces::entity_lifecycle_mutex);
+    entry = std::make_shared<ServiceClient>(service, interface_type, support, base.get(), graph);
+  }
   std::lock_guard<std::mutex> lock(state_mutex);
   return cached_clients.emplace(key, std::move(entry)).first->second;
 }

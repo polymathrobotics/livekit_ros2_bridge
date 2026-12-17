@@ -27,10 +27,6 @@
 #include <utility>
 
 #include "builtin_interfaces/msg/time.hpp"
-#include "rclcpp/create_timer.hpp"
-
-// Rolling's subscription helper needs the timer factory declared first.
-#include "rclcpp/create_subscription.hpp"
 #include "rclcpp/logging.hpp"
 #include "rclcpp/qos.hpp"
 #include "rclcpp/time.hpp"
@@ -194,10 +190,9 @@ void RosStream::start()
   logSubscriptionQos(spec_, qos);
 
   std::weak_ptr<RosStream> weak = shared_from_this();
-  std::lock_guard<std::mutex> creation_lock(ros_interfaces::topic_creation_mutex);
   switch (input.ingest_mode) {
     case RosIngestMode::RawImage:
-      raw_subscription_ = rclcpp::create_subscription<sensor_msgs::msg::Image>(
+      raw_subscription_ = ros_interfaces::createSubscription<sensor_msgs::msg::Image>(
         node_interfaces_, input.topic, qos.qos, [weak](const sensor_msgs::msg::Image::ConstSharedPtr image) {
           if (const auto self = weak.lock(); self) {
             self->onRawImage(image);
@@ -205,7 +200,7 @@ void RosStream::start()
         });
       return;
     case RosIngestMode::CompressedImage:
-      compressed_subscription_ = rclcpp::create_subscription<sensor_msgs::msg::CompressedImage>(
+      compressed_subscription_ = ros_interfaces::createSubscription<sensor_msgs::msg::CompressedImage>(
         node_interfaces_, input.topic, qos.qos, [weak](const sensor_msgs::msg::CompressedImage::ConstSharedPtr image) {
           if (const auto self = weak.lock(); self) {
             self->onCompressedImage(image);

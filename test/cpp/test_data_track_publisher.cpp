@@ -124,6 +124,47 @@ void publishAndDrain(
   executor.spin_some();
 }
 
+TEST(DataTrackPublisherTest, RecreatesSubscriptionWhileLastHandleIsReleased)
+{
+  ScopedRclcppInit init;
+  auto node = std::make_shared<rclcpp::Node>("data_track_publisher_last_handle_test");
+  FakeRoomConnection room;
+  const std::string topic = "/battery/last_handle";
+  auto publisher = node->create_publisher<sensor_msgs::msg::BatteryState>(topic, rclcpp::QoS(10));
+  auto track = createDataTrackPublisher(*node, room, topic);
+  track->publish();
+
+  // A wait set can keep the RCL handle alive after the subscription itself is gone.
+  auto group = node->get_node_base_interface()->get_default_callback_group();
+  auto subscription =
+    group->find_subscription_ptrs_if([&topic](const auto & candidate) { return candidate->get_topic_name() == topic; });
+  ASSERT_NE(subscription, nullptr);
+  auto handle = subscription->get_subscription_handle();
+  auto events = subscription->get_event_handlers();
+  subscription.reset();
+  track.reset();
+
+  // Some middleware provides no QoS events. When present, those events
+  // must share the same owner as the handle returned to the executor.
+  if (!events.empty()) {
+    std::weak_ptr<rcl_subscription_t> retained = handle;
+    handle.reset();
+    handle = retained.lock();
+    ASSERT_NE(handle, nullptr);
+    events.clear();
+  }
+
+  // Registration and final release touch the same ROS type cache. TSan checks their ordering.
+  auto release = std::async(std::launch::async, [handle = std::move(handle)]() mutable { handle.reset(); });
+  auto replacement = createDataTrackPublisher(*node, room, topic);
+  replacement->publish();
+  release.get();
+
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node);
+  EXPECT_TRUE(publishUntilFrameCount(executor, publisher, makeBatteryState(), room, 1U));
+}
+
 TEST(DataTrackPublisherTest, SuppressesMessagesAccordingToAppliedInterval)
 {
   ScopedRclcppInit init;
