@@ -82,8 +82,22 @@ public:
     rclcpp::node_interfaces::NodeBaseInterface::SharedPtr base,
     rclcpp::node_interfaces::NodeTimersInterface::SharedPtr timers,
     std::function<void()> run_prune);
+
+  struct AcceptedHeartbeat
+  {
+    std::string requester_identity;
+    SubscriptionHeartbeat heartbeat;
+    Clock::time_point expiry;
+  };
+
+  // Admission renews existing leases without waiting for publication. Completion may block on the SDK.
+  std::optional<AcceptedHeartbeat> acceptHeartbeat(
+    const std::string & requester_identity, const std::vector<std::uint8_t> & payload);
+  void completeHeartbeat(AcceptedHeartbeat heartbeat);
   void handleHeartbeatPayload(const std::string & requester_identity, const std::vector<std::uint8_t> & payload);
+  bool needsPrune() const;
   void pruneExpiredLeases();
+  void beginShutdown();
   void shutdown();
 
   // Dispatches the cached last message to one requester via a targeted byte stream.
@@ -115,8 +129,17 @@ private:
     SubscriptionTargetKind kind = SubscriptionTargetKind::Topic;
     std::string name;
     std::string interface_type;
-    std::map<std::string, Lease> leases;
     Runtime runtime;
+  };
+
+  struct Target
+  {
+    // Leases stay visible to admission and pruning while a publisher is being created or retried.
+    std::map<std::string, Lease> leases;
+    std::unique_ptr<Subscription> subscription;
+
+    void renew(const std::string & requester_identity, Lease lease);
+    void applyInterval() const;
   };
 
   struct ResolvedDemand
@@ -130,7 +153,7 @@ private:
     std::optional<audio::StreamSpec> audio_spec;
   };
 
-  using Subscriptions = std::unordered_map<std::string, std::unique_ptr<Subscription>>;
+  using Subscriptions = std::unordered_map<std::string, Target>;
 
   static constexpr auto kLogThrottle = std::chrono::seconds(5);
   static int minimumIntervalMs(const std::map<std::string, Lease> & leases);
@@ -151,8 +174,8 @@ private:
   mutable std::mutex mutex_;
   std::condition_variable state_changed_;
   std::condition_variable shutdown_changed_;
-  // Admitted calls refuse while shutdown_started_ && !shutdown_complete_, then drain.
   bool shutdown_started_ = false;
+  bool cleanup_started_ = false;
   bool shutdown_complete_ = false;
   std::size_t active_calls_ = 0U;
   rclcpp::TimerBase::SharedPtr prune_timer_;
@@ -160,8 +183,9 @@ private:
   // Browser-tab scoped leases resolve anonymous heartbeats when LiveKit omits identity.
   std::unordered_map<std::string, SessionLease> session_leases_;
 
-  // A null entry reserves a target while a caller creates, republishes, or destroys its
-  // publisher outside the lock. Only that caller may fill or erase the entry.
+  // A null subscription reserves its key for creation, retry, or teardown outside the lock.
+  // Completions older than the last prune cannot recreate an expired lease.
+  Clock::time_point last_prune_ = Clock::time_point::min();
   Subscriptions subscriptions_;
 
   // One throttle per log site, so a flood of one failure never hides another.
@@ -172,11 +196,15 @@ private:
   EventThrottle echo_once_send_failed_throttle_{kLogThrottle};
   EventThrottle status_publish_failed_throttle_{kLogThrottle};
 
+  Clock::time_point expiryCutoff() const;
   bool beginActiveCall();
   void endActiveCall();
-  void handleHeartbeat(const std::string & requester_identity, const SubscriptionHeartbeat & heartbeat);
+  std::optional<SubscriptionHeartbeat> parseHeartbeat(
+    const std::string & requester_identity, const std::vector<std::uint8_t> & payload);
   std::optional<std::string> resolveIdentity(
-    const std::string & requester_identity, const std::optional<std::string> & session_id);
+    const std::string & requester_identity,
+    const std::optional<std::string> & session_id,
+    Clock::time_point received_at);
   void renewSessionLease(
     const std::string & requester_identity, const std::optional<std::string> & session_id, Clock::time_point expiry);
   const video::StreamConfig & videoStreamConfig() const;
@@ -186,8 +214,7 @@ private:
   audio::StreamSpec resolveAudioSpec(SubscriptionTargetKind kind, const std::string & name) const;
   ResolvedDemand resolveDemand(const SubscriptionDemand & demand) const;
   void resolveDemandDelivery(ResolvedDemand & demand) const;
-  Subscription createSubscription(
-    const ResolvedDemand & demand, const std::string & requester_identity, const Lease & lease);
+  Subscription createSubscription(const ResolvedDemand & demand, int interval_ms);
   SubscriptionStatus ensure(const std::string & requester_identity, ResolvedDemand demand, Clock::time_point expiry);
   SubscriptionStatus status(const Subscription & subscription) const;
   SubscriptionStatusReport createStatusReport(

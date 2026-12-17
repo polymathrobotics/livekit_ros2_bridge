@@ -703,6 +703,63 @@ TEST(SubscriptionLeaseManagerTest, ConcurrentHeartbeatsForOneNewTopicCreateOneSu
   EXPECT_TRUE(session->state->unpublished_data_track_names.empty());
 }
 
+TEST(SubscriptionLeaseManagerTest, PruneKeepsRenewedTargetWhileEarlierPublicationIsBlocked)
+{
+  ScopedRclcppInit init;
+  auto node = std::make_shared<rclcpp::Node>("subscription_registry_delayed_renewal_test");
+  auto session = std::make_shared<FakeRoomConnection>();
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node);
+  auto slow = advertiseTopic<sensor_msgs::msg::BatteryState>(executor, node, "/slow");
+  auto keep = advertiseTopic<sensor_msgs::msg::BatteryState>(executor, node, "/keep");
+  auto omit = advertiseTopic<sensor_msgs::msg::BatteryState>(executor, node, "/omit");
+  constexpr auto lease = std::chrono::milliseconds(500);
+  auto registry = makeSharedLeaseManager(*node, *session, lease);
+  sendHeartbeat(
+    *registry, *session->state, "alice", makeHeartbeat({makeTopicDemand("/keep"), makeTopicDemand("/omit")}, "tab"));
+  const auto seeded = SubscriptionLeaseManager::Clock::now();
+
+  BlockFirstPublication blocked(*session);
+  const auto renewal =
+    heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand("/slow"), makeTopicDemand("/keep")}, "tab"));
+  std::this_thread::sleep_until(seeded + lease / 2);
+  DetachedTask delayed([node, session, registry, renewal]() { registry->handleHeartbeatPayload("", renewal); });
+  ASSERT_TRUE(blocked.waitForEntry());
+  std::this_thread::sleep_until(seeded + lease);
+  registry->pruneExpiredLeases();
+  EXPECT_EQ(session->state->unpublished_data_track_names, std::vector<std::string>{"lkros.data.omit"});
+
+  blocked.release();
+  ASSERT_TRUE(delayed.waitFor(kConcurrencyTimeout));
+  delayed.get();
+  EXPECT_EQ(session->state->published_data_track_names.size(), 3U);
+}
+
+TEST(SubscriptionLeaseManagerTest, PruneDiscardsInFlightPublicationAndSkipsRemainingExpiredTargets)
+{
+  ScopedRclcppInit init;
+  auto node = std::make_shared<rclcpp::Node>("subscription_registry_expired_creation_test");
+  auto session = std::make_shared<FakeRoomConnection>();
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node);
+  auto slow = advertiseTopic<sensor_msgs::msg::BatteryState>(executor, node, "/slow");
+  auto other = advertiseTopic<sensor_msgs::msg::BatteryState>(executor, node, "/other");
+  auto registry = makeSharedLeaseManager(*node, *session, std::chrono::seconds(0));
+
+  BlockFirstPublication blocked(*session);
+  const auto payload = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand("/slow"), makeTopicDemand("/other")}));
+  DetachedTask delayed([node, session, registry, payload]() { registry->handleHeartbeatPayload("alice", payload); });
+  ASSERT_TRUE(blocked.waitForEntry());
+  registry->pruneExpiredLeases();
+  blocked.release();
+  ASSERT_TRUE(delayed.waitFor(kConcurrencyTimeout));
+  delayed.get();
+
+  EXPECT_EQ(session->state->published_data_track_names, std::vector<std::string>{"lkros.data.slow"});
+  EXPECT_EQ(session->state->unpublished_data_track_names, std::vector<std::string>{"lkros.data.slow"});
+  EXPECT_TRUE(session->state->published_data_calls.empty());
+}
+
 TEST(SubscriptionLeaseManagerTest, DelayedHeartbeatCannotOverwriteANewerLeaseForTheSameRequester)
 {
   ScopedRclcppInit init;
@@ -1386,6 +1443,8 @@ TEST(SubscriptionLeaseManagerTest, ShutdownRefusesConcurrentCallsAndWaitsForActi
   EXPECT_TRUE(session->state->sent_byte_streams.empty());
   EXPECT_FALSE(second_shutdown.waitFor(kBlockedObservationWindow));
   EXPECT_FALSE(first_shutdown.ready());
+  EXPECT_TRUE(waitUntil([&]() { return cached->get_subscription_count() == 0U; }))
+    << "A stalled publication kept an unrelated ROS subscription alive during shutdown";
 
   blocked.release();
   ASSERT_TRUE(creator.waitFor(kConcurrencyTimeout));
@@ -1395,6 +1454,7 @@ TEST(SubscriptionLeaseManagerTest, ShutdownRefusesConcurrentCallsAndWaitsForActi
   first_shutdown.get();
   second_shutdown.get();
 
+  EXPECT_TRUE(session->state->published_data_calls.empty());
   const auto & published = session->state->published_data_track_names;
   const auto & unpublished = session->state->unpublished_data_track_names;
   EXPECT_EQ(published.size(), 2U);
@@ -1674,6 +1734,53 @@ TEST_F(SubscriptionLeaseManagerHeartbeatTest, OmittedHeartbeatTargetRemainsActiv
 
   (void)battery_a;
   (void)battery_b;
+}
+
+TEST_F(SubscriptionLeaseManagerHeartbeatTest, AdmissionBindsSessionBeforeCompletionAndPreservesNewestInterval)
+{
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node_);
+  auto publisher = advertiseTopic<sensor_msgs::msg::BatteryState>(executor, node_, "/battery");
+  auto manager = makeManager(access_policy_);
+  auto first =
+    manager.acceptHeartbeat("alice", heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand("/battery", 500)}, "tab")));
+  ASSERT_TRUE(first);
+  const auto renewal = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand("/battery", 100)}, "tab"));
+  EXPECT_FALSE(manager.acceptHeartbeat("bob", renewal));
+  auto second = manager.acceptHeartbeat("", renewal);
+  ASSERT_TRUE(second);
+  EXPECT_TRUE(state_->published_data_calls.empty());
+
+  manager.completeHeartbeat(std::move(*second));
+  EXPECT_EQ(extractPublishedStatusEntry(*state_, "alice")["delivery"]["interval_ms"], 100);
+  state_->published_data_calls.clear();
+  manager.completeHeartbeat(std::move(*first));
+  EXPECT_EQ(extractPublishedStatusEntry(*state_, "alice")["delivery"]["interval_ms"], 100);
+}
+
+TEST_F(SubscriptionLeaseManagerHeartbeatTest, ExpiredSessionCannotAuthenticateWhileWaitingForPrune)
+{
+  auto manager = makeLeaseManager(*node_, *fake_room_connection_, nullptr, nullptr, std::chrono::seconds(0));
+  const auto heartbeat = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand("/battery")}, "tab"));
+  EXPECT_FALSE(manager.needsPrune());
+  EXPECT_FALSE(manager.acceptHeartbeat("alice", heartbeatPayloadBytes(makeHeartbeat({}, "tab"))));
+  EXPECT_TRUE(manager.needsPrune());
+  EXPECT_FALSE(manager.acceptHeartbeat("", heartbeat));
+  EXPECT_TRUE(manager.acceptHeartbeat("bob", heartbeat));
+  manager.pruneExpiredLeases();
+  EXPECT_FALSE(manager.needsPrune());
+}
+
+TEST_F(SubscriptionLeaseManagerHeartbeatTest, CompletionAfterShutdownDoesNotSendAStatus)
+{
+  auto manager = makeManager(access_policy_);
+  auto accepted = manager.acceptHeartbeat("alice", heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand("/battery")})));
+  ASSERT_TRUE(accepted);
+  manager.beginShutdown();
+  EXPECT_FALSE(manager.acceptHeartbeat("alice", heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand("/battery")}))));
+  manager.shutdown();
+  manager.completeHeartbeat(std::move(*accepted));
+  EXPECT_TRUE(state_->published_data_calls.empty());
 }
 
 TEST_F(SubscriptionLeaseManagerHeartbeatTest, AnonymousHeartbeatRenewsKnownClientSession)

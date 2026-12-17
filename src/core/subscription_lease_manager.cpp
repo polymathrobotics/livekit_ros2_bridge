@@ -147,7 +147,7 @@ SubscriptionLeaseManager::~SubscriptionLeaseManager()
 bool SubscriptionLeaseManager::beginActiveCall()
 {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (shutdown_started_ && !shutdown_complete_) {
+  if (shutdown_started_) {
     return false;
   }
   ++active_calls_;
@@ -163,21 +163,15 @@ void SubscriptionLeaseManager::endActiveCall()
   }
 }
 
-void SubscriptionLeaseManager::handleHeartbeatPayload(
+std::optional<SubscriptionHeartbeat> SubscriptionLeaseManager::parseHeartbeat(
   const std::string & requester_identity, const std::vector<std::uint8_t> & payload)
 {
-  if (!beginActiveCall()) {
-    return;
-  }
-  ScopeExit finish([this]() { endActiveCall(); });
-
-  std::optional<SubscriptionHeartbeat> heartbeat;
   try {
-    heartbeat = protocol::subscriptions::parse(payload);
+    return protocol::subscriptions::parse(payload);
   } catch (const std::exception & exc) {
     const std::size_t pending = invalid_heartbeat_throttle_.record();
     if (pending == 0U) {
-      return;
+      return std::nullopt;
     }
 
     LogEvent event(kLogger, "livekit_packet_rejected");
@@ -186,10 +180,78 @@ void SubscriptionLeaseManager::handleHeartbeatPayload(
       event.field("request_field", validation->field());
     }
     event.fieldQuoted("error", exc.what()).field("count", pending).warn();
-    return;
+    return std::nullopt;
+  }
+}
+
+std::optional<SubscriptionLeaseManager::AcceptedHeartbeat> SubscriptionLeaseManager::acceptHeartbeat(
+  const std::string & requester_identity, const std::vector<std::uint8_t> & payload)
+{
+  // Admission and prune must see one another in receipt order, even when completion runs much later.
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (shutdown_started_) {
+    return std::nullopt;
+  }
+  const auto received_at = Clock::now();
+  const auto expiry = received_at + heartbeat_lease_duration_;
+  auto heartbeat = parseHeartbeat(requester_identity, payload);
+  if (!heartbeat) {
+    return std::nullopt;
+  }
+  auto identity = resolveIdentity(requester_identity, heartbeat->session_id, received_at);
+  if (!identity) {
+    return std::nullopt;
+  }
+  renewSessionLease(*identity, heartbeat->session_id, expiry);
+  if (heartbeat->demands.empty() && heartbeat->unsupported.empty()) {
+    return std::nullopt;
   }
 
-  handleHeartbeat(requester_identity, *heartbeat);
+  // Renew every listed target before the first graph lookup, same-key wait, or SDK call.
+  for (const auto & demand : heartbeat->demands) {
+    if (demand.kind == SubscriptionTargetKind::Topic && !access_policy_.allows(AccessOperation::Subscribe, demand.name))
+    {
+      continue;
+    }
+    const auto resolved = resolveDemand(demand);
+    const auto it = subscriptions_.find(resolved.key);
+    if (it != subscriptions_.end()) {
+      it->second.renew(*identity, Lease{resolved.preferred_interval_ms, expiry});
+    }
+  }
+  return AcceptedHeartbeat{std::move(*identity), std::move(*heartbeat), expiry};
+}
+
+void SubscriptionLeaseManager::completeHeartbeat(AcceptedHeartbeat accepted)
+{
+  if (!beginActiveCall()) {
+    return;
+  }
+  ScopeExit finish([this]() { endActiveCall(); });
+  const auto & [requester, heartbeat, expiry] = accepted;
+  const auto report = createStatusReport(heartbeat, requester, expiry);
+  publishStatusReport(requester, heartbeat.session_id, report);
+}
+
+void SubscriptionLeaseManager::handleHeartbeatPayload(
+  const std::string & requester_identity, const std::vector<std::uint8_t> & payload)
+{
+  // Explicit synchronous requests after shutdown still receive a per-target error.
+  {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (shutdown_complete_) {
+      lock.unlock();
+      if (auto heartbeat = parseHeartbeat(requester_identity, payload); heartbeat && !requester_identity.empty()) {
+        const auto report =
+          createStatusReport(*heartbeat, requester_identity, Clock::now() + heartbeat_lease_duration_);
+        publishStatusReport(requester_identity, heartbeat->session_id, report);
+      }
+      return;
+    }
+  }
+  if (auto accepted = acceptHeartbeat(requester_identity, payload)) {
+    completeHeartbeat(std::move(*accepted));
+  }
 }
 
 void SubscriptionLeaseManager::startPruneTimer(
@@ -214,34 +276,16 @@ void SubscriptionLeaseManager::startPruneTimer(
   prune_timer_.swap(timer);
 }
 
-void SubscriptionLeaseManager::handleHeartbeat(
-  const std::string & requester_identity, const SubscriptionHeartbeat & heartbeat)
-{
-  const auto expiry = Clock::now() + heartbeat_lease_duration_;
-  std::optional<std::string> identity;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    identity = resolveIdentity(requester_identity, heartbeat.session_id);
-    if (!identity.has_value()) {
-      return;
-    }
-    if (!shutdown_started_) {
-      renewSessionLease(*identity, heartbeat.session_id, expiry);
-    }
-  }
-  const auto & requester = *identity;
-
-  const auto report = createStatusReport(heartbeat, requester, expiry);
-
-  publishStatusReport(requester, heartbeat.session_id, report);
-}
-
 std::optional<std::string> SubscriptionLeaseManager::resolveIdentity(
-  const std::string & requester_identity, const std::optional<std::string> & session_id)
+  const std::string & requester_identity, const std::optional<std::string> & session_id, Clock::time_point received_at)
 {
+  auto it = session_id.has_value() ? session_leases_.find(*session_id) : session_leases_.end();
+  if (it != session_leases_.end() && it->second.expiry <= received_at) {
+    session_leases_.erase(it);
+    it = session_leases_.end();
+  }
   if (requester_identity.empty()) {
     // A live client-session lease can authenticate anonymous heartbeats when LiveKit omits identity.
-    const auto it = session_id.has_value() ? session_leases_.find(*session_id) : session_leases_.end();
     if (it == session_leases_.end()) {
       if (const std::size_t pending = anonymous_heartbeat_throttle_.record(); pending > 0U) {
         LogEvent(kLogger, "heartbeat_dropped")
@@ -257,11 +301,6 @@ std::optional<std::string> SubscriptionLeaseManager::resolveIdentity(
     return it->second.requester_identity;
   }
 
-  if (!session_id.has_value()) {
-    return requester_identity;
-  }
-
-  const auto it = session_leases_.find(*session_id);
   if (it != session_leases_.end() && it->second.requester_identity != requester_identity) {
     if (const std::size_t pending = conflict_throttle_.record(); pending > 0U) {
       LogEvent(kLogger, "heartbeat_client_session_conflict")
@@ -469,12 +508,12 @@ EchoOnceResult SubscriptionLeaseManager::dispatchEchoOnce(
       return EchoOnceResult::None;
     }
     const auto it = subscriptions_.find(key);
-    if (it == subscriptions_.end() || !it->second) {
+    if (it == subscriptions_.end() || !it->second.subscription) {
       return EchoOnceResult::None;
     }
 
     // Only data deliveries carry a cache; video and other non-data runtimes never do.
-    const auto * data_publisher_ptr = std::get_if<DataPublisher>(&it->second->runtime);
+    const auto * data_publisher_ptr = std::get_if<DataPublisher>(&it->second.subscription->runtime);
     if (data_publisher_ptr == nullptr) {
       return EchoOnceResult::None;
     }
@@ -525,6 +564,12 @@ void SubscriptionLeaseManager::publishStatusReport(
   const std::vector<std::uint8_t> payload(body.begin(), body.end());
   const std::vector<std::string> destinations{requester_identity};
 
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (report.lease_expiry <= expiryCutoff() || (shutdown_started_ && !shutdown_complete_)) {
+      return;
+    }
+  }
   try {
     room_connection_.publishData(payload, true, destinations, protocol::kStatusTopic);
   } catch (const std::exception & exc) {
@@ -543,11 +588,8 @@ void SubscriptionLeaseManager::publishStatusReport(
 }
 
 SubscriptionLeaseManager::Subscription SubscriptionLeaseManager::createSubscription(
-  const ResolvedDemand & demand, const std::string & requester_identity, const Lease & lease)
+  const ResolvedDemand & demand, int interval_ms)
 {
-  std::map<std::string, Lease> leases;
-  leases.emplace(requester_identity, lease);
-
   Runtime runtime = [&]() -> Runtime {
     if (demand.audio_spec.has_value()) {
       return Runtime{audio::TrackPublisher::create(room_connection_, *demand.audio_spec)};
@@ -564,7 +606,7 @@ SubscriptionLeaseManager::Subscription SubscriptionLeaseManager::createSubscript
       node_interfaces_.get_node_graph_interface(),
       room_connection_,
       qos_config_);
-    publisher->setIntervalMs(minimumIntervalMs(leases));
+    publisher->setIntervalMs(interval_ms);
     publisher->publish();
     return Runtime{std::move(publisher)};
   }();
@@ -573,76 +615,91 @@ SubscriptionLeaseManager::Subscription SubscriptionLeaseManager::createSubscript
     demand.kind,
     demand.name,
     demand.interface_type,
-    std::move(leases),
     std::move(runtime),
   };
+}
+
+void SubscriptionLeaseManager::Target::renew(const std::string & requester_identity, Lease lease)
+{
+  // Out-of-order completions must not overwrite a newer interval or shorten its lease.
+  auto [it, inserted] = leases.try_emplace(requester_identity, lease);
+  if (!inserted && it->second.expiry < lease.expiry) {
+    it->second = lease;
+  }
+  if (subscription) {
+    applyInterval();
+  }
+}
+
+void SubscriptionLeaseManager::Target::applyInterval() const
+{
+  if (const auto * publisher = std::get_if<DataPublisher>(&subscription->runtime)) {
+    (*publisher)->setIntervalMs(minimumIntervalMs(leases));
+  }
 }
 
 SubscriptionStatus SubscriptionLeaseManager::ensure(
   const std::string & requester_identity, ResolvedDemand demand, Clock::time_point expiry)
 {
-  const Lease lease{demand.preferred_interval_ms, expiry};
   std::unique_lock<std::mutex> lock(mutex_);
   state_changed_.wait(lock, [&]() {
     const auto it = subscriptions_.find(demand.key);
-    return shutdown_started_ || it == subscriptions_.end() || it->second != nullptr;
+    return shutdown_started_ || expiry <= expiryCutoff() || it == subscriptions_.end() || it->second.subscription;
   });
-  if (shutdown_started_) {
-    throw std::runtime_error(kShutdownError);
+  if (shutdown_started_ || expiry <= expiryCutoff()) {
+    throw std::runtime_error(shutdown_started_ ? kShutdownError : kLeaseExpiredReason);
   }
 
-  auto & slot = subscriptions_[demand.key];
-  if (slot) {
-    try {
-      // A heartbeat delayed by an earlier target must not undo a newer renewal.
-      auto [it, inserted] = slot->leases.try_emplace(requester_identity, lease);
-      if (!inserted && it->second.expiry <= expiry) {
-        it->second = lease;
-      }
-      const auto * publisher = std::get_if<DataPublisher>(&slot->runtime);
-      if (publisher == nullptr) {
-        return status(*slot);
-      }
-      (*publisher)->setIntervalMs(minimumIntervalMs(slot->leases));
-      if ((*publisher)->isPublished()) {
-        return status(*slot);
-      }
-    } catch (...) {
-      LogEvent(kLogger, "subscription_renew_failed")
-        .field("resource", demand.name)
-        .fieldEnum("kind", demand.kind)
-        .field("requester_identity", requester_identity)
-        .fieldException("error", std::current_exception())
-        .warn();
-      throw;
+  auto & target = subscriptions_[demand.key];
+  target.renew(requester_identity, Lease{demand.preferred_interval_ms, expiry});
+  if (target.subscription) {
+    const auto * publisher = std::get_if<DataPublisher>(&target.subscription->runtime);
+    if (publisher == nullptr || (*publisher)->isPublished()) {
+      return status(*target.subscription);
     }
   }
 
-  // The empty slot excludes only this key. Restore it even if a retry throws,
-  // or erase it after a failed creation so a waiter can try again.
-  auto pending = std::move(slot);
+  auto pending = std::move(target.subscription);
   lock.unlock();
+  // Keep the key reserved while destroying a late result. A failed creation must also release waiters.
+  bool installed = false;
   ScopeExit release([&]() {
-    std::lock_guard<std::mutex> guard(mutex_);
-    if (pending) {
-      slot = std::move(pending);
-    } else {
+    if (!installed) {
+      pending.reset();
+      std::lock_guard<std::mutex> guard(mutex_);
       subscriptions_.erase(demand.key);
+      state_changed_.notify_all();
     }
-    state_changed_.notify_all();
   });
 
-  if (pending) {
-    std::get<DataPublisher>(pending->runtime)->publish();
-    return status(*pending);
+  // The original lease may have expired while a newer heartbeat renewed this same target.
+  const auto requireLiveTarget = [&]() {
+    if (shutdown_started_) {
+      throw std::runtime_error(kShutdownError);
+    }
+    removeExpiredLeases(target.leases, expiryCutoff());
+    if (target.leases.empty()) {
+      throw std::runtime_error(kLeaseExpiredReason);
+    }
+  };
+  const bool retry = pending != nullptr;
+  if (!retry) {
+    resolveDemandDelivery(demand);
   }
-
-  resolveDemandDelivery(demand);
-  std::unique_ptr<Subscription> created;
+  int interval_ms;
+  {
+    std::lock_guard<std::mutex> guard(mutex_);
+    requireLiveTarget();
+    interval_ms = minimumIntervalMs(target.leases);
+  }
   try {
-    created = std::make_unique<Subscription>(createSubscription(demand, requester_identity, lease));
+    if (retry) {
+      std::get<DataPublisher>(pending->runtime)->publish();
+    } else {
+      pending = std::make_unique<Subscription>(createSubscription(demand, interval_ms));
+    }
   } catch (...) {
-    LogEvent(kLogger, "subscription_create_failed")
+    LogEvent(kLogger, retry ? "subscription_renew_failed" : "subscription_create_failed")
       .field("resource", demand.name)
       .fieldEnum("kind", demand.kind)
       .field("requester_identity", requester_identity)
@@ -650,21 +707,51 @@ SubscriptionStatus SubscriptionLeaseManager::ensure(
       .warn();
     throw;
   }
+
+  SubscriptionStatus result;
   {
     std::lock_guard<std::mutex> guard(mutex_);
-    if (shutdown_started_) {
-      throw std::runtime_error(kShutdownError);
+    requireLiveTarget();
+    target.subscription = std::move(pending);
+    installed = true;
+    state_changed_.notify_all();
+    target.applyInterval();
+    result = status(*target.subscription);
+  }
+  if (!retry) {
+    LogEvent(kLogger, "subscription_created")
+      .field("resource", demand.name)
+      .fieldEnum("kind", demand.kind)
+      .fieldEnum("delivery", result.delivery)
+      .field("requester_identity", requester_identity)
+      .info();
+  }
+  return result;
+}
+
+SubscriptionLeaseManager::Clock::time_point SubscriptionLeaseManager::expiryCutoff() const
+{
+  // A zero-duration lease remains valid until the first explicit prune.
+  return heartbeat_lease_duration_ == Clock::duration::zero() ? last_prune_ : Clock::now();
+}
+
+bool SubscriptionLeaseManager::needsPrune() const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (shutdown_started_) {
+    return false;
+  }
+  const auto now = Clock::now();
+  const auto expired = [now](const auto & entry) { return entry.second.expiry <= now; };
+  if (std::any_of(session_leases_.begin(), session_leases_.end(), expired)) {
+    return true;
+  }
+  for (const auto & [key, target] : subscriptions_) {
+    if (std::any_of(target.leases.begin(), target.leases.end(), expired)) {
+      return true;
     }
   }
-  pending = std::move(created);
-  auto result = status(*pending);
-  LogEvent(kLogger, "subscription_created")
-    .field("resource", demand.name)
-    .fieldEnum("kind", demand.kind)
-    .fieldEnum("delivery", result.delivery)
-    .field("requester_identity", requester_identity)
-    .info();
-  return result;
+  return false;
 }
 
 void SubscriptionLeaseManager::pruneExpiredLeases()
@@ -689,17 +776,18 @@ void SubscriptionLeaseManager::pruneExpiredLeases()
     if (shutdown_started_) {
       return;
     }
-    const auto now = Clock::now();
-    removeExpiredLeases(session_leases_, now);
-    for (auto & [key, subscription] : subscriptions_) {
-      if (!subscription) {
+    last_prune_ = Clock::now();
+    state_changed_.notify_all();
+    removeExpiredLeases(session_leases_, last_prune_);
+    for (auto & [key, target] : subscriptions_) {
+      const bool removed = removeExpiredLeases(target.leases, last_prune_);
+      if (!target.subscription) {
         continue;
       }
-      const bool removed = removeExpiredLeases(subscription->leases, now);
-      if (subscription->leases.empty()) {
-        retired.emplace_back(key, std::move(subscription));
-      } else if (const auto * publisher = std::get_if<DataPublisher>(&subscription->runtime); removed && publisher) {
-        (*publisher)->setIntervalMs(minimumIntervalMs(subscription->leases));
+      if (target.leases.empty()) {
+        retired.emplace_back(key, std::move(target.subscription));
+      } else if (removed) {
+        target.applyInterval();
       }
     }
   }
@@ -766,34 +854,46 @@ int SubscriptionLeaseManager::minimumIntervalMs(const std::map<std::string, Leas
   return interval_ms;
 }
 
+void SubscriptionLeaseManager::beginShutdown()
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  shutdown_started_ = true;
+  state_changed_.notify_all();
+}
+
 void SubscriptionLeaseManager::shutdown()
 {
+  beginShutdown();
   std::unique_lock<std::mutex> lock(mutex_);
-  if (shutdown_started_) {
+  if (cleanup_started_) {
     shutdown_changed_.wait(lock, [this]() { return shutdown_complete_; });
     return;
   }
-
-  shutdown_started_ = true;
-  state_changed_.notify_all();
-  shutdown_changed_.wait(lock, [this]() { return active_calls_ == 0U; });
-  ScopeExit complete([this]() {
-    std::lock_guard<std::mutex> guard(mutex_);
-    shutdown_complete_ = true;
-    shutdown_changed_.notify_all();
-  });
-  Subscriptions owned_subscriptions;
-  owned_subscriptions.swap(subscriptions_);
+  // A blocked SDK call must not keep unrelated ROS subscriptions running. Busy targets
+  // keep their keys until the owning calls discard their results and release them.
+  std::vector<std::unique_ptr<Subscription>> ready;
+  ready.reserve(subscriptions_.size());
+  cleanup_started_ = true;
+  for (auto & [key, target] : subscriptions_) {
+    if (target.subscription) {
+      ready.push_back(std::move(target.subscription));
+    }
+  }
   auto timer = std::move(prune_timer_);
   session_leases_.clear();
   lock.unlock();
 
   timer.reset();
-  if (!owned_subscriptions.empty()) {
-    LogEvent(kLogger, "subscription_registry_shutdown_begin")
-      .field("subscription_count", owned_subscriptions.size())
-      .info();
+  if (!ready.empty()) {
+    LogEvent(kLogger, "subscription_registry_shutdown_begin").field("subscription_count", ready.size()).info();
+    ready.clear();
   }
+
+  lock.lock();
+  shutdown_changed_.wait(lock, [this]() { return active_calls_ == 0U; });
+  subscriptions_.clear();
+  shutdown_complete_ = true;
+  shutdown_changed_.notify_all();
 }
 
 }  // namespace livekit_ros2_bridge
