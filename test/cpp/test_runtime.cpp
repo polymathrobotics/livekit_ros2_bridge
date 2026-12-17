@@ -44,6 +44,7 @@
 #include "support/fake_room_connection.hpp"
 #include "support/ros_test_support.hpp"
 #include "support/scoped_log_capture.hpp"
+#include "utils/scope_exit.hpp"
 
 namespace livekit_ros2_bridge
 {
@@ -145,6 +146,25 @@ std::string batteryCommandPacket(float voltage, float percentage = 0.0F)
     {"message", protocol::cdr::serialize(serializeMessage(message))},
   }
     .dump();
+}
+
+livekit::RpcInvocationData makeServiceInvocation(const std::string & service_name)
+{
+  std_srvs::srv::SetBool::Request service_request;
+  service_request.data = true;
+  livekit::RpcInvocationData invocation;
+  invocation.caller_identity = "participant-1";
+  invocation.payload =
+    nlohmann::json{
+      {"service", service_name},
+      {"interface_type", "std_srvs/srv/SetBool"},
+      {"request", protocol::cdr::serialize(serializeMessage(service_request))},
+      {"timeout_ms", 10000},
+    }
+      .dump();
+  invocation.request_id = service_name;
+  invocation.response_timeout_sec = 0.0;
+  return invocation;
 }
 
 template <typename PublisherT, typename MessageT>
@@ -590,6 +610,61 @@ TEST_F(RuntimeTest, VideoHeartbeatReportsThePublishedTrackAndTearsItDownBeforeRo
   EXPECT_EQ(harness.state->unpublished_video_track_names, (std::vector<std::string>{track_name}));
 }
 
+TEST_F(RuntimeTest, ServiceReplyCompletesWhileExpiredCameraIsBeingUnpublished)
+{
+  auto options = makeStaticTokenOptions();
+  options.append_parameter_override("access.rules.subscribe.allow", std::vector<std::string>{"/camera"});
+  options.append_parameter_override("access.rules.service.allow", std::vector<std::string>{"/ping"});
+  std::promise<void> unpublishing;
+  std::promise<void> release;
+  const auto resume = release.get_future().share();
+  auto harness = makeRuntimeHarness(
+    options,
+    [&](FakeRoomConnection & room) {
+      room.state->unpublish_video_track_hook = [&](const std::string &) {
+        unpublishing.set_value();
+        EXPECT_EQ(resume.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+      };
+    },
+    std::chrono::seconds(1));
+  auto server = std::make_shared<rclcpp::Node>(nextNodeName("camera_service_server"));
+  auto publisher = server->create_publisher<sensor_msgs::msg::Image>("/camera", 1);
+  bool replied = false;
+  auto service = server->create_service<std_srvs::srv::SetBool>(
+    "/ping", [&](std_srvs::srv::SetBool::Request::SharedPtr, std_srvs::srv::SetBool::Response::SharedPtr response) {
+      response->success = true;
+      replied = true;
+    });
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(harness.node);
+  ASSERT_TRUE(waitForTopicType(executor, harness.node, "/camera", "sensor_msgs/msg/Image"));
+  harness.fake_room_connection->emitUserPacket(
+    R"({"subscriptions":[{"kind":"topic","name":"/camera"}]})", protocol::kHeartbeatTopic, "participant-1");
+  sensor_msgs::msg::Image image;
+  image.width = image.height = 2;
+  image.encoding = "rgb8";
+  image.step = 6;
+  image.data.resize(12);
+  ASSERT_TRUE(
+    publishUntil(executor, publisher, image, [&]() { return harness.state->publishedVideoTrackCount() == 1U; }));
+
+  // Keep the server independent so it can send its reply even if the bridge executor stalls.
+  rclcpp::executors::SingleThreadedExecutor server_executor;
+  server_executor.add_node(server);
+  auto spin = std::async(std::launch::async, [&]() { executor.spin_until_future_complete(resume); });
+  const ScopeExit stop([&]() {
+    release.set_value();
+    EXPECT_NO_THROW(executor.cancel());
+    EXPECT_NO_THROW(spin.get());
+  });
+  ASSERT_EQ(unpublishing.get_future().wait_for(std::chrono::seconds(4)), std::future_status::ready);
+  const auto call_service = harness.state->rpc_handlers.at(protocol::kCallServiceMethod);
+  DetachedTask call([call_service]() { EXPECT_TRUE(call_service(makeServiceInvocation("/ping"))); });
+  ASSERT_TRUE(spinUntil(server_executor, [&]() { return replied; }));
+  ASSERT_TRUE(call.waitFor(std::chrono::seconds(2)));
+  call.get();
+}
+
 TEST_F(RuntimeTest, UserPacketPublishesOnlySupportedTopicsWithoutSpinningBridgeExecutor)
 {
   auto options = makeStaticTokenOptions();
@@ -701,8 +776,8 @@ TEST_F(RuntimeTest, SessionRenewalTakesEffectWhileExecutorIsPaused)
   ASSERT_TRUE(waitUntil([&]() { return room.publishedStatusCount() == 2U; }));
   std::this_thread::sleep_until(start + kLeaseDuration + std::chrono::milliseconds(200));
 
-  ASSERT_TRUE(spinUntil(executor, [&]() { return !state.unpublished_data_track_names.empty(); }));
-  EXPECT_EQ(state.unpublished_data_track_names, std::vector<std::string>{"lkros.data.expired"});
+  ASSERT_TRUE(spinUntil(executor, [&]() { return !room.unpublishedDataTrackNames().empty(); }));
+  EXPECT_EQ(room.unpublishedDataTrackNames(), std::vector<std::string>{"lkros.data.expired"});
   EXPECT_EQ(state.published_data_track_names.size(), 2U);
   ASSERT_EQ(state.published_data_calls.size(), 2U);
 
@@ -878,20 +953,7 @@ TEST_F(RuntimeTest, DestructionUnblocksInflightRpcServiceCall)
       response->success = true;
     });
 
-  std_srvs::srv::SetBool::Request service_request;
-  service_request.data = true;
-  livekit::RpcInvocationData invocation;
-  invocation.caller_identity = "participant-1";
-  invocation.payload =
-    nlohmann::json{
-      {"service", service_name},
-      {"interface_type", "std_srvs/srv/SetBool"},
-      {"request", protocol::cdr::serialize(serializeMessage(service_request))},
-      {"timeout_ms", 10000},
-    }
-      .dump();
-  invocation.request_id = "shutdown-blocked-call";
-  invocation.response_timeout_sec = 0.0;
+  const auto invocation = makeServiceInvocation(service_name);
 
   auto executor = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
   executor->add_node(harness->node);
