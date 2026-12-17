@@ -696,6 +696,7 @@ TEST(SubscriptionLeaseManagerTest, ConcurrentHeartbeatsForOneNewTopicCreateOneSu
   ASSERT_TRUE(bob.waitFor(kConcurrencyTimeout)) << "Bob heartbeat did not return";
   alice.get();
   bob.get();
+  ASSERT_TRUE(spinUntil(executor, [&]() { return publisher->get_subscription_count() == 1U; }));
 
   const auto renewed =
     sendHeartbeatAndExtractStatus(*registry, *session->state, "alice", makeHeartbeat({makeTopicDemand(topic, 100)}));

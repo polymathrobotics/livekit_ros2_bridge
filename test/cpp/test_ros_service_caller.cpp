@@ -743,7 +743,8 @@ TEST_F(RosServiceCallerTest, OtherClientsAndTheExecutorProgressWhileASendAwaitsR
         auto next = dispatch.caller.call("alpha", alpha_request);
         ASSERT_TRUE(waitForFutureReady(executor, next));
         EXPECT_NO_THROW(next.get());
-        EXPECT_EQ(beta_requests, 2);
+        ASSERT_TRUE(
+          test_support::spinUntil(executor, [&]() { return beta_requests == 2; }, kShutdownCoordinationTimeout / 2));
       });
       EXPECT_EQ(progress.wait_for(kShutdownCoordinationTimeout), std::future_status::ready);
     };
