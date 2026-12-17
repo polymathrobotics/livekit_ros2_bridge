@@ -904,33 +904,27 @@ TEST_F(RuntimeTest, DestructionUnblocksInflightRpcServiceCall)
   auto options = makeStaticTokenOptions();
   options.append_parameter_override("access.rules.service.allow", std::vector<std::string>{"*"});
   auto harness = std::make_shared<RuntimeHarness>(makeRuntimeHarness(options));
-  const auto call_service_entry = harness->state->rpc_handlers.find(protocol::kCallServiceMethod);
-  ASSERT_NE(call_service_entry, harness->state->rpc_handlers.end());
-  const livekit::LocalParticipant::RpcHandler call_service = call_service_entry->second;
+  const auto call_service = harness->state->rpc_handlers.at(protocol::kCallServiceMethod);
 
   const std::string service_name = "/runtime_shutdown_blocked_service";
-  auto request_received_promise = std::make_shared<std::promise<void>>();
-  auto request_received = request_received_promise->get_future();
-  auto request_received_once = std::make_shared<std::atomic<bool>>(false);
-  auto release_server_promise = std::make_shared<std::promise<void>>();
-  auto release_server = release_server_promise->get_future().share();
-
+  auto received = std::make_shared<std::atomic<bool>>(false);
+  std::promise<void> release;
+  const auto resume = release.get_future().share();
   auto server_node = std::make_shared<rclcpp::Node>(nextNodeName("runtime_shutdown_service_server"));
-  auto service = server_node->create_service<std_srvs::srv::SetBool>(
+  const auto service = server_node->create_service<std_srvs::srv::SetBool>(
     service_name,
-    [request_received_promise, request_received_once, release_server](
+    [received, resume](
       const std_srvs::srv::SetBool::Request::SharedPtr, std_srvs::srv::SetBool::Response::SharedPtr response) {
-      if (!request_received_once->exchange(true)) {
-        request_received_promise->set_value();
-      }
-      release_server.wait();
+      *received = true;
+      resume.wait();
       response->success = true;
     });
-  (void)service;
 
   std_srvs::srv::SetBool::Request service_request;
   service_request.data = true;
-  const std::string payload =
+  livekit::RpcInvocationData invocation;
+  invocation.caller_identity = "participant-1";
+  invocation.payload =
     nlohmann::json{
       {"service", service_name},
       {"interface_type", "std_srvs/srv/SetBool"},
@@ -938,9 +932,6 @@ TEST_F(RuntimeTest, DestructionUnblocksInflightRpcServiceCall)
       {"timeout_ms", 10000},
     }
       .dump();
-  livekit::RpcInvocationData invocation;
-  invocation.caller_identity = "participant-1";
-  invocation.payload = payload;
   invocation.request_id = "shutdown-blocked-call";
   invocation.response_timeout_sec = 0.0;
 
@@ -950,45 +941,23 @@ TEST_F(RuntimeTest, DestructionUnblocksInflightRpcServiceCall)
   ASSERT_TRUE(
     spinUntil(*executor, [&]() { return harness->node->get_service_names_and_types().count(service_name) > 0U; }));
 
-  DetachedTask executor_task([executor, harness, server_node]() {
-    (void)harness;
-    (void)server_node;
-    executor->spin();
+  DetachedTask executor_task([executor, harness, server_node, service, resume]() {
+    executor->spin_until_future_complete(resume, std::chrono::seconds(5));
   });
-  DetachedTask handler_task([harness, call_service, invocation]() {
-    (void)harness;
-    (void)call_service(invocation);
-  });
+  DetachedTask handler_task([harness, call_service, invocation]() { (void)call_service(invocation); });
 
-  bool server_released = false;
-  auto release_server_callback = [&]() {
-    if (server_released) {
-      return;
-    }
-    server_released = true;
-    release_server_promise->set_value();
-  };
-  bool destroy_started = false;
-  const ScopeExit release_on_exit([&]() {
-    release_server_callback();
-    const bool handler_finished = handler_task.waitFor(std::chrono::seconds(2));
-    if (!destroy_started && handler_finished) {
-      harness->runtime.reset();
-    }
-    executor->cancel();
-    executor_task.waitFor(std::chrono::seconds(2));
-  });
-
-  ASSERT_EQ(request_received.wait_for(std::chrono::seconds(2)), std::future_status::ready)
-    << "ROS service request was not received.";
+  EXPECT_TRUE(waitUntil([&]() { return received->load(); })) << "ROS service request was not received.";
   EXPECT_FALSE(handler_task.ready()) << "RPC handler returned before runtime destruction.";
-
-  destroy_started = true;
-  const bool destroy_finished =
+  const bool destroyed =
     test_support::finishesWithin(std::chrono::seconds(1), [harness]() { harness->runtime.reset(); });
-  ASSERT_TRUE(destroy_finished) << "Runtime destruction did not finish within timeout.";
+  const bool handler_finished = handler_task.waitFor(std::chrono::seconds(1));
 
-  ASSERT_TRUE(handler_task.waitFor(std::chrono::seconds(1))) << "RPC handler did not return after runtime destruction.";
+  release.set_value();
+  executor->cancel();
+  ASSERT_TRUE(executor_task.waitFor(std::chrono::seconds(2))) << "Executor task did not finish within timeout.";
+  executor_task.get();
+  ASSERT_TRUE(destroyed) << "Runtime destruction did not finish within timeout.";
+  ASSERT_TRUE(handler_finished) << "RPC handler did not return after runtime destruction.";
 
   try {
     handler_task.get();
@@ -999,11 +968,6 @@ TEST_F(RuntimeTest, DestructionUnblocksInflightRpcServiceCall)
   } catch (const std::exception & exc) {
     ADD_FAILURE() << "Unexpected exception: " << exc.what();
   }
-
-  release_server_callback();
-  executor->cancel();
-  ASSERT_TRUE(executor_task.waitFor(std::chrono::seconds(2))) << "Executor task did not finish within timeout.";
-  executor_task.get();
 }
 
 TEST_F(RuntimeTest, CapabilityAdvertisesAudioOutputOnlyWithSinkConfigured)

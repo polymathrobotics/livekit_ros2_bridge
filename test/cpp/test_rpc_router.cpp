@@ -471,26 +471,19 @@ TEST_F(RpcRouterTest, SavedHandlerRejectsCallsAfterShutdownAndRouterDestruction)
 TEST_F(RpcRouterTest, WaitForHandlersBlocksUntilActiveHandlerCompletes)
 {
   auto harness = std::make_shared<RpcRouterHarness>(makeServicePolicy({"*"}));
-  const auto call_service_entry = harness->connection.state->rpc_handlers.find(protocol::kCallServiceMethod);
-  ASSERT_NE(call_service_entry, harness->connection.state->rpc_handlers.end());
-  const livekit::LocalParticipant::RpcHandler call_service = call_service_entry->second;
+  const auto call_service = harness->connection.state->rpc_handlers.at(protocol::kCallServiceMethod);
 
   const std::string service_name = "/rpc_router/wait_for_handlers_blocked_service";
-  auto request_received_promise = std::make_shared<std::promise<void>>();
-  auto request_received = request_received_promise->get_future();
-  auto request_received_once = std::make_shared<std::atomic<bool>>(false);
-  auto release_server_promise = std::make_shared<std::promise<void>>();
-  auto release_server = release_server_promise->get_future().share();
-
+  auto received = std::make_shared<std::atomic<bool>>(false);
+  std::promise<void> release;
+  const auto resume = release.get_future().share();
   auto server_node = std::make_shared<rclcpp::Node>(nextNodeName("rpc_router_wait_for_handlers_server"));
-  [[maybe_unused]] const auto service = server_node->create_service<std_srvs::srv::SetBool>(
+  const auto service = server_node->create_service<std_srvs::srv::SetBool>(
     service_name,
-    [request_received_promise, request_received_once, release_server](
+    [received, resume](
       const std_srvs::srv::SetBool::Request::SharedPtr, std_srvs::srv::SetBool::Response::SharedPtr response) {
-      if (!request_received_once->exchange(true)) {
-        request_received_promise->set_value();
-      }
-      release_server.wait();
+      *received = true;
+      resume.wait();
       response->success = true;
       response->message = "released";
     });
@@ -505,53 +498,39 @@ TEST_F(RpcRouterTest, WaitForHandlersBlocksUntilActiveHandlerCompletes)
     makeRpcInvocation("participant-1", makeSetBoolRequestPayload(service_name, true, 10000), "wait-for-handlers");
   const auto response = std::make_shared<std::optional<std::string>>();
 
-  test_support::DetachedTask executor_task([executor, harness, server_node]() {
-    (void)harness;
-    (void)server_node;
-    executor->spin();
+  std::promise<void> stop;
+  test_support::DetachedTask executor_task([executor, harness, server_node, service, stopped = stop.get_future()]() {
+    executor->spin_until_future_complete(stopped, std::chrono::seconds(10));
   });
-  test_support::DetachedTask handler_task([harness, call_service, invocation, response]() {
-    (void)harness;
-    *response = call_service(invocation);
-  });
-  std::optional<test_support::DetachedTask> wait_task;
-
-  bool server_released = false;
-  auto release_server_callback = [&]() {
-    if (server_released) {
-      return;
+  test_support::DetachedTask handler_task(
+    [harness, call_service, invocation, response]() { *response = call_service(invocation); });
+  const ScopeExit cleanup([&]() {
+    if (resume.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+      release.set_value();
+      handler_task.waitFor(std::chrono::seconds(2));
     }
-    server_released = true;
-    release_server_promise->set_value();
-  };
-  const ScopeExit release_on_exit([&]() {
-    release_server_callback();
-    handler_task.waitFor(std::chrono::seconds(2));
-    if (wait_task) {
-      wait_task->waitFor(std::chrono::seconds(2));
-    }
+    stop.set_value();
     executor->cancel();
-    executor_task.waitFor(std::chrono::seconds(2));
+    ASSERT_TRUE(executor_task.waitFor(std::chrono::seconds(2))) << "Executor task did not finish within timeout.";
+    EXPECT_NO_THROW(executor_task.get());
   });
 
-  ASSERT_EQ(request_received.wait_for(std::chrono::seconds(2)), std::future_status::ready)
-    << "ROS service request was not received.";
-
+  ASSERT_TRUE(test_support::waitUntil([&]() { return received->load(); })) << "ROS service request was not received.";
   ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(2), [harness]() { harness->router.beginShutdown(); }))
     << "beginShutdown blocked on the active handler.";
   EXPECT_TRUE(harness->connection.state->rpc_handlers.empty());
 
-  wait_task.emplace([harness]() { harness->router.waitForHandlers(); });
-  ASSERT_TRUE(wait_task->waitForStart(std::chrono::seconds(2))) << "waitForHandlers task did not start.";
-  EXPECT_FALSE(wait_task->waitFor(std::chrono::milliseconds(100)))
+  test_support::DetachedTask wait_task([harness]() { harness->router.waitForHandlers(); });
+  ASSERT_TRUE(wait_task.waitForStart(std::chrono::seconds(2))) << "waitForHandlers task did not start.";
+  EXPECT_FALSE(wait_task.waitFor(std::chrono::milliseconds(100)))
     << "waitForHandlers returned while the active handler was still blocked.";
   EXPECT_FALSE(handler_task.ready()) << "Active handler returned before the service response was released.";
 
-  release_server_callback();
+  release.set_value();
   ASSERT_TRUE(handler_task.waitFor(std::chrono::seconds(2))) << "Active handler did not finish after release.";
-  ASSERT_TRUE(wait_task->waitFor(std::chrono::seconds(2))) << "waitForHandlers did not finish after handler did.";
+  ASSERT_TRUE(wait_task.waitFor(std::chrono::seconds(2))) << "waitForHandlers did not finish after handler did.";
   handler_task.get();
-  wait_task->get();
+  wait_task.get();
 
   ASSERT_TRUE(response->has_value());
   const auto body = nlohmann::json::parse(response->value());
@@ -562,10 +541,6 @@ TEST_F(RpcRouterTest, WaitForHandlersBlocksUntilActiveHandlerCompletes)
     deserializeMessage<std_srvs::srv::SetBool::Response>(makeSerializedMessage(decoded.bytes));
   EXPECT_TRUE(response_message.success);
   EXPECT_EQ(response_message.message, "released");
-
-  executor->cancel();
-  ASSERT_TRUE(executor_task.waitFor(std::chrono::seconds(2))) << "Executor task did not finish within timeout.";
-  executor_task.get();
 }
 
 TEST_F(RpcRouterTest, ServiceCallRpcDispatchesAndReturnsResponse)
