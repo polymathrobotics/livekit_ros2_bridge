@@ -773,36 +773,39 @@ TEST_F(RuntimeTest, StalledTrackRemovalDoesNotBlockTheExecutorOrLaterExpiry)
   options.append_parameter_override("access.rules.subscribe.allow", std::vector<std::string>{"/first", "/second"});
   auto started = std::make_shared<std::promise<void>>();
   std::promise<void> release;
-  auto harness = makeRuntimeHarness(
+  auto harness = std::make_shared<RuntimeHarness>(makeRuntimeHarness(
     options,
     [started, resume = release.get_future().share()](FakeRoomConnection & room) {
       room.state->unpublish_data_track_hook = [started, resume](const std::string & name) {
         if (name == "lkros.data.first") {
           started->set_value();
-          resume.wait_for(std::chrono::seconds(6));
+          resume.wait();
         }
       };
     },
-    std::chrono::milliseconds(250));
-  auto & room = *harness.fake_room_connection;
-  const ScopeExit resume_on_exit([&]() { release.set_value(); });
-  [[maybe_unused]] auto first = harness.node->create_publisher<sensor_msgs::msg::BatteryState>("/first", 1);
-  [[maybe_unused]] auto second = harness.node->create_publisher<sensor_msgs::msg::BatteryState>("/second", 1);
+    std::chrono::milliseconds(250)));
+  auto & room = *harness->fake_room_connection;
+  [[maybe_unused]] auto first = harness->node->create_publisher<sensor_msgs::msg::BatteryState>("/first", 1);
+  [[maybe_unused]] auto second = harness->node->create_publisher<sensor_msgs::msg::BatteryState>("/second", 1);
   auto executor = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
-  executor->add_node(harness.node);
-  ASSERT_TRUE(waitForTopicType(*executor, harness.node, "/first", "sensor_msgs/msg/BatteryState"));
-  ASSERT_TRUE(waitForTopicType(*executor, harness.node, "/second", "sensor_msgs/msg/BatteryState"));
+  executor->add_node(harness->node);
+  ASSERT_TRUE(waitForTopicType(*executor, harness->node, "/first", "sensor_msgs/msg/BatteryState"));
+  ASSERT_TRUE(waitForTopicType(*executor, harness->node, "/second", "sensor_msgs/msg/BatteryState"));
 
-  DetachedTask spin([executor, node = harness.node]() { executor->spin(); });
+  DetachedTask spin([executor, node = harness->node]() { executor->spin(); });
   const ScopeExit stop([&]() {
+    release.set_value();
     executor->cancel();
     EXPECT_TRUE(spin.waitFor(std::chrono::seconds(1)));
   });
   room.emitUserPacket(R"({"subscriptions":[{"kind":"topic","name":"/first"}]})", protocol::kHeartbeatTopic, "p");
   ASSERT_EQ(started->get_future().wait_for(std::chrono::seconds(3)), std::future_status::ready);
-  room.emitUserPacket(R"({"subscriptions":[{"kind":"topic","name":"/second"}]})", protocol::kHeartbeatTopic, "p");
+  ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(2), [harness]() {
+    harness->fake_room_connection->emitUserPacket(
+      R"({"subscriptions":[{"kind":"topic","name":"/second"}]})", protocol::kHeartbeatTopic, "p");
+  }));
   ASSERT_TRUE(waitUntil([&]() { return room.unpublishedDataTrackCount() == 1U; }, std::chrono::seconds(3)));
-  EXPECT_EQ(harness.state->unpublished_data_track_names.front(), "lkros.data.second");
+  EXPECT_EQ(harness->state->unpublished_data_track_names, std::vector<std::string>{"lkros.data.second"});
 }
 
 TEST_F(RuntimeTest, StalledStatusReportsAreBoundedAndCapacityRecovers)
@@ -837,8 +840,14 @@ TEST_F(RuntimeTest, StalledStatusReportsAreBoundedAndCapacityRecovers)
   EXPECT_EQ(logs.countLines({"event=livekit_packet_handler_failed", "reason=too_many_in_flight"}), 1U);
   auto & room = *harness->fake_room_connection;
   ASSERT_TRUE(waitUntil([&]() { return room.publishedStatusCount() == kLimit; }));
-  heartbeat();
-  EXPECT_TRUE(waitUntil([&]() { return room.publishedStatusCount() == kLimit + 1; }));
+  // A worker can still occupy its slot briefly after the fake records its status.
+  EXPECT_TRUE(waitUntil([&]() {
+    if (room.publishedStatusCount() > kLimit) {
+      return true;
+    }
+    heartbeat();
+    return false;
+  }));
 }
 
 TEST_F(RuntimeTest, ShutdownWaitsForBlockedTrackPublicationAfterPacketCallbackReturns)
