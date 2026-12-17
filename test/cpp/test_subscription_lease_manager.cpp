@@ -2228,7 +2228,7 @@ TEST_F(SubscriptionLeaseManagerEchoOnceTest, DispatchOnVideoTopicReturnsNoneAndN
   (void)publisher;
 }
 
-TEST_F(SubscriptionLeaseManagerEchoOnceTest, DispatchAfterTeardownReturnsNoneAndNoStream)
+TEST_F(SubscriptionLeaseManagerEchoOnceTest, DispatchStopsAtLeaseExpiryEvenBeforeTeardown)
 {
   const std::string topic = "/battery/echo_once_teardown_evicts";
   rclcpp::QoS transient_local_qos(1);
@@ -2246,8 +2246,12 @@ TEST_F(SubscriptionLeaseManagerEchoOnceTest, DispatchAfterTeardownReturnsNoneAnd
   EXPECT_EQ(manager.dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "requester-1"), EchoOnceResult::Sent);
   state_->sent_byte_streams.clear();
 
-  // Let the lease expire and prune: the subscription teardown evicts the cache.
-  std::this_thread::sleep_for(kShortHeartbeatLeaseDuration + kLeaseWaitBuffer);
+  // Direct RPCs can arrive while the executor has yet to run the prune timer.
+  ASSERT_TRUE(waitUntil([&]() { return manager.needsPrune(); }));
+  EXPECT_TRUE(state_->unpublished_data_track_names.empty());
+  EXPECT_EQ(manager.dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "requester-1"), EchoOnceResult::None);
+  EXPECT_TRUE(state_->sent_byte_streams.empty());
+
   manager.pruneExpiredLeases();
   ASSERT_FALSE(state_->unpublished_data_track_names.empty());
 

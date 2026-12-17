@@ -496,7 +496,15 @@ EchoOnceResult SubscriptionLeaseManager::dispatchEchoOnce(
       return EchoOnceResult::None;
     }
     const auto it = subscriptions_.find(key);
-    if (it == subscriptions_.end() || !it->second.subscription || it->second.leases.empty()) {
+    if (it == subscriptions_.end() || !it->second.subscription) {
+      return EchoOnceResult::None;
+    }
+    // The RPC can arrive after expiry but before the ROS timer retires the publisher.
+    const auto & leases = it->second.leases;
+    const auto cutoff = expiryCutoff();
+    if (std::none_of(
+          leases.begin(), leases.end(), [cutoff](const auto & entry) { return entry.second.expiry > cutoff; }))
+    {
       return EchoOnceResult::None;
     }
 
