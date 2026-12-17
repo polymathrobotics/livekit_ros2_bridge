@@ -1034,6 +1034,34 @@ TEST(SubscriptionLeaseManagerTest, PruneExpiredLeasesKeepsSubscriptionAndRecompu
   EXPECT_EQ(extractPublishedStatusEntry(leases.state, "bob")["delivery"]["interval_ms"], 300);
 }
 
+TEST(SubscriptionLeaseManagerTest, PruneRetiresOldPublicationBeforeNewLeaseCompletes)
+{
+  ConcurrentLeases leases(kShortHeartbeatLeaseDuration);
+  const std::string topic = "/battery/prune_after_gap";
+  auto publisher = leases.advertise(topic, rclcpp::QoS(1).transient_local());
+  const auto payload = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand(topic)}));
+  auto alice = leases.manager.acceptHeartbeat("alice", payload);
+  ASSERT_TRUE(alice);
+  const auto expiry = alice->expiry;
+  leases.manager.completeHeartbeat(std::move(*alice));
+  ASSERT_TRUE(publishUntil(
+    leases.executor, publisher, makeBatteryState(), [&]() { return !leases.state.pushed_data_track_frames.empty(); }));
+
+  // A new lease arrived after a gap, but its worker might never run.
+  std::this_thread::sleep_until(expiry);
+  auto bob = leases.manager.acceptHeartbeat("bob", payload);
+  ASSERT_TRUE(bob);
+  leases.manager.pruneExpiredLeases();
+  EXPECT_EQ(leases.state.unpublished_data_track_names, std::vector<std::string>{"lkros.data.battery.prune_after_gap"});
+  EXPECT_EQ(leases.manager.dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "bob"), EchoOnceResult::None);
+
+  // Further prunes must leave the new lease available for a delayed worker.
+  leases.manager.pruneExpiredLeases();
+  leases.manager.completeHeartbeat(std::move(*bob));
+  EXPECT_EQ(leases.state.published_data_track_names.size(), 2U);
+  EXPECT_EQ(leases.state.unpublished_data_track_names.size(), 1U);
+}
+
 TEST(SubscriptionLeaseManagerTest, OmittedHeartbeatTargetExpiresWhileRenewedSiblingTargetStaysActive)
 {
   ScopedRclcppInit init;
