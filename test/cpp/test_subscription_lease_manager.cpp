@@ -754,17 +754,18 @@ TEST(SubscriptionLeaseManagerTest, StalledUnpublishLeavesSimultaneousExpiryAvail
   DetachedTask stalled(tick);
   ASSERT_EQ(entered->get_future().wait_for(kConcurrencyTimeout), std::future_status::ready);
   ASSERT_TRUE(test_support::finishesWithin(kConcurrencyTimeout, tick));
-  ASSERT_EQ(leases->session.unpublishedDataTrackCount(), 1U);
+  const auto retired = leases->session.unpublishedDataTrackNames();
+  ASSERT_EQ(retired.size(), 1U);
 
   // The older prune must leave a replacement for the already retired key alone.
-  const auto topic = leases->state.unpublished_data_track_names.front() == "lkros.data.first" ? "/first" : "/second";
+  const auto topic = retired.front() == "lkros.data.first" ? "/first" : "/second";
   ASSERT_TRUE(
     test_support::finishesWithin(kConcurrencyTimeout, heartbeatTask(leases, "bob", {makeTopicDemand(topic)})));
   ASSERT_EQ(leases->state.published_data_track_names.size(), 3U);
   release.set_value();
   ASSERT_TRUE(stalled.waitFor(kConcurrencyTimeout));
   stalled.get();
-  EXPECT_EQ(leases->session.unpublishedDataTrackCount(), 2U);
+  EXPECT_EQ(leases->session.unpublishedDataTrackNames().size(), 2U);
 }
 
 TEST(SubscriptionLeaseManagerTest, PruneKeepsRenewedTargetWhileEarlierPublicationIsBlocked)
@@ -2191,7 +2192,8 @@ TEST_F(SubscriptionLeaseManagerEchoOnceTest, DispatchStopsAtLeaseExpiryEvenBefor
   const auto message = makeBatteryState();
   ASSERT_TRUE(publishUntil(executor_, publisher, message, [&]() { return !state_->pushed_data_track_frames.empty(); }));
 
-  // The cache is populated.
+  // Discovery can take longer than this short lease. Start the expiry check with a fresh renewal.
+  sendHeartbeatAndClear(manager, "requester-1", makeHeartbeat({makeTopicDemand(topic)}));
   EXPECT_EQ(manager.dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "requester-1"), EchoOnceResult::Sent);
   state_->sent_byte_streams.clear();
 

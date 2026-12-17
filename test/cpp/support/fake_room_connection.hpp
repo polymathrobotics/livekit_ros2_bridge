@@ -191,10 +191,10 @@ public:
     return state->published_data_calls.size();
   }
 
-  std::size_t unpublishedDataTrackCount() const
+  std::vector<std::string> unpublishedDataTrackNames() const
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    return state->unpublished_data_track_names.size();
+    return state->unpublished_data_track_names;
   }
 
   void publishData(

@@ -15,10 +15,10 @@
 #include <chrono>
 #include <future>
 #include <memory>
-#include <thread>
 
 #include "gtest/gtest.h"
 #include "support/detached_task.hpp"
+#include "support/ros_test_support.hpp"
 #include "utils/callback_gate.hpp"
 
 namespace livekit_ros2_bridge
@@ -45,19 +45,6 @@ struct BlockingCallbackHarness
     return entered->get_future().wait_for(std::chrono::seconds(2)) == std::future_status::ready;
   }
 };
-
-template <typename Predicate>
-bool waitForCondition(Predicate predicate, std::chrono::milliseconds timeout)
-{
-  const auto deadline = std::chrono::steady_clock::now() + timeout;
-  while (std::chrono::steady_clock::now() < deadline) {
-    if (predicate()) {
-      return true;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  }
-  return predicate();
-}
 
 TEST(CallbackGateTest, CloseRejectsNewCallbacksAndReportsFirstClose)
 {
@@ -118,7 +105,7 @@ TEST(CallbackGateTest, CloseAndWaitClosesAdmissionAndDrainsActiveCallbacks)
   ASSERT_TRUE(test_support::finishesWithin(
     std::chrono::seconds(3),
     [gate]() {
-      ASSERT_TRUE(waitForCondition([&gate]() { return gate->isClosed(); }, std::chrono::seconds(2)));
+      ASSERT_TRUE(test_support::waitUntil([&gate]() { return gate->isClosed(); }));
       EXPECT_FALSE(gate->run([]() { ADD_FAILURE() << "Callback ran after admission closed."; }));
     }))
     << "Probing a closed gate blocked on the active callback.";

@@ -702,8 +702,8 @@ TEST_F(RuntimeTest, SessionRenewalTakesEffectWhileExecutorIsPaused)
   ASSERT_TRUE(waitUntil([&]() { return room.publishedStatusCount() == 2U; }));
   std::this_thread::sleep_until(start + kLeaseDuration + std::chrono::milliseconds(200));
 
-  ASSERT_TRUE(spinUntil(executor, [&]() { return room.unpublishedDataTrackCount() == 1U; }));
-  EXPECT_EQ(state.unpublished_data_track_names, std::vector<std::string>{"lkros.data.expired"});
+  ASSERT_TRUE(spinUntil(executor, [&]() { return !room.unpublishedDataTrackNames().empty(); }));
+  EXPECT_EQ(room.unpublishedDataTrackNames(), std::vector<std::string>{"lkros.data.expired"});
   EXPECT_EQ(state.published_data_track_names.size(), 2U);
   ASSERT_EQ(state.published_data_calls.size(), 2U);
 
@@ -773,9 +773,10 @@ TEST_F(RuntimeTest, StalledTrackRemovalDoesNotBlockTheExecutorOrLaterExpiry)
   options.append_parameter_override("access.rules.subscribe.allow", std::vector<std::string>{"/first", "/second"});
   auto started = std::make_shared<std::promise<void>>();
   std::promise<void> release;
+  const auto resume = release.get_future().share();
   auto harness = std::make_shared<RuntimeHarness>(makeRuntimeHarness(
     options,
-    [started, resume = release.get_future().share()](FakeRoomConnection & room) {
+    [started, resume](FakeRoomConnection & room) {
       room.state->unpublish_data_track_hook = [started, resume](const std::string & name) {
         if (name == "lkros.data.first") {
           started->set_value();
@@ -792,11 +793,14 @@ TEST_F(RuntimeTest, StalledTrackRemovalDoesNotBlockTheExecutorOrLaterExpiry)
   ASSERT_TRUE(waitForTopicType(*executor, harness->node, "/first", "sensor_msgs/msg/BatteryState"));
   ASSERT_TRUE(waitForTopicType(*executor, harness->node, "/second", "sensor_msgs/msg/BatteryState"));
 
-  DetachedTask spin([executor, node = harness->node]() { executor->spin(); });
+  DetachedTask spin([executor, node = harness->node, resume]() {
+    executor->spin_until_future_complete(resume, std::chrono::seconds(10));
+  });
   const ScopeExit stop([&]() {
     release.set_value();
-    executor->cancel();
-    EXPECT_TRUE(spin.waitFor(std::chrono::seconds(1)));
+    EXPECT_NO_THROW(executor->cancel());
+    ASSERT_TRUE(spin.waitFor(std::chrono::seconds(1)));
+    EXPECT_NO_THROW(spin.get());
   });
   room.emitUserPacket(R"({"subscriptions":[{"kind":"topic","name":"/first"}]})", protocol::kHeartbeatTopic, "p");
   ASSERT_EQ(started->get_future().wait_for(std::chrono::seconds(3)), std::future_status::ready);
@@ -804,8 +808,8 @@ TEST_F(RuntimeTest, StalledTrackRemovalDoesNotBlockTheExecutorOrLaterExpiry)
     harness->fake_room_connection->emitUserPacket(
       R"({"subscriptions":[{"kind":"topic","name":"/second"}]})", protocol::kHeartbeatTopic, "p");
   }));
-  ASSERT_TRUE(waitUntil([&]() { return room.unpublishedDataTrackCount() == 1U; }, std::chrono::seconds(3)));
-  EXPECT_EQ(harness->state->unpublished_data_track_names, std::vector<std::string>{"lkros.data.second"});
+  ASSERT_TRUE(waitUntil([&]() { return !room.unpublishedDataTrackNames().empty(); }, std::chrono::seconds(3)));
+  EXPECT_EQ(room.unpublishedDataTrackNames(), std::vector<std::string>{"lkros.data.second"});
 }
 
 TEST_F(RuntimeTest, StalledStatusReportsAreBoundedAndCapacityRecovers)
@@ -916,7 +920,7 @@ TEST_F(RuntimeTest, DestructionUnblocksInflightRpcServiceCall)
     [received, resume](
       const std_srvs::srv::SetBool::Request::SharedPtr, std_srvs::srv::SetBool::Response::SharedPtr response) {
       *received = true;
-      resume.wait();
+      EXPECT_EQ(resume.wait_for(std::chrono::seconds(10)), std::future_status::ready);
       response->success = true;
     });
 

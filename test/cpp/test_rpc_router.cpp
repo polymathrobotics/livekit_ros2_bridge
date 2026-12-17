@@ -483,7 +483,7 @@ TEST_F(RpcRouterTest, WaitForHandlersBlocksUntilActiveHandlerCompletes)
     [received, resume](
       const std_srvs::srv::SetBool::Request::SharedPtr, std_srvs::srv::SetBool::Response::SharedPtr response) {
       *received = true;
-      resume.wait();
+      EXPECT_EQ(resume.wait_for(std::chrono::seconds(10)), std::future_status::ready);
       response->success = true;
       response->message = "released";
     });
@@ -510,7 +510,7 @@ TEST_F(RpcRouterTest, WaitForHandlersBlocksUntilActiveHandlerCompletes)
       handler_task.waitFor(std::chrono::seconds(2));
     }
     stop.set_value();
-    executor->cancel();
+    EXPECT_NO_THROW(executor->cancel());
     ASSERT_TRUE(executor_task.waitFor(std::chrono::seconds(2))) << "Executor task did not finish within timeout.";
     EXPECT_NO_THROW(executor_task.get());
   });

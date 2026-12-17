@@ -17,7 +17,7 @@
 #include <chrono>
 #include <exception>
 #include <future>
-#include <memory>
+#include <optional>
 #include <thread>
 #include <utility>
 
@@ -33,27 +33,27 @@ public:
   template <typename Task>
   explicit DetachedTask(Task task)
   {
-    auto started = std::make_shared<std::promise<void>>();
-    started_ = started->get_future();
-    auto finished = std::make_shared<std::promise<void>>();
-    finished_ = finished->get_future().share();
-    std::thread([task = std::move(task), started, finished]() mutable {
-      started->set_value();
+    std::promise<void> started;
+    std::promise<void> finished;
+    started_ = started.get_future();
+    finished_ = finished.get_future().share();
+    std::thread([task = std::make_optional(std::move(task)),
+                 started = std::move(started),
+                 finished = std::move(finished)]() mutable {
+      started.set_value();
       std::exception_ptr failure;
-      {
-        // Moved out so the task's state is released before the caller is told it finished.
-        Task owned_task = std::move(task);
-        try {
-          owned_task();
-        } catch (...) {
-          failure = std::current_exception();
-        }
+      try {
+        (*task)();
+      } catch (...) {
+        failure = std::current_exception();
       }
-      if (failure != nullptr) {
-        finished->set_exception(failure);
-        return;
+      // Moving a closure can copy its const captures. Destroy it before signaling completion.
+      task.reset();
+      if (failure) {
+        finished.set_exception(failure);
+      } else {
+        finished.set_value();
       }
-      finished->set_value();
     }).detach();
   }
 
