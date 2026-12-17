@@ -364,41 +364,76 @@ void SubscriptionLeaseManager::reportHeartbeat(AcceptedHeartbeat & accepted)
     appendUnsupportedStatus(report, accepted.requester_identity, unsupported);
   }
 
-  // A slow SDK send must not deliver an old error after the same client receives a recovery.
-  // Reserve just this client's status channel from the final refresh through publication.
-  const auto recipient = std::make_pair(accepted.requester_identity, accepted.session_id);
-  {
-    std::unique_lock<std::mutex> lock(mutex_);
-    while (publishing_status_.count(recipient) != 0U) {
-      if (calls_.isClosed() || accepted.expiry <= expiryCutoff()) {
-        return;
-      }
-      if (heartbeat_lease_duration_ == Clock::duration::zero()) {
-        state_changed_.wait(lock);
-      } else {
-        state_changed_.wait_until(lock, accepted.expiry);
-      }
+  // One sender per recipient drains completed reports. A slow SDK send must not
+  // tie up other workers or let an old error overtake a recovery.
+  std::unique_lock<std::mutex> lock(mutex_);
+  if (calls_.isClosed() || accepted.expiry <= expiryCutoff()) {
+    return;
+  }
+  const Recipient recipient{accepted.requester_identity, accepted.session_id};
+  const auto [sender, first] = pending_status_.try_emplace(recipient);
+  auto & pending = sender->second;
+  if (!first) {
+    // Bound the backlog to one burst of runtime workers, including the sender.
+    constexpr std::size_t kMaxPending = 63;
+    pending.emplace_back(std::move(report));
+    if (pending.size() > kMaxPending) {
+      pending.erase(std::min_element(pending.begin(), pending.end(), [](const auto & a, const auto & b) {
+        return a.lease_expiry < b.lease_expiry;
+      }));
     }
+    return;
+  }
 
-    // Only resolved demands can be refreshed. Admission errors retain their original reason.
-    for (std::size_t i = 0; i < accepted.demands.size(); ++i) {
-      const auto * demand = std::get_if<ResolvedDemand>(&accepted.demands[i]);
-      if (!demand) {
+  ScopeExit release([&]() {
+    if (!lock.owns_lock()) {
+      lock.lock();
+    }
+    pending_status_.erase(recipient);
+  });
+  while (!calls_.isClosed()) {
+    if (report.lease_expiry > expiryCutoff()) {
+      refreshStatusReport(accepted.requester_identity, report);
+      lock.unlock();
+      publishStatusReport(accepted.requester_identity, accepted.session_id, report);
+      lock.lock();
+    }
+    if (pending.empty()) {
+      return;
+    }
+    report = std::move(pending.front());
+    pending.pop_front();
+  }
+}
+
+void SubscriptionLeaseManager::refreshStatusReport(
+  const std::string & requester_identity, SubscriptionStatusReport & report) const
+{
+  for (auto & entry : report.statuses) {
+    std::string key;
+    if (const auto * active = std::get_if<SubscriptionStatus>(&entry)) {
+      key = makeKey(active->kind, active->name);
+    } else {
+      const auto & error = std::get<SubscriptionErrorStatus>(entry);
+      if (error.reason != SubscriptionErrorReason::NotFound) {
         continue;
       }
-      const auto it = subscriptions_.find(demand->key);
-      if (it != subscriptions_.end() && it->second.subscription) {
-        report.statuses[i] = status(*it->second.subscription);
+      // Errors carry the requested name. Resolution may now succeed, including ROS remapping.
+      try {
+        const auto topics = node_interfaces_.get_node_topics_interface();
+        key = makeKey(error.kind, resolveName(*topics, error.kind, error.name));
+      } catch (const std::exception &) {
+        continue;
       }
     }
-    publishing_status_.insert(recipient);
+    const auto it = subscriptions_.find(key);
+    if (it != subscriptions_.end() && it->second.subscription) {
+      const auto lease = it->second.leases.find(requester_identity);
+      if (lease != it->second.leases.end() && lease->second.expiry >= report.lease_expiry) {
+        entry = status(*it->second.subscription);
+      }
+    }
   }
-  ScopeExit release([&]() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    publishing_status_.erase(recipient);
-    state_changed_.notify_all();
-  });
-  publishStatusReport(accepted.requester_identity, accepted.session_id, report);
 }
 
 void SubscriptionLeaseManager::appendUnsupportedStatus(

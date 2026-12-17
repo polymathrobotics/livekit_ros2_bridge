@@ -17,11 +17,11 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -166,7 +166,8 @@ private:
 
   std::mutex mutex_;
   std::condition_variable state_changed_;
-  std::set<std::pair<std::string, std::optional<std::string>>> publishing_status_;
+  using Recipient = std::pair<std::string, std::optional<std::string>>;
+  std::map<Recipient, std::deque<SubscriptionStatusReport>> pending_status_;
   CallbackGate calls_;
   std::once_flag cleanup_;
 
@@ -206,6 +207,7 @@ private:
   void releaseTarget(const std::string & key);
   SubscriptionStatus status(const Subscription & subscription) const;
   void reportHeartbeat(AcceptedHeartbeat & accepted);
+  void refreshStatusReport(const std::string & requester_identity, SubscriptionStatusReport & report) const;
   void appendUnsupportedStatus(
     SubscriptionStatusReport & report,
     const std::string & requester_identity,

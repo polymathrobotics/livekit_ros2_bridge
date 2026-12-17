@@ -766,6 +766,36 @@ TEST_F(RuntimeTest, StopTimeCallbacksDoNotSubmitNewIngressAfterShutdownStarts)
   EXPECT_TRUE(harness->state->published_data_track_names.empty());
 }
 
+TEST_F(RuntimeTest, StalledSessionCannotOccupyEveryHeartbeatWorker)
+{
+  auto harness = makeRuntimeHarness(makeStaticTokenOptions());
+  auto & room = *harness.fake_room_connection;
+  auto first = std::make_shared<std::atomic<bool>>(true);
+  std::promise<void> release;
+  harness.state->publish_data_hook = [first, resume = release.get_future().share()]() {
+    if (first->exchange(false)) {
+      resume.wait();
+    }
+  };
+  const std::string heartbeat = R"({"session_id":"tab","subscriptions":[{"kind":"topic","name":"/unknown"}]})";
+  room.emitUserPacket(heartbeat, protocol::kHeartbeatTopic, "alice");
+  ASSERT_TRUE(waitUntil([&]() { return !*first; }));
+  for (std::size_t i = 1; i < 64; ++i) {
+    room.emitUserPacket(heartbeat, protocol::kHeartbeatTopic, "");
+  }
+  // Retry if the burst still has all workers briefly in flight.
+  ASSERT_TRUE(waitUntil([&]() {
+    if (room.publishedStatusCount() > 0U) {
+      return true;
+    }
+    room.emitUserPacket(R"({"subscriptions":[{"kind":"topic","name":"/other"}]})", protocol::kHeartbeatTopic, "bob");
+    return false;
+  }));
+  release.set_value();
+  harness.runtime.reset();
+  EXPECT_EQ(harness.state->published_data_calls.front().destination_identities, std::vector<std::string>{"bob"});
+}
+
 TEST_F(RuntimeTest, StalledStatusReportsAreBoundedAndCapacityRecovers)
 {
   constexpr std::size_t kLimit = 64;
