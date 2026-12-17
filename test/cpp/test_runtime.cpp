@@ -779,14 +779,16 @@ TEST_F(RuntimeTest, StalledStatusReportsAreBoundedAndCapacityRecovers)
       };
     }));
 
-  auto heartbeat = [harness]() {
+  auto heartbeat = [harness](std::size_t client) {
     harness->fake_room_connection->emitUserPacket(
-      R"({"subscriptions":[{"kind":"topic","name":"/unknown"}]})", protocol::kHeartbeatTopic, "participant-1");
+      R"({"subscriptions":[{"kind":"topic","name":"/unknown"}]})",
+      protocol::kHeartbeatTopic,
+      "participant-" + std::to_string(client));
   };
   test_support::ScopedLogCapture logs;
   DetachedTask burst([heartbeat]() {
     for (std::size_t i = 0; i <= kLimit; ++i) {
-      heartbeat();
+      heartbeat(i);
     }
   });
   const bool returned = burst.waitFor(std::chrono::seconds(2));
@@ -803,7 +805,7 @@ TEST_F(RuntimeTest, StalledStatusReportsAreBoundedAndCapacityRecovers)
     if (room.publishedStatusCount() > kLimit) {
       return true;
     }
-    heartbeat();
+    heartbeat(0);
     return false;
   }));
 }

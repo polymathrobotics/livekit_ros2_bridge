@@ -364,10 +364,23 @@ void SubscriptionLeaseManager::reportHeartbeat(AcceptedHeartbeat & accepted)
     appendUnsupportedStatus(report, accepted.requester_identity, unsupported);
   }
 
-  // An earlier target may have changed interval or recovered while a later one blocked.
-  // Only resolved demands can be refreshed. Admission errors retain their original reason.
+  // A slow SDK send must not deliver an old error after the same client receives a recovery.
+  // Reserve just this client's status channel from the final refresh through publication.
+  const auto recipient = std::make_pair(accepted.requester_identity, accepted.session_id);
   {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
+    while (publishing_status_.count(recipient) != 0U) {
+      if (calls_.isClosed() || accepted.expiry <= expiryCutoff()) {
+        return;
+      }
+      if (heartbeat_lease_duration_ == Clock::duration::zero()) {
+        state_changed_.wait(lock);
+      } else {
+        state_changed_.wait_until(lock, accepted.expiry);
+      }
+    }
+
+    // Only resolved demands can be refreshed. Admission errors retain their original reason.
     for (std::size_t i = 0; i < accepted.demands.size(); ++i) {
       const auto * demand = std::get_if<ResolvedDemand>(&accepted.demands[i]);
       if (!demand) {
@@ -378,7 +391,13 @@ void SubscriptionLeaseManager::reportHeartbeat(AcceptedHeartbeat & accepted)
         report.statuses[i] = status(*it->second.subscription);
       }
     }
+    publishing_status_.insert(recipient);
   }
+  ScopeExit release([&]() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    publishing_status_.erase(recipient);
+    state_changed_.notify_all();
+  });
   publishStatusReport(accepted.requester_identity, accepted.session_id, report);
 }
 

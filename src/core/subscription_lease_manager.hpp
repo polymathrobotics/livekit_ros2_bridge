@@ -21,8 +21,10 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -164,6 +166,7 @@ private:
 
   std::mutex mutex_;
   std::condition_variable state_changed_;
+  std::set<std::pair<std::string, std::optional<std::string>>> publishing_status_;
   CallbackGate calls_;
   std::once_flag cleanup_;
 

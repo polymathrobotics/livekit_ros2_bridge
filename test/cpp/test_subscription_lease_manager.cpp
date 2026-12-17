@@ -800,6 +800,44 @@ TEST(SubscriptionLeaseManagerTest, DelayedHeartbeatCannotOverwriteANewerLeaseFor
   EXPECT_EQ(status["delivery"]["interval_ms"], 100);
 }
 
+TEST(SubscriptionLeaseManagerTest, BlockedNotFoundStatusCannotOvertakeRecoveryForTheSameSession)
+{
+  auto leases = std::make_shared<ConcurrentLeases>();
+  auto entered = std::make_shared<std::promise<void>>();
+  std::promise<void> release;
+  leases->state.publish_data_hook =
+    [first = std::make_shared<std::atomic<bool>>(true), entered, released = release.get_future().share()]() {
+      if (first->exchange(false)) {
+        entered->set_value();
+        released.wait();
+      }
+    };
+
+  DetachedTask missing(heartbeatTask(leases, "alice", {makeTopicDemand("/late")}, "tab"));
+  ASSERT_EQ(entered->get_future().wait_for(kConcurrencyTimeout), std::future_status::ready);
+  auto publisher = leases->advertise("/late");
+  DetachedTask recovered(heartbeatTask(leases, "", {makeTopicDemand("/late")}, "tab"));
+  ASSERT_TRUE(spinUntil(leases->executor, [&]() { return publisher->get_subscription_count() == 1U; }));
+  // Only this tab's status publication should wait. Other tabs still get replies.
+  ASSERT_TRUE(test_support::finishesWithin(
+    kConcurrencyTimeout, heartbeatTask(leases, "alice", {makeTopicDemand("/late")}, "another-tab")));
+  EXPECT_FALSE(recovered.waitFor(kBlockedObservationWindow));
+
+  release.set_value();
+  ASSERT_TRUE(missing.waitFor(kConcurrencyTimeout));
+  ASSERT_TRUE(recovered.waitFor(kConcurrencyTimeout));
+  missing.get();
+  recovered.get();
+  const auto & calls = leases->state.published_data_calls;
+  ASSERT_EQ(calls.size(), 3U);
+  const auto latest = nlohmann::json::parse(calls.back().payload);
+  EXPECT_EQ(latest.at("session_id"), "tab");
+  expectStatusEntry(extractStatusEntry(latest), "topic", "/late", "active");
+  const auto error = extractStatusEntry(nlohmann::json::parse(calls[1].payload));
+  ASSERT_EQ(error.at("status"), "error");
+  EXPECT_EQ(error.at("error").at("reason"), "not_found");
+}
+
 TEST(SubscriptionLeaseManagerTest, DelayedReportReflectsNewIntervalAndRecoveredTopic)
 {
   auto leases = std::make_shared<ConcurrentLeases>();
