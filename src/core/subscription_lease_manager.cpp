@@ -569,6 +569,7 @@ void SubscriptionLeaseManager::releaseTarget(const std::string & key)
   std::lock_guard<std::mutex> lock(mutex_);
   auto & target = subscriptions_.at(key);
   target.busy = false;
+  target.replace_subscription = false;
   // A heartbeat may have renewed the target during a failed creation or teardown.
   if (target.leases.empty()) {
     subscriptions_.erase(key);
