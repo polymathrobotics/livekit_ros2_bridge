@@ -378,7 +378,10 @@ void SubscriptionLeaseManager::reportHeartbeat(AcceptedHeartbeat & accepted)
         continue;
       }
       const auto it = subscriptions_.find(demand->key);
-      if (it != subscriptions_.end() && it->second.hasLiveSubscription()) {
+      if (
+        it != subscriptions_.end() && it->second.hasLiveSubscription() &&
+        it->second.leases.count(accepted.requester_identity) != 0U)
+      {
         report.statuses[i] = status(*it->second.subscription);
       }
     }
@@ -594,7 +597,7 @@ SubscriptionStatus SubscriptionLeaseManager::ensure(
     throw std::runtime_error(kShutdownError);
   }
   const auto it = subscriptions_.find(demand.key);
-  if (it == subscriptions_.end() || expiry <= expiryCutoff()) {
+  if (it == subscriptions_.end() || it->second.leases.count(requester_identity) == 0U || expiry <= expiryCutoff()) {
     throw std::runtime_error(kLeaseExpiredReason);
   }
 
