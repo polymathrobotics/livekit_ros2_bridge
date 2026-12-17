@@ -215,7 +215,7 @@ private:
   void resolveDemandDelivery(ResolvedDemand & demand) const;
   Subscription createSubscription(const ResolvedDemand & demand, int interval_ms);
   SubscriptionStatus ensure(const std::string & requester_identity, ResolvedDemand & demand, Clock::time_point expiry);
-  void releaseTarget(const std::string & key);
+  void releaseTargetLocked(const std::string & key);
   SubscriptionStatus status(const Subscription & subscription) const;
   void reportHeartbeat(AcceptedHeartbeat & accepted);
   void appendUnsupportedStatus(
