@@ -585,7 +585,8 @@ SubscriptionStatus SubscriptionLeaseManager::ensure(
   std::unique_lock<std::mutex> lock(mutex_);
   const auto ready = [&]() {
     const auto it = subscriptions_.find(demand.key);
-    return calls_.isClosed() || expiry <= expiryCutoff() || it == subscriptions_.end() || !it->second.busy;
+    return calls_.isClosed() || expiry <= expiryCutoff() || it == subscriptions_.end() || !it->second.busy ||
+           it->second.leases.count(requester_identity) == 0U;
   };
   if (heartbeat_lease_duration_ == Clock::duration::zero()) {
     state_changed_.wait(lock, ready);
