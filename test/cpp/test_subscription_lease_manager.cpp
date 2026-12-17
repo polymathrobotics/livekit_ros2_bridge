@@ -1594,7 +1594,7 @@ TEST(SubscriptionLeaseManagerTest, QueueFullPushLeavesSubscriptionActive)
   expectStatusEntry(status, "topic", topic.c_str(), "active");
 }
 
-TEST(SubscriptionLeaseManagerTest, ShutdownReportsNotFoundSubscriptionsAndFurtherLifecycleCallsAreNoOps)
+TEST(SubscriptionLeaseManagerTest, ShutdownRejectsHeartbeatsAndReleasesEachTrackOnce)
 {
   ScopedRclcppInit init;
   auto node = std::make_shared<rclcpp::Node>("subscription_registry_shutdown_rejection_test");
@@ -1614,13 +1614,10 @@ TEST(SubscriptionLeaseManagerTest, ShutdownReportsNotFoundSubscriptionsAndFurthe
 
   registry.shutdown();
 
-  const auto unavailable =
-    sendHeartbeatAndExtractStatus(registry, *session.state, "alice", makeHeartbeat({makeTopicDemand(topic, 0)}));
-  expectStatusEntry(unavailable, "topic", topic.c_str(), "error");
-  EXPECT_EQ(unavailable["error"]["reason"], "not_found");
-  EXPECT_EQ(unavailable["error"]["message"], "Subscription registry is shut down.");
-
+  sendHeartbeat(registry, *session.state, "alice", makeHeartbeat({makeTopicDemand(topic, 0)}));
+  EXPECT_TRUE(session.state->published_data_calls.empty());
   registry.pruneExpiredLeases();
+  registry.shutdown();
 
   EXPECT_EQ(session.state->unpublished_data_track_names, std::vector<std::string>{track_name});
 }

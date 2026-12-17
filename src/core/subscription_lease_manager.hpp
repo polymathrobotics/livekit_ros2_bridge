@@ -34,6 +34,7 @@
 #include "rclcpp/node_interfaces/node_interfaces.hpp"
 #include "rclcpp/node_interfaces/node_parameters_interface.hpp"
 #include "rclcpp/node_interfaces/node_topics_interface.hpp"
+#include "utils/callback_gate.hpp"
 #include "utils/event_throttle.hpp"
 #include "video/stream_spec.hpp"
 
@@ -163,14 +164,10 @@ private:
   const audio::StreamConfig * audio_stream_config_;
   Clock::duration heartbeat_lease_duration_;
 
-  // Guards the maps, active calls, and shutdown flags.
   mutable std::mutex mutex_;
   std::condition_variable state_changed_;
-  std::condition_variable shutdown_changed_;
-  bool shutdown_started_ = false;
-  bool cleanup_started_ = false;
-  bool shutdown_complete_ = false;
-  std::size_t active_calls_ = 0U;
+  CallbackGate calls_;
+  std::once_flag cleanup_;
 
   // Browser-tab scoped leases resolve anonymous heartbeats when LiveKit omits identity.
   std::unordered_map<std::string, SessionLease> session_leases_;
@@ -189,23 +186,20 @@ private:
   EventThrottle status_publish_failed_throttle_{kLogThrottle};
 
   Clock::time_point expiryCutoff() const;
-  bool beginActiveCall();
-  void endActiveCall();
   std::optional<SubscriptionHeartbeat> parseHeartbeat(
     const std::string & requester_identity, const std::vector<std::uint8_t> & payload);
   std::optional<std::string> resolveIdentity(
     const std::string & requester_identity,
     const std::optional<std::string> & session_id,
     Clock::time_point received_at);
-  void renewSessionLease(
-    const std::string & requester_identity, const std::optional<std::string> & session_id, Clock::time_point expiry);
   const video::StreamConfig & videoStreamConfig() const;
   const audio::StreamConfig & audioStreamConfig() const;
   video::StreamSpec resolveVideoSpec(
     SubscriptionTargetKind kind, const std::string & name, const std::string & interface_type) const;
   audio::StreamSpec resolveAudioSpec(SubscriptionTargetKind kind, const std::string & name) const;
-  AcceptedHeartbeat prepareHeartbeatLocked(
-    std::string requester_identity, SubscriptionHeartbeat heartbeat, Clock::time_point expiry);
+  void pruneLeases();
+  EchoOnceResult echoCachedMessage(
+    SubscriptionTargetKind kind, const std::string & name, const std::string & requester_identity);
   void resolveDemandDelivery(ResolvedDemand & demand) const;
   Subscription createSubscription(const ResolvedDemand & demand, int interval_ms);
   SubscriptionStatus ensure(const std::string & requester_identity, ResolvedDemand & demand, Clock::time_point expiry);
