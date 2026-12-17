@@ -31,10 +31,12 @@
 #include "rcl/client.h"
 #include "rcl/wait.h"
 #include "rclcpp/executors/single_threaded_executor.hpp"
+#include "rclcpp/guard_condition.hpp"
 #include "rclcpp/node_interfaces/node_base.hpp"
 #include "rclcpp/node_interfaces/node_graph.hpp"
 #include "rclcpp/node_interfaces/node_waitables.hpp"
 #include "rclcpp/serialization.hpp"
+#include "rclcpp/wait_set.hpp"
 #include "rosidl_runtime_cpp/traits.hpp"
 #include "std_srvs/srv/set_bool.hpp"
 #include "support/detached_task.hpp"
@@ -667,6 +669,31 @@ struct BlockingDispatch
       return result;
     }};
 };
+
+TEST_F(RosServiceCallerTest, DefersRepeatedServiceWakesUntilTheCallbackGroupIsFree)
+{
+  BlockingDispatch dispatch;
+  auto group = dispatch.base->get_default_callback_group();
+  auto waitable = group->find_waitable_ptrs_if([](const auto &) { return true; });
+  ASSERT_NE(waitable, nullptr);
+  rclcpp::WaitSet wait_set;
+  // An executor also has its own interrupt guard, even when the group is busy.
+  auto interrupt = std::make_shared<rclcpp::GuardCondition>();
+  wait_set.add_guard_condition(interrupt);
+  wait_set.add_waitable(waitable);
+
+  auto pending = dispatch.caller.call("requester", makeSetBoolRequest("/unavailable", kStandardRequestTimeoutMs));
+  expectFuturePending(pending);
+  const auto poll = [&]() { return wait_set.wait(std::chrono::nanoseconds(0)).kind(); };
+  EXPECT_EQ(poll(), rclcpp::WaitResultKind::Ready);
+
+  // A different callback takes the group before the service refresh can execute.
+  group->can_be_taken_from() = false;
+  EXPECT_EQ(poll(), rclcpp::WaitResultKind::Timeout);
+
+  group->can_be_taken_from() = true;
+  EXPECT_EQ(poll(), rclcpp::WaitResultKind::Ready);
+}
 
 TEST_F(RosServiceCallerTest, OtherClientsAndTheExecutorProgressWhileASendAwaitsRegistration)
 {

@@ -286,7 +286,7 @@ struct RosServiceCaller::Impl
   // Deadline of a request without a positive timeout.
   std::chrono::milliseconds default_timeout;
   SendRequest send_request;
-  rclcpp::CallbackGroup::SharedPtr callback_group;
+  const rclcpp::CallbackGroup::SharedPtr callback_group;
   // Serialize type support lookup and rcl_client_init only on cache misses.
   std::mutex creation_mutex;
   ros_interfaces::ServiceTypeSupportCache type_supports;
@@ -593,6 +593,12 @@ private:
   {
     if (wait_set == nullptr) {
       throw std::invalid_argument("wait set is null");
+    }
+
+    // A ready reply, deadline or pending refresh would repeatedly wake the
+    // executor while this group is busy. rclcpp wakes it when the group is free.
+    if (!impl_.callback_group->can_be_taken_from()) {
+      return;
     }
 
     {
@@ -958,10 +964,9 @@ void RosServiceCaller::shutdown()
 
   auto waitable = std::move(impl_->waitable);
   auto node_waitables = std::move(impl_->waitables);
-  auto group = std::move(impl_->callback_group);
 
   lock.unlock();
-  node_waitables->remove_waitable(waitable, group);
+  node_waitables->remove_waitable(waitable, impl_->callback_group);
   waitable->stopAndWait();
   // No pending dispatch or active waitable can access the cache now.
   impl_->cached_clients.clear();
