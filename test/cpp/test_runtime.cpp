@@ -200,7 +200,10 @@ struct RuntimeHarness
 };
 
 template <typename ConfigureConnectionT>
-RuntimeHarness makeRuntimeHarness(const rclcpp::NodeOptions & options, ConfigureConnectionT configure_room_connection)
+RuntimeHarness makeRuntimeHarness(
+  const rclcpp::NodeOptions & options,
+  ConfigureConnectionT configure_room_connection,
+  SubscriptionLeaseManager::Clock::duration heartbeat_lease_duration = SubscriptionLeaseManager::kDefaultLeaseDuration)
 {
   RuntimeHarness harness;
   harness.node = std::make_shared<rclcpp::Node>(nextNodeName("runtime_test_node"), options);
@@ -211,7 +214,8 @@ RuntimeHarness makeRuntimeHarness(const rclcpp::NodeOptions & options, Configure
   configure_room_connection(*room_connection);
 
   RuntimeConfig config = loadRuntimeConfig(harness.node->get_node_parameters_interface());
-  harness.runtime = std::make_unique<Runtime>(*harness.node, std::move(room_connection), std::move(config));
+  harness.runtime =
+    std::make_unique<Runtime>(*harness.node, std::move(room_connection), std::move(config), heartbeat_lease_duration);
   return harness;
 }
 
@@ -660,6 +664,58 @@ TEST_F(RuntimeTest, ParticipantRefreshReusesDataTrackOnNextHeartbeat)
   ASSERT_TRUE(spinUntil(executor, [&]() { return harness.state->published_data_calls.size() == 2U; }));
   EXPECT_EQ(harness.state->published_data_track_names, std::vector<std::string>{track_name});
   EXPECT_TRUE(harness.state->unpublished_data_track_names.empty());
+}
+
+TEST_F(RuntimeTest, SessionRenewalQueuedBeforeExpirySurvivesDelayedExecutor)
+{
+  constexpr auto kLeaseDuration = std::chrono::seconds(1);
+  auto options = makeStaticTokenOptions();
+  options.append_parameter_override("access.rules.subscribe.allow", std::vector<std::string>{"/renewed", "/expired"});
+  auto harness = makeRuntimeHarness(options, [](FakeRoomConnection &) {}, kLeaseDuration);
+  auto & room = *harness.fake_room_connection;
+  auto & state = *harness.state;
+  auto renewed =
+    harness.node->create_publisher<sensor_msgs::msg::BatteryState>("/renewed", rclcpp::QoS(1).transient_local());
+  [[maybe_unused]] auto expired =
+    harness.node->create_publisher<sensor_msgs::msg::BatteryState>("/expired", rclcpp::QoS(1));
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(harness.node);
+  ASSERT_TRUE(waitForTopicType(executor, harness.node, "/renewed", "sensor_msgs/msg/BatteryState"));
+  ASSERT_TRUE(waitForTopicType(executor, harness.node, "/expired", "sensor_msgs/msg/BatteryState"));
+
+  const auto start = std::chrono::steady_clock::now();
+  room.emitUserPacket(
+    R"({"session_id":"tab","subscriptions":[{"kind":"topic","name":"/renewed"},{"kind":"topic","name":"/expired"}]})",
+    protocol::kHeartbeatTopic,
+    "participant-1");
+  ASSERT_TRUE(spinUntil(executor, [&]() { return state.published_data_track_names.size() == 2U; }));
+  ASSERT_TRUE(publishUntil(
+    executor, renewed, sensor_msgs::msg::BatteryState{}, [&]() { return !state.pushed_data_track_frames.empty(); }));
+
+  // Pause the executor until both the renewal and the prune timer are ready.
+  const std::string renewal = R"({"session_id":"tab","subscriptions":[{"kind":"topic","name":"/renewed"}]})";
+  room.emitUserPacket(renewal, protocol::kHeartbeatTopic, "");
+  ASSERT_LT(std::chrono::steady_clock::now() - start, kLeaseDuration);
+  std::this_thread::sleep_for(kLeaseDuration);
+
+  ASSERT_TRUE(spinUntil(executor, [&]() { return !state.unpublished_data_track_names.empty(); }));
+  EXPECT_EQ(state.unpublished_data_track_names, std::vector<std::string>{"lkros.data.expired"});
+  EXPECT_EQ(state.published_data_track_names.size(), 2U);
+  ASSERT_EQ(state.published_data_calls.size(), 2U);
+
+  // The session must still resolve after pruning.
+  state.published_data_calls.clear();
+  room.emitUserPacket(renewal, protocol::kHeartbeatTopic, "");
+  ASSERT_TRUE(spinUntil(executor, [&]() { return !state.published_data_calls.empty(); }));
+  const auto status = extractSinglePublishedStatusEnvelope(state, "participant-1");
+  EXPECT_EQ(status.at("session_id"), "tab");
+
+  livekit::RpcInvocationData echo;
+  echo.caller_identity = "participant-1";
+  echo.payload = R"({"kind":"topic","name":"/renewed"})";
+  const auto response = state.rpc_handlers.at(protocol::kTopicEchoOnceMethod)(echo);
+  ASSERT_TRUE(response.has_value());
+  EXPECT_EQ(nlohmann::json::parse(*response)["result"].get<std::string>(), "sent");
 }
 
 TEST_F(RuntimeTest, StopTimeCallbacksDoNotSubmitNewIngressAfterShutdownStarts)

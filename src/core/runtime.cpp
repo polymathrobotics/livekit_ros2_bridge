@@ -77,12 +77,16 @@ uint8_t diagnosticLevel(livekit::ConnectionState state)
 
 }  // namespace
 
-Runtime::Runtime(Runtime::NodeInterfaces interfaces, std::unique_ptr<RoomConnection> connection, RuntimeConfig config)
+Runtime::Runtime(
+  Runtime::NodeInterfaces interfaces,
+  std::unique_ptr<RoomConnection> connection,
+  RuntimeConfig config,
+  SubscriptionLeaseManager::Clock::duration heartbeat_lease_duration)
 : clock_(interfaces.get_node_clock_interface()->get_clock())
 , logger_(interfaces.get_node_logging_interface()->get_logger())
 , config_(std::move(config))
 , room_connection_(std::move(connection))
-, heartbeat_queue_(interfaces)
+, lease_queue_(interfaces)
 , ros_topic_publisher_(
     interfaces.get_node_topics_interface(), interfaces.get_node_graph_interface(), config_.access_policy)
 , ros_service_caller_(
@@ -98,7 +102,8 @@ Runtime::Runtime(Runtime::NodeInterfaces interfaces, std::unique_ptr<RoomConnect
     config_.access_policy,
     &config_.subscription_qos,
     &config_.video_stream,
-    &config_.audio_stream)
+    &config_.audio_stream,
+    heartbeat_lease_duration)
 , rpc_router_(
     interfaces.get_node_graph_interface(),
     config_.access_policy,
@@ -121,8 +126,12 @@ void Runtime::start(NodeInterfaces interfaces)
   subscription_lease_manager_.startPruneTimer(
     interfaces.get_node_base_interface(), interfaces.get_node_timers_interface(), [this, gate = callback_gate_]() {
       (void)gate->run([this]() {
-        runGuardedCallback(prune_failed_throttle_, "subscription_prune_failed", [this]() {
-          subscription_lease_manager_.pruneExpiredLeases();
+        // A ready timer can run before the queue waitable. Keep pending renewals
+        // ahead of pruning so they can still resolve their session identities.
+        (void)lease_queue_.submit([this]() {
+          runGuardedCallback(prune_failed_throttle_, "subscription_prune_failed", [this]() {
+            subscription_lease_manager_.pruneExpiredLeases();
+          });
         });
       });
     });
@@ -166,7 +175,7 @@ void Runtime::shutdown()
   ros_service_caller_.shutdown();
   diagnostics_timer_.reset();
   callback_gate_->waitForIdle();
-  heartbeat_queue_.shutdown();
+  lease_queue_.shutdown();
   rpc_router_.waitForHandlers();
   subscription_lease_manager_.shutdown();
   ros_topic_publisher_.shutdown();
@@ -264,7 +273,7 @@ void Runtime::onUserPacketReceived(const livekit::UserDataPacketEvent & event)
   if (topic == protocol::kHeartbeatTopic) {
     // Synchronous publication can wait for the very SDK thread delivering this event.
     // Copy the packet and return before processing it on the ROS executor.
-    (void)heartbeat_queue_.submit([this, requester, payload = event.data]() {
+    (void)lease_queue_.submit([this, requester, payload = event.data]() {
       runGuardedCallback(packet_handler_failed_throttle_, "livekit_packet_handler_failed", [&]() {
         subscription_lease_manager_.handleHeartbeatPayload(requester, payload);
       });

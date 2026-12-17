@@ -66,7 +66,12 @@ public:
     rclcpp::node_interfaces::NodeTopicsInterface,
     rclcpp::node_interfaces::NodeWaitablesInterface>;
 
-  Runtime(NodeInterfaces interfaces, std::unique_ptr<RoomConnection> connection, RuntimeConfig config);
+  Runtime(
+    NodeInterfaces interfaces,
+    std::unique_ptr<RoomConnection> connection,
+    RuntimeConfig config,
+    SubscriptionLeaseManager::Clock::duration heartbeat_lease_duration =
+      SubscriptionLeaseManager::kDefaultLeaseDuration);
   ~Runtime();
 
   Runtime(const Runtime &) = delete;
@@ -92,7 +97,7 @@ private:
   // SDK callbacks and timers retain the gate and can only use this while it is open.
   std::shared_ptr<CallbackGate> callback_gate_ = std::make_shared<CallbackGate>();
   std::unique_ptr<RoomConnection> room_connection_;
-  RosExecutorQueue heartbeat_queue_;
+  RosExecutorQueue lease_queue_;
   RosTopicPublisher ros_topic_publisher_;
   RosServiceCaller ros_service_caller_;
   SubscriptionLeaseManager subscription_lease_manager_;

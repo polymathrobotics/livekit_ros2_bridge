@@ -63,6 +63,7 @@ class SubscriptionLeaseManager final
 {
 public:
   using Clock = std::chrono::steady_clock;
+  static constexpr auto kDefaultLeaseDuration = std::chrono::seconds(45);
 
   SubscriptionLeaseManager(
     rclcpp::node_interfaces::NodeParametersInterface::SharedPtr parameters,
@@ -73,7 +74,7 @@ public:
     const SubscriptionQosConfig * qos_config = nullptr,
     const video::StreamConfig * video_stream_config = nullptr,
     const audio::StreamConfig * audio_stream_config = nullptr,
-    Clock::duration heartbeat_lease_duration = std::chrono::seconds(45));
+    Clock::duration heartbeat_lease_duration = kDefaultLeaseDuration);
   ~SubscriptionLeaseManager();
 
   // Creates the prune timer and invokes run_prune on each tick.
