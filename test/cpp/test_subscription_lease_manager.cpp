@@ -838,7 +838,9 @@ TEST(SubscriptionLeaseManagerTest, DelayedReportReflectsNewIntervalAndRecoveredT
 
   // Only Bob recovered /other. Alice's report must keep her original error.
   leases->advertise("/other");
-  sendHeartbeat(leases->manager, leases->state, "bob", makeHeartbeat({makeTopicDemand("/other")}));
+  leases->state.published_data_calls.clear();
+  ASSERT_TRUE(
+    test_support::finishesWithin(kConcurrencyTimeout, heartbeatTask(leases, "bob", {makeTopicDemand("/other")})));
   ASSERT_EQ(extractPublishedStatusEntry(leases->state, "bob")["status"], "active");
   leases->state.published_data_calls.clear();
 
@@ -1084,6 +1086,7 @@ TEST(SubscriptionLeaseManagerTest, FailedLookupKeepsNewerLeaseForSameRequester)
   ASSERT_TRUE(first);
   ASSERT_TRUE(admit(200));
   leases.manager.completeHeartbeat(std::move(*first));
+  expectPublishedError(leases.state, "alice", "topic", "/late", "not_found", "No ROS types found for topic '/late'.");
 
   leases.advertise("/late");
   const auto shared =
