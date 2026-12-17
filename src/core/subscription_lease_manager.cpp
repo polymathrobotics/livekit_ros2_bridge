@@ -215,6 +215,9 @@ std::optional<SubscriptionLeaseManager::AcceptedHeartbeat> SubscriptionLeaseMana
       auto & target = subscriptions_[resolved.key];
       const auto interval_ms = std::max(demand.preferred_interval_ms.value_or(0), 0);
       target.leases.insert_or_assign(accepted.requester_identity, Lease{interval_ms, expiry});
+      // All requesters have the same duration, so the last admission also expires last.
+      target.forwarding.setExpiry(
+        heartbeat_lease_duration_ == Clock::duration::zero() ? Clock::time_point::max() : expiry);
       target.applyInterval();
       accepted.demands.emplace_back(std::move(resolved));
     } catch (const std::exception & exc) {
@@ -431,15 +434,7 @@ EchoOnceResult SubscriptionLeaseManager::echoCachedMessage(
       return EchoOnceResult::None;
     }
     const auto it = subscriptions_.find(key);
-    if (it == subscriptions_.end() || !it->second.subscription) {
-      return EchoOnceResult::None;
-    }
-    // The RPC can arrive after expiry but before the ROS timer retires the publisher.
-    const auto & leases = it->second.leases;
-    const auto cutoff = expiryCutoff();
-    if (std::none_of(
-          leases.begin(), leases.end(), [cutoff](const auto & entry) { return entry.second.expiry > cutoff; }))
-    {
+    if (it == subscriptions_.end() || !it->second.subscription || it->second.forwarding.expired()) {
       return EchoOnceResult::None;
     }
 
@@ -519,15 +514,15 @@ void SubscriptionLeaseManager::publishStatusReport(
 }
 
 SubscriptionLeaseManager::Subscription SubscriptionLeaseManager::createSubscription(
-  const ResolvedDemand & demand, int interval_ms)
+  const ResolvedDemand & demand, int interval_ms, const ForwardingLease & forwarding)
 {
   Runtime runtime = [&]() -> Runtime {
     if (demand.audio_spec.has_value()) {
-      return Runtime{audio::TrackPublisher::create(room_connection_, *demand.audio_spec)};
+      return Runtime{audio::TrackPublisher::create(room_connection_, *demand.audio_spec, forwarding)};
     }
     if (demand.video_spec.has_value()) {
       return Runtime{
-        video::TrackPublisher::create(node_interfaces_, room_connection_, *demand.video_spec, qos_config_)};
+        video::TrackPublisher::create(node_interfaces_, room_connection_, *demand.video_spec, qos_config_, forwarding)};
     }
 
     auto publisher = std::make_shared<DataTrackPublisher>(
@@ -536,7 +531,8 @@ SubscriptionLeaseManager::Subscription SubscriptionLeaseManager::createSubscript
       node_interfaces_.get_node_topics_interface(),
       node_interfaces_.get_node_graph_interface(),
       room_connection_,
-      qos_config_);
+      qos_config_,
+      forwarding);
     publisher->setIntervalMs(interval_ms);
     publisher->publish();
     return Runtime{std::move(publisher)};
@@ -637,7 +633,7 @@ SubscriptionStatus SubscriptionLeaseManager::ensure(
     if (retry) {
       std::get<DataPublisher>(pending->runtime)->publish();
     } else {
-      pending = std::make_unique<Subscription>(createSubscription(demand, interval_ms));
+      pending = std::make_unique<Subscription>(createSubscription(demand, interval_ms, target.forwarding));
     }
   } catch (...) {
     LogEvent(kLogger, retry ? "subscription_renew_failed" : "subscription_create_failed")
@@ -714,6 +710,9 @@ void SubscriptionLeaseManager::pruneLeases()
     removeExpiredLeases(session_leases_, last_prune_);
     for (auto & [key, target] : subscriptions_) {
       const bool removed = removeExpiredLeases(target.leases, last_prune_);
+      if (removed && target.leases.empty()) {
+        target.forwarding.setExpiry(last_prune_);
+      }
       if (target.busy) {
         continue;
       }
@@ -739,6 +738,8 @@ void SubscriptionLeaseManager::pruneLeases()
         subscriptions_.erase(it);
         continue;
       }
+      // A renewal during teardown must not revive callbacks on the retiring publisher.
+      it->second.forwarding = {};
       it->second.busy = true;
       subscription = std::move(it->second.subscription);
     }

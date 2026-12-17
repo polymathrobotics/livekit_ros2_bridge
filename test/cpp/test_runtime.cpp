@@ -812,6 +812,57 @@ TEST_F(RuntimeTest, StalledTrackRemovalDoesNotBlockTheExecutorOrLaterExpiry)
   EXPECT_EQ(room.unpublishedDataTrackNames(), std::vector<std::string>{"lkros.data.second"});
 }
 
+TEST_F(RuntimeTest, ExpiredTrackStopsForwardingWhileAllPruneWorkersAreStalled)
+{
+  auto options = makeStaticTokenOptions();
+  options.append_parameter_override("access.rules.subscribe.allow", std::vector<std::string>{"*"});
+  std::atomic<int> stalled{0};
+  std::promise<void> release;
+  auto harness = makeRuntimeHarness(
+    options,
+    [&stalled, resume = release.get_future().share()](FakeRoomConnection & room) {
+      room.state->unpublish_data_track_hook = [&stalled, resume](const std::string &) {
+        ++stalled;
+        EXPECT_EQ(resume.wait_for(std::chrono::seconds(12)), std::future_status::ready);
+      };
+    },
+    std::chrono::milliseconds(600));
+  const ScopeExit unblock([&]() { release.set_value(); });
+  auto & room = *harness.fake_room_connection;
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(harness.node);
+  using Message = sensor_msgs::msg::BatteryState;
+  std::vector<rclcpp::Publisher<Message>::SharedPtr> blockers;
+  nlohmann::json requests = nlohmann::json::array();
+  for (int i = 0; i < 4; ++i) {
+    const auto topic = "/stalled_" + std::to_string(i);
+    blockers.push_back(harness.node->create_publisher<Message>(topic, 1));
+    ASSERT_TRUE(waitForTopicType(executor, harness.node, topic, "sensor_msgs/msg/BatteryState"));
+    requests.push_back({{"kind", "topic"}, {"name", topic}});
+  }
+  room.emitUserPacket(nlohmann::json{{"subscriptions", requests}}.dump(), protocol::kHeartbeatTopic, "alice");
+  ASSERT_TRUE(spinUntil(executor, [&]() { return stalled == 4; }, std::chrono::seconds(7)));
+
+  auto fifth = harness.node->create_publisher<Message>("/fifth", 1);
+  ASSERT_TRUE(waitForTopicType(executor, harness.node, "/fifth", "sensor_msgs/msg/BatteryState"));
+  const auto renew = [&]() {
+    room.emitUserPacket(R"({"subscriptions":[{"kind":"topic","name":"/fifth"}]})", protocol::kHeartbeatTopic, "bob");
+  };
+  const auto & frames = harness.state->pushed_data_track_frames;
+  test_support::ScopedLogCapture logs;
+  renew();
+  ASSERT_TRUE(publishUntil(executor, fifth, Message{}, [&]() { return !frames.empty(); }));
+  ASSERT_TRUE(spinUntil(executor, [&]() {
+    return logs.countLines({"event=subscription_prune_failed", "reason=too_many_in_flight"}) > 0U;
+  }));
+  const auto count = frames.size();
+  ASSERT_FALSE(
+    publishUntil(executor, fifth, Message{}, [&]() { return frames.size() > count; }, std::chrono::milliseconds(200)));
+  EXPECT_EQ(fifth->get_subscription_count(), 1U);
+  renew();
+  EXPECT_TRUE(publishUntil(executor, fifth, Message{}, [&]() { return frames.size() > count; }));
+}
+
 TEST_F(RuntimeTest, StalledStatusReportsAreBoundedAndCapacityRecovers)
 {
   constexpr std::size_t kLimit = 64;
