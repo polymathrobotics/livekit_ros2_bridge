@@ -805,8 +805,8 @@ std::future<RosServiceCaller::Response> RosServiceCaller::call(
       }
     });
 
-    lock.unlock();
     if (interface_type.empty()) {
+      lock.unlock();
       try {
         interface_type =
           ros_interfaces::requireSingleType(impl_->graph->get_service_names_and_types(), request.name, "service");
@@ -814,14 +814,13 @@ std::future<RosServiceCaller::Response> RosServiceCaller::call(
         logRejectedCall(request, requester, interface_type, "interface_type_resolution_failed", exc);
         throw;
       }
-    }
-
-    lock.lock();
-    if (reject_if_shutdown()) {
-      return future;
-    }
-    if (call->disconnected) {
-      throw std::runtime_error(kRequesterDisconnectedError);
+      lock.lock();
+      if (reject_if_shutdown()) {
+        return future;
+      }
+      if (call->disconnected) {
+        throw std::runtime_error(kRequesterDisconnectedError);
+      }
     }
 
     // Hold quota until inflight_calls takes over release ownership.

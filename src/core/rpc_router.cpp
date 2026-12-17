@@ -239,12 +239,11 @@ std::optional<std::string> RpcRouter::callService(const livekit::RpcInvocationDa
       throw livekit::RpcError(protocol::kForbiddenRpcCode, "ROS service '" + request.name + "' not permitted.");
     }
 
-    const std::string service = request.name;
     try {
       auto result_future = caller_.call(invocation.caller_identity, request);
       return protocol::services::serialize(result_future.get());
     } catch (const std::exception & exc) {
-      throwRpcError(protocol::kCallServiceMethod, invocation, exc, std::string_view(service));
+      throwRpcError(protocol::kCallServiceMethod, invocation, exc, request.name);
     }
   });
 }
