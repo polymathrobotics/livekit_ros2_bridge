@@ -615,18 +615,15 @@ TEST_F(RuntimeTest, ServiceReplyCompletesWhileExpiredCameraIsBeingUnpublished)
   auto options = makeStaticTokenOptions();
   options.append_parameter_override("access.rules.subscribe.allow", std::vector<std::string>{"/camera"});
   options.append_parameter_override("access.rules.service.allow", std::vector<std::string>{"/ping"});
-  std::promise<void> unpublishing;
+  auto harness =
+    std::make_shared<RuntimeHarness>(makeRuntimeHarness(options, [](FakeRoomConnection &) {}, std::chrono::seconds(1)));
+  auto unpublishing = std::make_shared<std::promise<void>>();
   std::promise<void> release;
   const auto resume = release.get_future().share();
-  auto harness = makeRuntimeHarness(
-    options,
-    [&](FakeRoomConnection & room) {
-      room.state->unpublish_video_track_hook = [&](const std::string &) {
-        unpublishing.set_value();
-        EXPECT_EQ(resume.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-      };
-    },
-    std::chrono::seconds(1));
+  harness->state->unpublish_video_track_hook = [unpublishing, resume](const std::string &) {
+    unpublishing->set_value();
+    EXPECT_EQ(resume.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  };
   auto server = std::make_shared<rclcpp::Node>(nextNodeName("camera_service_server"));
   auto publisher = server->create_publisher<sensor_msgs::msg::Image>("/camera", 1);
   bool replied = false;
@@ -635,10 +632,10 @@ TEST_F(RuntimeTest, ServiceReplyCompletesWhileExpiredCameraIsBeingUnpublished)
       response->success = true;
       replied = true;
     });
-  rclcpp::executors::SingleThreadedExecutor executor;
-  executor.add_node(harness.node);
-  ASSERT_TRUE(waitForTopicType(executor, harness.node, "/camera", "sensor_msgs/msg/Image"));
-  harness.fake_room_connection->emitUserPacket(
+  auto executor = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
+  executor->add_node(harness->node);
+  ASSERT_TRUE(waitForTopicType(*executor, harness->node, "/camera", "sensor_msgs/msg/Image"));
+  harness->fake_room_connection->emitUserPacket(
     R"({"subscriptions":[{"kind":"topic","name":"/camera"}]})", protocol::kHeartbeatTopic, "participant-1");
   sensor_msgs::msg::Image image;
   image.width = image.height = 2;
@@ -646,20 +643,21 @@ TEST_F(RuntimeTest, ServiceReplyCompletesWhileExpiredCameraIsBeingUnpublished)
   image.step = 6;
   image.data.resize(12);
   ASSERT_TRUE(
-    publishUntil(executor, publisher, image, [&]() { return harness.state->publishedVideoTrackCount() == 1U; }));
+    publishUntil(*executor, publisher, image, [&]() { return harness->state->publishedVideoTrackCount() == 1U; }));
 
   // Keep the server independent so it can send its reply even if the bridge executor stalls.
   rclcpp::executors::SingleThreadedExecutor server_executor;
   server_executor.add_node(server);
-  auto spin = std::async(std::launch::async, [&]() { executor.spin_until_future_complete(resume); });
+  DetachedTask spin([executor, harness, resume]() { executor->spin_until_future_complete(resume); });
   const ScopeExit stop([&]() {
     release.set_value();
-    EXPECT_NO_THROW(executor.cancel());
+    EXPECT_NO_THROW(executor->cancel());
+    ASSERT_TRUE(spin.waitFor(std::chrono::seconds(2))) << "Bridge executor did not stop";
     EXPECT_NO_THROW(spin.get());
   });
-  ASSERT_EQ(unpublishing.get_future().wait_for(std::chrono::seconds(4)), std::future_status::ready);
-  const auto call_service = harness.state->rpc_handlers.at(protocol::kCallServiceMethod);
-  DetachedTask call([call_service]() { EXPECT_TRUE(call_service(makeServiceInvocation("/ping"))); });
+  ASSERT_EQ(unpublishing->get_future().wait_for(std::chrono::seconds(4)), std::future_status::ready);
+  const auto call_service = harness->state->rpc_handlers.at(protocol::kCallServiceMethod);
+  DetachedTask call([harness, call_service]() { EXPECT_TRUE(call_service(makeServiceInvocation("/ping"))); });
   ASSERT_TRUE(spinUntil(server_executor, [&]() { return replied; }));
   ASSERT_TRUE(call.waitFor(std::chrono::seconds(2)));
   call.get();
@@ -781,19 +779,20 @@ TEST_F(RuntimeTest, SessionRenewalTakesEffectWhileExecutorIsPaused)
   EXPECT_EQ(state.published_data_track_names.size(), 2U);
   ASSERT_EQ(state.published_data_calls.size(), 2U);
 
-  // The session must still resolve after pruning.
-  state.published_data_calls.clear();
-  room.emitUserPacket(renewal, protocol::kHeartbeatTopic, "");
-  ASSERT_TRUE(waitUntil([&]() { return room.publishedStatusCount() == 1U; }));
-  const auto status = extractSinglePublishedStatusEnvelope(state, "participant-1");
-  EXPECT_EQ(status.at("session_id"), "tab");
-
+  // Check the cached sample before another heartbeat can restore a pruned subscription.
   livekit::RpcInvocationData echo;
   echo.caller_identity = "participant-1";
   echo.payload = R"({"kind":"topic","name":"/renewed"})";
   const auto response = state.rpc_handlers.at(protocol::kTopicEchoOnceMethod)(echo);
   ASSERT_TRUE(response.has_value());
   EXPECT_EQ(nlohmann::json::parse(*response)["result"].get<std::string>(), "sent");
+
+  // The session must still resolve after pruning.
+  state.published_data_calls.clear();
+  room.emitUserPacket(renewal, protocol::kHeartbeatTopic, "");
+  ASSERT_TRUE(waitUntil([&]() { return room.publishedStatusCount() == 1U; }));
+  const auto status = extractSinglePublishedStatusEnvelope(state, "participant-1");
+  EXPECT_EQ(status.at("session_id"), "tab");
 }
 
 TEST_F(RuntimeTest, StopTimeCallbacksDoNotSubmitNewIngressAfterShutdownStarts)
