@@ -23,6 +23,7 @@
 #include <optional>
 #include <string>
 
+#include "core/forwarding_lease.hpp"
 #include "core/room_connection.hpp"
 #include "core/subscription_qos.hpp"
 #include "livekit/encoded_video_source.h"
@@ -78,7 +79,8 @@ public:
       rclcpp::node_interfaces::NodeGraphInterface> node_interfaces,
     RoomConnection & connection,
     StreamSpec spec,
-    const SubscriptionQosConfig * qos_config);
+    const SubscriptionQosConfig * qos_config,
+    ForwardingLease lease = {});
 
   // The seam for tests: a real source can't be driven without a room.
   using EncodedFeedbackReader =
@@ -92,7 +94,8 @@ public:
     RoomConnection & connection,
     StreamSpec spec,
     EncodedFeedbackReader read_encoded_feedback = nullptr,
-    NowProvider now_provider = nullptr);
+    NowProvider now_provider = nullptr,
+    ForwardingLease lease = {});
 
   ~TrackPublisher();
 
@@ -142,7 +145,7 @@ private:
   void awaitKeyFrameLocked();
   bool keyFrameRequestDueLocked();
   void checkKeyFrameStallLocked();
-  void publishEncodedSourceLocked(livekit::VideoCodec codec, std::uint32_t width, std::uint32_t height);
+  bool publishEncodedSourceLocked(livekit::VideoCodec codec, std::uint32_t width, std::uint32_t height);
   void readEncodedFeedbackLocked();
   void checkEncodedBitrateLocked(std::size_t frame_bytes);
   void logResumedLocked();
@@ -160,6 +163,7 @@ private:
 
   RoomConnection & connection_;
   StreamSpec spec_;
+  ForwardingLease lease_;
   EncodedFeedbackReader read_encoded_feedback_;
   NowProvider now_provider_;
   // Doubles after each stall restart and persists across them; a sent keyframe resets it.
