@@ -841,20 +841,20 @@ TEST_F(RuntimeTest, StalledStatusReportsAreBoundedAndCapacityRecovers)
   EXPECT_TRUE(waitUntil([&]() { return room.publishedStatusCount() == kLimit + 1; }));
 }
 
-TEST_F(RuntimeTest, BlockedTrackPublicationDoesNotHoldThePacketCallbackOrShutdown)
+TEST_F(RuntimeTest, ShutdownWaitsForBlockedTrackPublicationAfterPacketCallbackReturns)
 {
   auto options = makeStaticTokenOptions();
   options.append_parameter_override("access.rules.subscribe.allow", std::vector<std::string>{"/battery"});
+  auto harness = std::make_shared<RuntimeHarness>(makeRuntimeHarness(options));
   auto started = std::make_shared<std::promise<void>>();
+  // Destroying the promise also releases the publisher if an assertion fails before shutdown.
   std::promise<void> release;
-  auto harness = std::make_shared<RuntimeHarness>(
-    makeRuntimeHarness(options, [started, resume = release.get_future().share()](FakeRoomConnection & room) {
-      room.state->publish_data_track_handler = [started, resume, &room](const std::string &) {
-        started->set_value();
-        resume.wait();
-        return room.makeSyntheticDataTrack();
-      };
-    }));
+  harness->state->publish_data_track_handler =
+    [started, resume = release.get_future().share(), room = harness->fake_room_connection](const std::string &) {
+      started->set_value();
+      resume.wait();
+      return room->makeSyntheticDataTrack();
+    };
 
   auto observer = std::make_shared<rclcpp::Node>(nextNodeName("shutdown_publish_track_observer"));
   [[maybe_unused]] auto publisher =
@@ -871,14 +871,23 @@ TEST_F(RuntimeTest, BlockedTrackPublicationDoesNotHoldThePacketCallbackOrShutdow
   ASSERT_TRUE(heartbeat.waitFor(std::chrono::seconds(1)));
   heartbeat.get();
 
-  ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(1), [harness]() { harness->runtime.reset(); }));
-  EXPECT_TRUE(harness->state->stopped);
-  EXPECT_TRUE(harness->state->published_data_calls.empty());
-  std::weak_ptr<FakeRoomConnectionState> state = harness->state;
-  harness->state.reset();
-  harness->node.reset();
+  auto unregistering = std::make_shared<std::promise<void>>();
+  harness->state->unregister_rpc_hook = [unregistering](const std::string & method) {
+    if (method == protocol::kCapabilityMethod) {
+      unregistering->set_value();
+    }
+  };
+  DetachedTask shutdown([harness]() { harness->runtime.reset(); });
+  ASSERT_EQ(unregistering->get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  ASSERT_FALSE(shutdown.waitFor(std::chrono::milliseconds(500)));
+
   release.set_value();
-  EXPECT_TRUE(waitUntil([&]() { return state.expired(); })) << "Late publication retained the room";
+  ASSERT_TRUE(shutdown.waitFor(std::chrono::seconds(2)));
+  shutdown.get();
+  EXPECT_TRUE(harness->state->published_data_calls.empty());
+  EXPECT_LT(
+    requireEventIndex(harness->state->event_log, "unpublish_data_track"),
+    requireEventIndex(harness->state->event_log, "stop"));
 }
 
 TEST_F(RuntimeTest, DestructionUnblocksInflightRpcServiceCall)
