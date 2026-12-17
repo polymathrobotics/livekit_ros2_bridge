@@ -31,8 +31,8 @@
 #include "livekit/remote_participant.h"
 #include "livekit/room_event_types.h"
 #include "protocol/constants.hpp"
-#include "rclcpp/create_publisher.hpp"
 #include "rclcpp/create_timer.hpp"
+#include "ros_interfaces/topic_creation.hpp"
 #include "utils/log_event.hpp"
 
 namespace livekit_ros2_bridge
@@ -145,7 +145,7 @@ void Runtime::start(NodeInterfaces interfaces)
   }
 
   diagnostics_publisher_ =
-    rclcpp::create_publisher<diagnostic_msgs::msg::DiagnosticArray>(interfaces, "/diagnostics", rclcpp::QoS(10));
+    ros_interfaces::createPublisher<diagnostic_msgs::msg::DiagnosticArray>(interfaces, "/diagnostics", rclcpp::QoS(10));
   diagnostics_timer_ = rclcpp::create_wall_timer(
     kDiagnosticsPeriod,
     [this, gate = callback_gate_]() { (void)gate->run([this]() { publishDiagnostics(); }); },
