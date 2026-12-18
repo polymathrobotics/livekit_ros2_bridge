@@ -16,6 +16,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -166,6 +167,36 @@ TEST_F(AudioStreamTest, OtherAudioLifecycleIsIdempotent)
   stream.start();
   stream.close();
   stream.close();
+}
+
+TEST_F(AudioStreamTest, PipelineCanStopWhileLiveKitIsPublishing)
+{
+  test_support::ScopedLogCapture logs;
+  FakeRoomConnection connection;
+  std::promise<void> publishing;
+  std::promise<void> release;
+  auto released = release.get_future().share();
+  connection.state->publish_audio_track_hook = [&](const std::string &) {
+    publishing.set_value();
+    released.wait();
+  };
+  StreamSpec spec = makeOtherSpec();
+  spec.input.source_fragment = "audiotestsrc is-live=true";
+  ForwardingLease lease;
+  {
+    TrackPublisher publisher(connection, spec, TrackPublisher::kDefaultPublishRetryInterval, lease);
+    GStreamerStream stream(spec, publisher);
+    stream.start();
+    EXPECT_EQ(publishing.get_future().wait_for(kHangTimeout), std::future_status::ready);
+    lease.setExpiry(std::chrono::steady_clock::now());
+    auto stop = std::async(std::launch::async, [&]() { stream.close(); });
+    EXPECT_EQ(stop.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    release.set_value();
+    stop.get();
+  }
+  EXPECT_EQ(logs.countLines({"audio_stream_frame_captured"}), 0U);
+  EXPECT_EQ(connection.state->published_audio_track_names, std::vector<std::string>{spec.track_name});
+  EXPECT_EQ(connection.state->unpublished_audio_track_names, std::vector<std::string>{spec.track_name});
 }
 
 // Owns an other-source stream and what it borrows, so a call that never returns can keep

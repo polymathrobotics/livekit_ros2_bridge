@@ -22,6 +22,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -711,6 +712,43 @@ const AccessUnit kH264ParameterSets = {
 const AccessUnit kH264IdrSlice = {0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x00};
 const AccessUnit kH264DeltaSlice = {0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x00};
 
+TEST_F(StreamTest, PassthroughRestartsAndDropsFramesWhileLiveKitFeedbackIsBlocked)
+{
+  using test_support::ControlledStartElement;
+  ControlledStartElement::registerFactory();
+  const auto path = std::filesystem::temp_directory_path() / ("lkros_blocked_" + std::to_string(::getpid()));
+  const ScopeExit remove_input([&]() { std::filesystem::remove(path); });
+  const AccessUnit keyframe = concatenate(kH264ParameterSets, kH264IdrSlice);
+  std::ofstream(path, std::ios::binary)
+    .write(reinterpret_cast<const char *>(keyframe.data()), static_cast<std::streamsize>(keyframe.size()));
+  // One keyframe and EOS each run. While the first send is blocked, two more
+  // runs must finish without saving their frames for delivery later.
+  const StreamSpec spec = makePassthroughSpec(
+    "filesrc location=" + path.string() + " ! " + kH264Caps + ",width=64,height=48 ! " +
+    ControlledStartElement::kFactoryName);
+  FakeRoomConnection connection;
+  std::promise<void> release;
+  std::atomic<int> feedback_reads{0};
+  {
+    TrackPublisher publisher(connection, spec, [&, released = release.get_future().share()](const auto &) {
+      ++feedback_reads;
+      released.wait();
+      return livekit::EncodedVideoSource::Feedback{};
+    });
+    GStreamerStream stream(spec, publisher);
+    stream.start();
+    EXPECT_TRUE(test_support::waitUntil([&]() { return feedback_reads.load() == 1; }));
+    const auto attempts = ControlledStartElement::startAttempts();
+    EXPECT_TRUE(test_support::waitUntil(
+      [&]() { return ControlledStartElement::startAttempts() >= attempts + 3U; }, std::chrono::seconds(5)));
+    auto stop = std::async(std::launch::async, [&]() { stream.close(); });
+    EXPECT_EQ(stop.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    release.set_value();
+    stop.get();
+  }
+  EXPECT_EQ(feedback_reads.load(), 1);
+}
+
 // multifilesrc sends one buffer per file and ends at the first missing one; the stream then restarts it.
 void runPassthroughStreamOverAccessUnits(
   const char * file_extension, const char * caps, const std::vector<AccessUnit> & access_units)
@@ -915,6 +953,40 @@ sensor_msgs::msg::Image makeRgbImage()
   image.step = 192U;
   image.data.resize(image.step * image.height);
   return image;
+}
+
+TEST_F(StreamTest, RosImageCanRebuildThePipelineWhileLiveKitIsPublishing)
+{
+  using test_support::ControlledStartElement;
+  ControlledStartElement::registerFactory();
+  const std::string topic = "/video_pipeline/resize";
+  StreamSpec spec = makeRosTopicSpec(topic, imageInterfaceType());
+  std::get<RosInput>(spec.input).transform_fragment = ControlledStartElement::kFactoryName;
+  RosImageStreamHarness harness("video_pipeline_ros_resize_test", spec);
+  const auto images = harness.node->create_publisher<sensor_msgs::msg::Image>(topic, 10);
+  harness.stream->start();
+  ASSERT_TRUE(test_support::spinUntil(harness.executor, [&]() { return images->get_subscription_count() == 1U; }));
+
+  std::promise<void> release;
+  harness.connection.state->publish_video_track_hook = [released = release.get_future().share()](const auto &) {
+    released.wait();
+  };
+  auto image = makeRgbImage();
+  images->publish(image);
+  EXPECT_TRUE(test_support::spinUntil(
+    harness.executor, [&]() { return harness.connection.state->publishedVideoTrackCount() == 1U; }));
+
+  const auto attempts = ControlledStartElement::startAttempts();
+  image.height /= 2U;
+  image.data.resize(image.step * image.height);
+  images->publish(image);
+  auto resize = std::async(std::launch::async, [&]() {
+    return test_support::spinUntil(
+      harness.executor, [&]() { return ControlledStartElement::startAttempts() > attempts; });
+  });
+  EXPECT_EQ(resize.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+  release.set_value();
+  EXPECT_TRUE(resize.get());
 }
 
 // A transform that reports an error while the pipeline starts delivers it on the ROS
