@@ -364,45 +364,44 @@ void SubscriptionLeaseManager::reportHeartbeat(AcceptedHeartbeat & accepted)
     appendUnsupportedStatus(report, accepted.requester_identity, unsupported);
   }
 
-  // One sender per recipient drains completed reports. A slow SDK send must not
-  // tie up other workers or let an old error overtake a recovery.
+  // Limit only status sends. Even during a stall, every heartbeat can still renew and create tracks.
+  const Recipient recipient{accepted.requester_identity, accepted.session_id};
   std::unique_lock<std::mutex> lock(mutex_);
   if (calls_.isClosed() || accepted.expiry <= expiryCutoff()) {
     return;
   }
-  const Recipient recipient{accepted.requester_identity, accepted.session_id};
-  const auto [sender, first] = pending_status_.try_emplace(recipient);
-  auto & pending = sender->second;
-  if (!first) {
-    // Bound the backlog to one burst of runtime workers, including the sender.
-    pending.emplace_back(std::move(report));
-    if (pending.size() >= kHeartbeatBurstCapacity) {
-      pending.erase(std::min_element(pending.begin(), pending.end(), [](const auto & a, const auto & b) {
-        return a.lease_expiry < b.lease_expiry;
-      }));
+  auto & sender = status_senders_[recipient];
+  if (sender.workers == 2U) {
+    lock.unlock();
+    if (const auto count = status_skipped_throttle_.record()) {
+      LogEvent(kLogger, "subscription_status_skipped")
+        .field("reason", "too_many_in_flight")
+        .field("requester_identity", accepted.requester_identity)
+        .fieldOr("session_id", accepted.session_id, "<absent>")
+        .field("count", count)
+        .warn();
     }
     return;
   }
-
+  ++sender.workers;
+  lock.unlock();
   ScopeExit release([&]() {
-    if (!lock.owns_lock()) {
-      lock.lock();
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (--sender.workers == 0U) {
+      status_senders_.erase(recipient);
     }
-    pending_status_.erase(recipient);
   });
-  while (!calls_.isClosed()) {
-    if (report.lease_expiry > expiryCutoff()) {
-      refreshStatusReport(accepted.requester_identity, report);
-      lock.unlock();
-      publishStatusReport(accepted.requester_identity, report);
-      lock.lock();
-    }
-    if (pending.empty()) {
+
+  // Serialize the final refresh and SDK call for this recipient only.
+  std::lock_guard<std::mutex> send(sender.mutex);
+  {
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (calls_.isClosed() || accepted.expiry <= expiryCutoff()) {
       return;
     }
-    report = std::move(pending.front());
-    pending.pop_front();
+    refreshStatusReport(accepted.requester_identity, report);
   }
+  publishStatusReport(accepted.requester_identity, report);
 }
 
 void SubscriptionLeaseManager::refreshStatusReport(

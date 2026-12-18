@@ -18,7 +18,6 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -75,7 +74,6 @@ class SubscriptionLeaseManager final
 public:
   using Clock = std::chrono::steady_clock;
   static constexpr auto kDefaultLeaseDuration = std::chrono::seconds(45);
-  static constexpr std::size_t kHeartbeatBurstCapacity = 64;
 
   SubscriptionLeaseManager(
     rclcpp::node_interfaces::NodeParametersInterface::SharedPtr parameters,
@@ -149,6 +147,12 @@ private:
     void applyInterval() const;
   };
 
+  struct StatusSender
+  {
+    std::mutex mutex;
+    std::size_t workers = 0;  // Guarded by mutex_. Includes the publisher and at most one waiter.
+  };
+
   using Subscriptions = std::unordered_map<std::string, Target>;
 
   static constexpr auto kLogThrottle = std::chrono::seconds(5);
@@ -169,7 +173,7 @@ private:
   std::mutex mutex_;
   std::condition_variable state_changed_;
   using Recipient = std::pair<std::string, std::optional<std::string>>;
-  std::map<Recipient, std::deque<SubscriptionStatusReport>> pending_status_;
+  std::map<Recipient, StatusSender> status_senders_;
   CallbackGate calls_;
   std::once_flag cleanup_;
 
@@ -186,6 +190,7 @@ private:
   EventThrottle conflict_throttle_{kLogThrottle};
   EventThrottle unsupported_kind_throttle_{kLogThrottle};
   EventThrottle echo_once_send_failed_throttle_{kLogThrottle};
+  EventThrottle status_skipped_throttle_{kLogThrottle};
   EventThrottle status_publish_failed_throttle_{kLogThrottle};
 
   Clock::time_point expiryCutoff() const;
