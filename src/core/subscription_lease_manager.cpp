@@ -677,6 +677,22 @@ SubscriptionLeaseManager::Clock::time_point SubscriptionLeaseManager::expiryCuto
   return heartbeat_lease_duration_ == Clock::duration::zero() ? last_prune_ : Clock::now();
 }
 
+bool SubscriptionLeaseManager::needsPrune() const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto now = Clock::now();
+  const auto expired = [now](const auto & entry) { return entry.second.expiry <= now; };
+  if (std::any_of(session_leases_.begin(), session_leases_.end(), expired)) {
+    return true;
+  }
+  for (const auto & [key, target] : subscriptions_) {
+    if ((!target.busy && target.leases.empty()) || std::any_of(target.leases.begin(), target.leases.end(), expired)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void SubscriptionLeaseManager::pruneExpiredLeases()
 {
   calls_.run([this]() { pruneLeases(); });

@@ -85,6 +85,7 @@ private:
   void start(NodeInterfaces interfaces);
   void shutdown();
   void onUserPacketReceived(const livekit::UserDataPacketEvent & event);
+  void startPrune();
   void startHeartbeat(SubscriptionLeaseManager::AcceptedHeartbeat heartbeat);
   void onConnectionStateChanged(livekit::ConnectionState state);
   void publishDiagnostics();
@@ -113,6 +114,8 @@ private:
 
   std::mutex heartbeat_tasks_mutex_;
   std::array<std::future<void>, 64> heartbeat_tasks_;
+  // Only the mutually exclusive timer callback accesses this until shutdown drains the callback gate.
+  std::future<void> prune_task_;
 
   // Packets arrive on LiveKit SDK delegate threads, which the bridge cannot assume are serialized.
   EventThrottle unsupported_topic_throttle_{kLogThrottle};
