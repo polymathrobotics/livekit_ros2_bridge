@@ -12,19 +12,72 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <chrono>
 #include <cstdint>
+#include <future>
 #include <memory>
+#include <set>
 #include <stdexcept>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "core/room_connection.hpp"
 #include "gtest/gtest.h"
+#include "livekit/room_delegate.h"
 #include "protocol/constants.hpp"
 
 namespace livekit_ros2_bridge
 {
 namespace
 {
+
+TEST(RoomConnectionRpcTest, ReportsConnectedOnlyAfterAllStartupMethodsAreRegistered)
+{
+  std::set<std::string> registered;
+  std::promise<std::set<std::string>> connected;
+  const auto connection =
+    createRoomConnection([&](livekit::Room & room, livekit::RoomDelegate & delegate, const LiveKitConfig &) {
+      delegate.onConnectionStateChanged(room, {livekit::ConnectionState::Connected});
+      return [&](const std::string & method, livekit::LocalParticipant::RpcHandler handler) {
+        EXPECT_TRUE(registered.insert(method).second);
+        EXPECT_EQ(handler({}), method);
+      };
+    });
+  ASSERT_TRUE(connection->registerRpc("first", [](const auto &) { return "first"; }));
+  ASSERT_TRUE(connection->registerRpc("second", [](const auto &) { return "second"; }));
+  RoomEventCallbacks callbacks;
+  callbacks.on_state_changed = [&](livekit::ConnectionState state) {
+    EXPECT_EQ(state, livekit::ConnectionState::Connected);
+    connected.set_value(registered);
+  };
+  connection->start({}, std::move(callbacks));
+  auto methods = connected.get_future();
+  ASSERT_EQ(methods.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  EXPECT_EQ(methods.get(), (std::set<std::string>{"first", "second"}));
+  EXPECT_FALSE(connection->registerRpc("late", [](const auto &) { return "late"; }));
+  connection->stop();
+  EXPECT_TRUE(connection->registerRpc("next", [](const auto &) { return "next"; }));
+}
+
+TEST(RoomConnectionRpcTest, FailedRegistrationLeavesTheBridgeDisconnected)
+{
+  std::promise<void> finished;
+  const auto connection =
+    createRoomConnection([&](livekit::Room & room, livekit::RoomDelegate & delegate, const LiveKitConfig &) {
+      delegate.onConnectionStateChanged(room, {livekit::ConnectionState::Connected});
+      return [&](const std::string &, livekit::LocalParticipant::RpcHandler) {
+        finished.set_value_at_thread_exit();
+        throw std::runtime_error("registration failed");
+      };
+    });
+  ASSERT_TRUE(connection->registerRpc("method", [](const auto &) { return "response"; }));
+  RoomEventCallbacks callbacks;
+  callbacks.on_state_changed = [](livekit::ConnectionState) { ADD_FAILURE() << "Failed room was activated"; };
+  connection->start({}, std::move(callbacks));
+  EXPECT_EQ(finished.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  connection->stop();
+}
 
 // The detached-thread body of sendByteStream (construct/write/close against the LiveKit SDK) needs a
 // live room and is exercised by integration, like the rest of SdkRoomConnection. These tests cover
