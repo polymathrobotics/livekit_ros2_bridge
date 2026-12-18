@@ -68,8 +68,14 @@ public:
   class State final
   {
   public:
-    State(std::string ros_topic, std::string track_name, int interval_ms, RoomConnection & room_connection)
+    State(
+      std::string ros_topic,
+      std::string track_name,
+      int interval_ms,
+      RoomConnection & room_connection,
+      const ForwardingLease & lease)
     : room_connection_(room_connection)
+    , lease_(lease)
     , ros_topic_(std::move(ros_topic))
     , track_name_(std::move(track_name))
     , track_(room_connection_.publishDataTrack(track_name_))
@@ -124,6 +130,11 @@ public:
           cached_cdr_ = std::make_shared<const std::vector<std::uint8_t>>(cdr.buffer, cdr.buffer + message.size());
         }
 
+        // A renewal received on time may still be resolving this topic. Keep its latest
+        // transient sample, but do not forward or advance the throttle until renewed.
+        if (lease_.expired()) {
+          return;
+        }
         if (interval_ms_ != 0) {
           const auto now = std::chrono::steady_clock::now();
           if (!last_push_at_) {
@@ -136,8 +147,11 @@ public:
         }
       }
 
-      const auto result = room_connection_.tryPushDataTrack(
-        track_, livekit::DataTrackFrame{std::vector<std::uint8_t>(cdr.buffer, cdr.buffer + message.size())});
+      livekit::DataTrackFrame frame{std::vector<std::uint8_t>(cdr.buffer, cdr.buffer + message.size())};
+      if (lease_.expired()) {
+        return;
+      }
+      const auto result = room_connection_.tryPushDataTrack(track_, frame);
       if (result) {
         return;
       }
@@ -173,6 +187,7 @@ public:
 
   private:
     RoomConnection & room_connection_;
+    ForwardingLease lease_;
     std::string ros_topic_;
     std::string track_name_;
     std::shared_ptr<livekit::LocalDataTrack> track_;
@@ -195,14 +210,15 @@ public:
     rclcpp::node_interfaces::NodeTopicsInterface::SharedPtr topics,
     rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
     RoomConnection & room_connection,
-    const SubscriptionQosConfig * qos_config)
+    const SubscriptionQosConfig * qos_config,
+    const ForwardingLease & lease)
   : topics_(std::move(topics))
   , graph_(std::move(graph))
   , qos_config_(qos_config)
   , ros_topic_(std::move(ros_topic))
   , interface_type_(std::move(interface_type))
   , track_name_(std::move(track_name))
-  , state_(std::make_shared<State>(ros_topic_, track_name_, interval_ms, room_connection))
+  , state_(std::make_shared<State>(ros_topic_, track_name_, interval_ms, room_connection, lease))
   {
     try {
       subscribe();
@@ -299,11 +315,13 @@ DataTrackPublisher::DataTrackPublisher(
   rclcpp::node_interfaces::NodeTopicsInterface::SharedPtr topics,
   rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
   RoomConnection & room_connection,
-  const SubscriptionQosConfig * qos_config)
+  const SubscriptionQosConfig * qos_config,
+  ForwardingLease lease)
 : topics_(std::move(topics))
 , graph_(std::move(graph))
 , room_connection_(room_connection)
 , qos_config_(qos_config)
+, lease_(std::move(lease))
 , ros_topic_(std::move(ros_topic))
 , interface_type_(std::move(interface_type))
 , track_name_(makeTrackName(ros_topic_))
@@ -319,7 +337,7 @@ void DataTrackPublisher::publish()
 
   try {
     publication_ = std::make_unique<Publication>(
-      ros_topic_, interface_type_, track_name_, interval_ms_, topics_, graph_, room_connection_, qos_config_);
+      ros_topic_, interface_type_, track_name_, interval_ms_, topics_, graph_, room_connection_, qos_config_, lease_);
   } catch (...) {
     // Publish failures are logged at their owning boundary; later publish() calls retry.
   }
