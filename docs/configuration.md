@@ -56,8 +56,9 @@ Notes:
 
 - when the recovery timeout expires, the bridge logs the failure, shuts down, and exits non-zero
 - the default 75-second timeout keeps recovery bounded while the SDK owns reconnect
-- once ROS has shut down and bridge teardown has begun, the watchdog gives cleanup five seconds to finish, then exits the process with a failure status
+- once the bridge's ROS context has shut down and teardown has begun, the watchdog gives cleanup five seconds to finish
 - unloading the component while its ROS context is still running does not start this deadline
+- either timeout exits the entire process with a failure status, stopping every component in a shared container
 
 ### Diagnostics
 

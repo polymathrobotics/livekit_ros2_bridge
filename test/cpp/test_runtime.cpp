@@ -61,6 +61,8 @@ constexpr char kBatteryCommandTopic[] = "/runtime/battery/cmd";
 constexpr float kWarmupVoltage = -1.0F;
 constexpr auto kHealthyConnectionObservationWindow = std::chrono::milliseconds(1200);
 constexpr auto kWatchdogObservationWindow = std::chrono::seconds(2);
+constexpr auto kShutdownGracePeriod = std::chrono::seconds(5);
+constexpr auto kSlowShutdownDuration = kShutdownGracePeriod + std::chrono::seconds(2);
 constexpr auto kRuntimeTestPollInterval = std::chrono::milliseconds(20);
 constexpr int kRuntimeScenarioCompleted = EXIT_SUCCESS;
 constexpr int kRuntimeScenarioTimedOutWithoutWatchdog = 64;
@@ -237,6 +239,22 @@ RuntimeHarness makeRuntimeHarness(const rclcpp::NodeOptions & options)
   executor.add_node(harness.node);
   spinExecutorFor(executor, observation_window);
   std::_Exit(exit_code_after_observation);
+}
+
+[[noreturn]] void runSlowRoomStopAfterRosShutdown(rclcpp::NodeOptions options)
+{
+  // Keep the default context alive so only the node's context can trigger the deadline.
+  auto context = std::make_shared<rclcpp::Context>();
+  context->init(0, nullptr);
+  options.context(context);
+  auto harness = makeRuntimeHarness(options);
+  harness.fake_room_connection->emitConnected();
+  harness.state->stop_hook = [context](FakeRoomConnection &) {
+    context->shutdown("slow room stop");
+    std::this_thread::sleep_for(kSlowShutdownDuration);
+  };
+  harness.runtime.reset();
+  std::_Exit(!context->is_valid() && rclcpp::ok() ? kRuntimeScenarioCompleted : EXIT_FAILURE);
 }
 
 }  // namespace
@@ -429,11 +447,27 @@ TEST_F(RuntimeTest, ShutdownPreventsPendingWatchdogExitDuringSlowRpcUnregistrati
       bool delayed_unregister = false;
       harness.state->unregister_rpc_hook = [&](const std::string &) {
         if (!std::exchange(delayed_unregister, true)) {
-          std::this_thread::sleep_for(kHealthyConnectionObservationWindow);
+          std::this_thread::sleep_for(kSlowShutdownDuration);
         }
       };
       harness.runtime.reset();
-      std::_Exit(delayed_unregister ? kRuntimeScenarioCompleted : EXIT_FAILURE);
+      std::_Exit(delayed_unregister && rclcpp::ok() ? kRuntimeScenarioCompleted : EXIT_FAILURE);
+    },
+    ::testing::ExitedWithCode(kRuntimeScenarioCompleted),
+    ".*");
+}
+
+TEST_F(RuntimeTest, WatchdogAllowsPromptCleanupWhenRosShutsDownBeforeTeardown)
+{
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  EXPECT_EXIT(
+    {
+      auto harness = makeRuntimeHarness(makeStaticTokenOptions());
+      rclcpp::shutdown();
+      const auto started_at = std::chrono::steady_clock::now();
+      harness.runtime.reset();
+      const auto elapsed = std::chrono::steady_clock::now() - started_at;
+      std::_Exit(elapsed < kShutdownGracePeriod ? kRuntimeScenarioCompleted : EXIT_FAILURE);
     },
     ::testing::ExitedWithCode(kRuntimeScenarioCompleted),
     ".*");
@@ -442,19 +476,25 @@ TEST_F(RuntimeTest, ShutdownPreventsPendingWatchdogExitDuringSlowRpcUnregistrati
 TEST_F(RuntimeTest, WatchdogBoundsRoomStopAfterRosShutdown)
 {
   ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  const auto started_at = std::chrono::steady_clock::now();
   EXPECT_EXIT(
-    {
-      auto harness = makeRuntimeHarness(makeStaticTokenOptions());
-      harness.fake_room_connection->emitConnected();
-      harness.state->stop_hook = [](FakeRoomConnection &) {
-        rclcpp::shutdown();
-        std::this_thread::sleep_for(std::chrono::seconds(7));
-      };
-      harness.runtime.reset();
-      std::_Exit(kRuntimeScenarioTimedOutWithoutWatchdog);
-    },
+    runSlowRoomStopAfterRosShutdown(makeStaticTokenOptions()),
     ::testing::ExitedWithCode(EXIT_FAILURE),
     "shutdown_timeout");
+  EXPECT_GE(std::chrono::steady_clock::now() - started_at, kShutdownGracePeriod);
+}
+
+TEST_F(RuntimeTest, DisabledWatchdogAllowsSlowRoomStopAfterRosShutdown)
+{
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  EXPECT_EXIT(
+    {
+      auto options = makeStaticTokenOptions();
+      options.append_parameter_override("health.watchdog.enabled", false);
+      runSlowRoomStopAfterRosShutdown(options);
+    },
+    ::testing::ExitedWithCode(kRuntimeScenarioCompleted),
+    ".*");
 }
 
 TEST_F(RuntimeTest, StartupFailsWhenRequiredRpcRegistrationFails)
