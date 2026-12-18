@@ -35,6 +35,7 @@
 #include "rclcpp/node_interfaces/node_interfaces.hpp"
 #include "rclcpp/node_interfaces/node_parameters_interface.hpp"
 #include "rclcpp/node_interfaces/node_topics_interface.hpp"
+#include "utils/callback_gate.hpp"
 #include "utils/event_throttle.hpp"
 #include "utils/frame_sender.hpp"
 #include "video/stream_spec.hpp"
@@ -112,7 +113,7 @@ public:
   }
 
   // First frame publishes; size changes recreate the LiveKit VideoSource.
-  void capture(const livekit::VideoFrame & frame, std::int64_t timestamp_us);
+  void capture(const livekit::VideoFrame & frame, std::int64_t timestamp_us, const CallbackGate & run = {});
 
   // Passthrough: publishes on the first keyframe, in its codec. Discards frames until then, after a
   // gap, on a failed send, or in another codec. Passes on LiveKit's keyframe requests. Throws on a
