@@ -65,13 +65,19 @@ TEST(ConnectionWatchdogTest, ExitsWhenReconnectOutageOutlivesBlockedCaller)
     {
       ConnectionWatchdog watchdog(makeWatchdogConfig(), rclcpp::get_logger("test_connection_watchdog"));
       watchdog.onStateChanged(livekit::ConnectionState::Connected);
+      rcutils_logging_set_output_handler([](auto location, int severity, auto... args) {
+        rcutils_logging_console_output_handler(location, severity, args...);
+        if (severity == RCUTILS_LOG_SEVERITY_ERROR) {
+          ::pause();
+        }
+      });
       watchdog.onStateChanged(livekit::ConnectionState::Reconnecting);
 
       std::this_thread::sleep_for(kWatchdogObservationWindow);
       std::_Exit(kWatchdogScenarioTimedOutWithoutExit);
     },
     ::testing::ExitedWithCode(EXIT_FAILURE),
-    ".*");
+    "shutdown_reason=recovery_timeout recovery_timeout_seconds=0[.]3");
 }
 
 TEST(ConnectionWatchdogTest, ExitsWhenShutdownLoggingBlocks)
