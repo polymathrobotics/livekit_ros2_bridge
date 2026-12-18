@@ -165,7 +165,9 @@ private:
   struct StatusSender
   {
     std::mutex mutex;
-    std::size_t workers = 0;  // Guarded by mutex_. Includes the publisher and at most one waiter.
+    // Both fields are guarded by the manager mutex.
+    std::size_t workers = 0;  // One publisher and at most one waiter.
+    bool skipped = false;
   };
 
   using Subscriptions = std::unordered_map<std::string, Target>;
@@ -229,7 +231,7 @@ private:
   void releaseTargetLocked(const std::string & key);
   SubscriptionStatus status(const Subscription & subscription) const;
   void reportHeartbeat(AcceptedHeartbeat & accepted);
-  void refreshStatusReport(const std::string & requester_identity, SubscriptionStatusReport & report) const;
+  bool refreshStatusReport(const std::string & requester_identity, SubscriptionStatusReport & report) const;
   void appendUnsupportedStatus(
     SubscriptionStatusReport & report,
     const std::string & requester_identity,
