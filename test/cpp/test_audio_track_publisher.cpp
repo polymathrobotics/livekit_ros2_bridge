@@ -24,6 +24,7 @@
 #include "audio/track_publisher.hpp"
 #include "gtest/gtest.h"
 #include "livekit/audio_frame.h"
+#include "support/detached_task.hpp"
 #include "support/fake_room_connection.hpp"
 #include "support/ros_test_support.hpp"
 #include "support/scoped_log_capture.hpp"
@@ -99,26 +100,26 @@ TEST(AudioTrackPublisherTest, ExpiryStopsPublishAndCaptureUntilRenewal)
 
 TEST(AudioTrackPublisherTest, ExpiryInterruptsAMultiSecondAudioBuffer)
 {
-  using Clock = std::chrono::steady_clock;
-  FakeRoomConnection connection;
-  ForwardingLease lease;
-  TrackPublisher publisher(
-    connection,
-    makeSpec("other_audio:long", "lkros.audio.other.long"),
-    TrackPublisher::kDefaultPublishRetryInterval,
-    lease);
-  // Start the lease at publication so setup time cannot use up the capture window.
-  connection.state->publish_audio_track_hook = [&](const std::string &) {
-    lease.setExpiry(Clock::now() + std::chrono::milliseconds(300));
+  const auto capture_until_expiry = []() {
+    using Clock = std::chrono::steady_clock;
+    FakeRoomConnection connection;
+    ForwardingLease lease;
+    TrackPublisher publisher(
+      connection,
+      makeSpec("other_audio:long", "lkros.audio.other.long"),
+      TrackPublisher::kDefaultPublishRetryInterval,
+      lease);
+    // Start the lease at publication so setup time cannot use up the capture window.
+    connection.state->publish_audio_track_hook = [&](const std::string &) {
+      lease.setExpiry(Clock::now() + std::chrono::milliseconds(300));
+    };
+
+    test_support::ScopedLogCapture logs;
+    publisher.capture(makeFrame(48000, 2, 3 * 48000));
+    EXPECT_TRUE(lease.expired()) << "Capture dropped the buffer before expiry.";
+    EXPECT_EQ(logs.countLines({"audio_stream_capture_failed_drop"}), 0U);
   };
-
-  const auto frame = makeFrame(48000, 2, 3 * 48000);
-  const auto started = Clock::now();
-  publisher.capture(frame);
-
-  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started);
-  EXPECT_TRUE(lease.expired()) << "Capture dropped the buffer before expiry.";
-  EXPECT_LT(elapsed.count(), 2000) << "Capture waited for the entire buffer.";
+  ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(2), capture_until_expiry));
 }
 
 TEST(AudioTrackPublisherTest, PublishOptionsFlowThroughToRoomConnection)

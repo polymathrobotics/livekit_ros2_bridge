@@ -28,6 +28,7 @@
 #include "gtest/gtest.h"
 #include "livekit/encoded_video_source.h"
 #include "livekit/video_frame.h"
+#include "support/detached_task.hpp"
 #include "support/fake_room_connection.hpp"
 #include "support/ros_test_support.hpp"
 #include "support/scoped_log_capture.hpp"
@@ -582,26 +583,29 @@ TEST(TrackPublisherTest, PassthroughAwaitKeyFrameDiscardsUntilNextKeyFrame)
 
 TEST(TrackPublisherTest, PassthroughRestartDuringFirstPublishRequestsAKeyFrameOnTheOnlyDelta)
 {
-  FakeRoomConnection connection;
-  TrackPublisher publisher(connection, makePassthroughSpec("stream:restart", "lkros.video.restart"));
-  std::promise<void> publishing;
-  std::promise<void> resume;
-  connection.state->publish_video_track_hook = [&](const std::string &) {
-    publishing.set_value();
-    EXPECT_EQ(resume.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  const auto restart_during_publish = []() {
+    FakeRoomConnection connection;
+    TrackPublisher publisher(connection, makePassthroughSpec("stream:restart", "lkros.video.restart"));
+    std::promise<void> publishing;
+    std::promise<void> resume;
+    connection.state->publish_video_track_hook = [&](const std::string &) {
+      publishing.set_value();
+      EXPECT_EQ(resume.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    };
+
+    auto first = std::async(std::launch::async, [&]() {
+      return publisher.captureEncoded(makeEncodedFrame(true, 64, 48), []() { ADD_FAILURE() << "Retired run"; });
+    });
+    EXPECT_EQ(publishing.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    publisher.awaitKeyFrame();
+    resume.set_value();
+    EXPECT_FALSE(first.get());
+
+    int requests = 0;
+    EXPECT_FALSE(publisher.captureEncoded(makeEncodedFrame(false, 64, 48), [&]() { ++requests; }));
+    EXPECT_EQ(requests, 1);
   };
-
-  auto first = std::async(std::launch::async, [&]() {
-    return publisher.captureEncoded(makeEncodedFrame(true, 64, 48), []() { ADD_FAILURE() << "Retired run"; });
-  });
-  EXPECT_EQ(publishing.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
-  publisher.awaitKeyFrame();
-  resume.set_value();
-  EXPECT_FALSE(first.get());
-
-  int requests = 0;
-  EXPECT_FALSE(publisher.captureEncoded(makeEncodedFrame(false, 64, 48), [&]() { ++requests; }));
-  EXPECT_EQ(requests, 1);
+  ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(7), restart_during_publish));
 }
 
 TEST(TrackPublisherTest, PassthroughDiscontinuousDeltaFrameWaitsForNextKeyFrame)
