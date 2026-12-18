@@ -805,23 +805,21 @@ TEST_F(StreamTest, PassthroughResumesAtAKeyFrameAfterDroppingADeltaDuringFeedbac
 
   const GstObjectPtr<GstPad> sink_pad(gst_element_get_static_pad(sink.get(), "sink"));
   ASSERT_NE(sink_pad, nullptr);
-  const auto rendered = [&]() {
-    // Synchronize with the appsink callback without blocking the timeout in waitUntil().
+  const auto rendered = [&](guint64 expected, bool require_idle) {
+    // Keep the pad locked through the future read so trySend() cannot replace it.
     if (!GST_PAD_STREAM_TRYLOCK(sink_pad.get())) {
-      return guint64{0};
+      return false;
     }
     const ScopeExit unlock([&]() { GST_PAD_STREAM_UNLOCK(sink_pad.get()); });
     GstStructure * stats = gst_base_sink_get_stats(GST_BASE_SINK(sink.get()));
     guint64 count = 0U;
     gst_structure_get_uint64(stats, "rendered", &count);
     gst_structure_free(stats);
-    return count;
+    return count == expected && (!require_idle || TrackPublisherTestAccess::senderIdle(publisher));
   };
-  // The appsink must finish trySend() before we inspect its future. Feedback and
-  // keyframe requests both run before that future becomes ready.
+  // Feedback and keyframe requests both run before the sender's future becomes ready.
   const auto wait_for_send = [&](guint64 count) {
-    return test_support::waitUntil(
-      [&]() { return rendered() == count && TrackPublisherTestAccess::senderIdle(publisher); });
+    return test_support::waitUntil([&]() { return rendered(count, true); });
   };
 
   {
@@ -830,7 +828,7 @@ TEST_F(StreamTest, PassthroughResumesAtAKeyFrameAfterDroppingADeltaDuringFeedbac
     ASSERT_TRUE(test_support::waitUntil([&]() { return feedback_reads.load() == 1; }));
     push(1U, false);
     // The second callback must have returned while the first send was still blocked.
-    ASSERT_TRUE(test_support::waitUntil([&]() { return rendered() == 2U; }));
+    ASSERT_TRUE(test_support::waitUntil([&]() { return rendered(2U, false); }));
   }
   ASSERT_TRUE(wait_for_send(2U));
   push(2U, false);
