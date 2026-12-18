@@ -25,6 +25,7 @@
 
 #include "core/room_connection.hpp"
 #include "gtest/gtest.h"
+#include "livekit/room.h"
 #include "livekit/room_delegate.h"
 #include "protocol/constants.hpp"
 #include "support/detached_task.hpp"
@@ -92,6 +93,46 @@ TEST(RoomConnectionRpcTest, RoomEosDuringFirstRegistrationCancelsActivationBefor
     EXPECT_EQ(registrations, 1);
   };
   ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(3), end_during_registration));
+}
+
+TEST(RoomConnectionRpcTest, DisconnectDuringRegistrationKeepsRoomAliveForSdkCleanup)
+{
+  std::promise<void> registering;
+  std::promise<void> resume;
+  std::promise<void> finished;
+  std::weak_ptr<void> room_lifetime;
+  livekit::Room * room = nullptr;
+  livekit::RoomDelegate * delegate = nullptr;
+  const auto connection =
+    createRoomConnection([&](livekit::Room & sdk_room, livekit::RoomDelegate & listener, const LiveKitConfig &) {
+      room = &sdk_room;
+      delegate = &listener;
+      // Only the room owns this handler. Observe its destruction without keeping the room alive.
+      auto marker = std::make_shared<int>();
+      room_lifetime = marker;
+      room->registerByteStreamHandler("lifetime", [marker](auto, const auto &) {});
+      return [&](const std::string &, livekit::LocalParticipant::RpcHandler) {
+        finished.set_value_at_thread_exit();
+        registering.set_value();
+        EXPECT_EQ(resume.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+      };
+    });
+  ASSERT_TRUE(connection->registerRpc("method", [](const auto &) { return "response"; }));
+  RoomEventCallbacks callbacks;
+  callbacks.on_state_changed = [](livekit::ConnectionState) { ADD_FAILURE() << "Disconnected room was activated"; };
+  callbacks.on_remote_tracks_ready = []() { ADD_FAILURE() << "Late Connected event reached the ended room"; };
+  connection->start({}, std::move(callbacks));
+  ASSERT_EQ(registering.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+
+  // The SDK can still be cleaning up after Disconnected when the connection thread exits.
+  delegate->onDisconnected(*room, {});
+  resume.set_value();
+  ASSERT_EQ(finished.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  ASSERT_FALSE(room_lifetime.expired());
+  delegate->onConnectionStateChanged(*room, {livekit::ConnectionState::Connected});
+  delegate->onRoomEos(*room, {});
+  connection->stop();
+  EXPECT_TRUE(room_lifetime.expired());
 }
 
 TEST(RoomConnectionTest, ConcurrentStopsWaitForTheConnectionTaskAndAllowRestart)

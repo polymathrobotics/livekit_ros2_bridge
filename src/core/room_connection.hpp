@@ -175,7 +175,7 @@ public:
   // immutable buffer (typically aliased from the publisher's cached last message), so dispatch never
   // copies the bytes. Dispatch starts a send immediately or throws if the payload is null,
   // the participant is unavailable, or all sends are busy. The sender logs transfer failures.
-  // stop() waits for accepted sends before shutting down the SDK.
+  // stop() disconnects the room to interrupt transfers, then joins senders before SDK shutdown.
   virtual void sendByteStream(
     const std::string & topic,
     const std::string & name,
