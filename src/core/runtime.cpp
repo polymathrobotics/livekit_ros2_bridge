@@ -84,7 +84,8 @@ Runtime::Runtime(
   std::unique_ptr<RoomConnection> connection,
   RuntimeConfig config,
   SubscriptionLeaseManager::Clock::duration heartbeat_lease_duration)
-: clock_(interfaces.get_node_clock_interface()->get_clock())
+: context_(interfaces.get_node_base_interface()->get_context())
+, clock_(interfaces.get_node_clock_interface()->get_clock())
 , logger_(interfaces.get_node_logging_interface()->get_logger())
 , config_(std::move(config))
 , room_connection_(std::move(connection))
@@ -169,8 +170,7 @@ Runtime::~Runtime()
 void Runtime::shutdown()
 {
   callback_gate_->close();
-  // Recovery callbacks are closed. Teardown can block past the watchdog deadline.
-  watchdog_.stop();
+  watchdog_.beginShutdown(context_);
   rpc_router_.beginShutdown();
   subscription_lease_manager_.beginShutdown();
   LogEvent(logger_, "node_shutdown_start").info();
@@ -189,6 +189,9 @@ void Runtime::shutdown()
   // this Runtime.
   audio_output_manager_.reset();
   room_connection_->stop();
+  // Final publisher release can wait on another context's ROS lifecycle operation.
+  diagnostics_publisher_.reset();
+  watchdog_.stop();
 }
 
 template <typename Callback>

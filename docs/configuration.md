@@ -49,13 +49,16 @@ Notes:
 
 | Parameter | Default | Allowed values | Notes |
 | --- | --- | --- | --- |
-| `health.watchdog.enabled` | `true` | `true`, `false` | Enables shutdown after the recovery timeout expires |
+| `health.watchdog.enabled` | `true` | `true`, `false` | Enables the connection and shutdown timeouts |
 | `health.watchdog.recovery_timeout_seconds` | `75.0` | double `>= 0.0` | Maximum time the bridge may spend recovering connectivity before it exits |
 
 Notes:
 
 - when the recovery timeout expires, the bridge logs the failure, shuts down, and exits non-zero
 - the default 75-second timeout keeps recovery bounded while the SDK owns reconnect
+- once the bridge's ROS context has shut down and teardown has begun, the watchdog gives cleanup five seconds to finish
+- unloading the component while its ROS context is still running does not start this deadline
+- either timeout exits the entire process with a failure status, stopping every component in a shared container
 
 ### Diagnostics
 
