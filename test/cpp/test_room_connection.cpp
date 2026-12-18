@@ -151,11 +151,23 @@ TEST(RoomConnectionRpcTest, FailedRegistrationLeavesTheBridgeDisconnected)
   connection->stop();
 }
 
+TEST(InFlightTaskTest, ReleasesCapturedPayloadBeforeSlotReuse)
+{
+  std::array<std::future<void>, 1> tasks;
+  auto payload = std::make_shared<int>(42);
+  const std::weak_ptr<int> retained = payload;
+  ASSERT_TRUE(tryStartTask(tasks, [payload = std::move(payload)]() { EXPECT_EQ(*payload, 42); }));
+  ASSERT_EQ(tasks.front().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  EXPECT_TRUE(retained.expired());
+}
+
 TEST(InFlightTaskTest, RejectsExcessWorkAndReusesACompletedSlot)
 {
   std::array<std::future<void>, 1> tasks;
   std::promise<void> release;
-  ASSERT_TRUE(tryStartTask(tasks, [resume = release.get_future()]() { resume.wait(); }));
+  ASSERT_TRUE(tryStartTask(tasks, [resume = release.get_future()]() {
+    EXPECT_EQ(resume.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  }));
   EXPECT_FALSE(tryStartTask(tasks, []() { ADD_FAILURE() << "Excess work was queued"; }));
 
   release.set_value();

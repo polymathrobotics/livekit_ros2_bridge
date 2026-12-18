@@ -30,7 +30,8 @@ bool tryStartTask(std::array<std::future<void>, Size> & tasks, Task && run)
 {
   for (auto & task : tasks) {
     if (!task.valid() || task.wait_for(std::chrono::seconds::zero()) == std::future_status::ready) {
-      task = std::async(std::launch::async, std::forward<Task>(run));
+      // A ready future can retain its callable. Move the job into the worker so its captures are released on return.
+      task = std::async(std::launch::async, [](auto job) { job(); }, std::forward<Task>(run));
       return true;
     }
   }
