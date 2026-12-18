@@ -149,7 +149,7 @@ private:
   bool captureEncodedLocked(EncodedVideoFrame encoded, bool discontinuous);
   void logWaitingForFirstKeyFrameLocked();
   bool sendEncodedFrameLocked(livekit::EncodedVideoSource::Frame & frame);
-  void awaitKeyFrameLocked();
+  void awaitKeyFrameLocked(bool new_run = false);
   bool keyFrameRequestDueLocked();
   void checkKeyFrameStallLocked();
   bool publishEncodedSourceLocked(livekit::VideoCodec codec, std::uint32_t width, std::uint32_t height);

@@ -561,19 +561,47 @@ TEST(TrackPublisherTest, PassthroughAwaitKeyFrameDiscardsUntilNextKeyFrame)
   publisher->captureEncoded(makeEncodedFrame(false, 64, 48), request_key_frame);
   EXPECT_EQ(key_frame_requests, 1);
 
+  // A restart while still waiting must not inherit the previous run's throttle.
+  publisher->awaitKeyFrame();
+  EXPECT_FALSE(publisher->captureEncoded(makeEncodedFrame(false, 64, 48), request_key_frame));
+  EXPECT_EQ(key_frame_requests, 2);
   publisher->captureEncoded(makeEncodedFrame(true, 64, 48), request_key_frame);
   publisher->captureEncoded(makeEncodedFrame(false, 64, 48), request_key_frame);
   publisher.reset();
 
-  EXPECT_EQ(key_frame_requests, 1);
+  EXPECT_EQ(key_frame_requests, 2);
   EXPECT_EQ(logs.countLines({"video_stream_passthrough_viewer_key_frame_request"}), 0U);
   EXPECT_EQ(connection.state->published_video_track_names, (std::vector<std::string>{"lkros.video.restart"}));
   EXPECT_EQ(connection.state->unpublished_video_track_names, (std::vector<std::string>{"lkros.video.restart"}));
   EXPECT_EQ(
     logs.fieldValues({"video_stream_passthrough_resumed", "stream_key=stream:restart"}, "discarded_frames"),
-    std::vector<std::string>{"2"});
+    std::vector<std::string>{"3"});
   // Only the first wait logs: later ones follow a logged restart or discontinuity.
   EXPECT_EQ(logs.countLines({"video_stream_passthrough_waiting_for_key_frame"}), 0U);
+}
+
+TEST(TrackPublisherTest, PassthroughRestartDuringFirstPublishRequestsAKeyFrameOnTheOnlyDelta)
+{
+  FakeRoomConnection connection;
+  TrackPublisher publisher(connection, makePassthroughSpec("stream:restart", "lkros.video.restart"));
+  std::promise<void> publishing;
+  std::promise<void> resume;
+  connection.state->publish_video_track_hook = [&](const std::string &) {
+    publishing.set_value();
+    EXPECT_EQ(resume.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  };
+
+  auto first = std::async(std::launch::async, [&]() {
+    return publisher.captureEncoded(makeEncodedFrame(true, 64, 48), []() { ADD_FAILURE() << "Retired run"; });
+  });
+  EXPECT_EQ(publishing.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  publisher.awaitKeyFrame();
+  resume.set_value();
+  EXPECT_FALSE(first.get());
+
+  int requests = 0;
+  EXPECT_FALSE(publisher.captureEncoded(makeEncodedFrame(false, 64, 48), [&]() { ++requests; }));
+  EXPECT_EQ(requests, 1);
 }
 
 TEST(TrackPublisherTest, PassthroughDiscontinuousDeltaFrameWaitsForNextKeyFrame)

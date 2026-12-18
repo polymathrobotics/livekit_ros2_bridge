@@ -317,7 +317,7 @@ bool TrackPublisher::captureEncoded(
     }
     if (capture_generation_ != generation) {
       capture_generation_ = generation;
-      awaitKeyFrameLocked();
+      awaitKeyFrameLocked(true);
     }
     if (lease_.expired()) {
       // A dropped frame breaks the delta chain even if the lease is renewed before teardown.
@@ -333,6 +333,9 @@ bool TrackPublisher::captureEncoded(
       return false;
     }
     sent = captureEncodedLocked(std::move(encoded), discontinuous);
+    if (generation != pipeline_generation_) {
+      return sent;
+    }
     // A viewer's request shares the throttle with discarded frames.
     key_frame_needed = (!sent || livekit_key_frame_request_pending_) && !lease_.expired() && keyFrameRequestDueLocked();
     if (key_frame_needed && livekit_key_frame_request_pending_) {
@@ -570,11 +573,11 @@ void TrackPublisher::logDiscontinuityLocked()
     .warn();
 }
 
-void TrackPublisher::awaitKeyFrameLocked()
+void TrackPublisher::awaitKeyFrameLocked(bool new_run)
 {
   // The stall clock begins with the first frame after a (re)start.
   awaiting_since_.reset();
-  if (awaiting_key_frame_) {
+  if (awaiting_key_frame_ && !new_run) {
     return;
   }
 
