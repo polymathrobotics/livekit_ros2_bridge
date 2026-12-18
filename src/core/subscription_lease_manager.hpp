@@ -101,6 +101,7 @@ public:
     const std::string & requester_identity, const std::vector<std::uint8_t> & payload);
   void completeHeartbeat(AcceptedHeartbeat heartbeat);
   void handleHeartbeatPayload(const std::string & requester_identity, const std::vector<std::uint8_t> & payload);
+  bool needsPrune() const;
   void pruneExpiredLeases();
   void beginShutdown();
   void shutdown();
@@ -144,6 +145,20 @@ private:
     std::unique_ptr<Subscription> subscription;
     bool busy = false;  // A worker owns this key for creation, retry, or teardown outside the lock.
 
+    // A new lease after a gap must not reuse an installed or in-flight publication.
+    bool replace_subscription = false;
+
+    bool hasLiveSubscription() const
+    {
+      return subscription && !replace_subscription;
+    }
+
+    bool needsRetirement() const
+    {
+      // A heartbeat admitted after a gap may never reach a worker to retire the old publication.
+      return !busy && (leases.empty() || replace_subscription);
+    }
+
     void applyInterval() const;
   };
 
@@ -170,7 +185,7 @@ private:
   const audio::StreamConfig * audio_stream_config_;
   Clock::duration heartbeat_lease_duration_;
 
-  std::mutex mutex_;
+  mutable std::mutex mutex_;
   std::condition_variable state_changed_;
   using Recipient = std::pair<std::string, std::optional<std::string>>;
   std::map<Recipient, StatusSender> status_senders_;
@@ -193,7 +208,7 @@ private:
   EventThrottle status_skipped_throttle_{kLogThrottle};
   EventThrottle status_publish_failed_throttle_{kLogThrottle};
 
-  Clock::time_point expiryCutoff() const;
+  Clock::time_point expiryCutoff(Clock::time_point now = Clock::now()) const;
   std::optional<SubscriptionHeartbeat> parseHeartbeat(
     const std::string & requester_identity, const std::vector<std::uint8_t> & payload);
   std::optional<std::string> resolveIdentity(
@@ -211,7 +226,7 @@ private:
   void resolveDemandDelivery(ResolvedDemand & demand) const;
   Subscription createSubscription(const ResolvedDemand & demand, int interval_ms);
   SubscriptionStatus ensure(const std::string & requester_identity, ResolvedDemand & demand, Clock::time_point expiry);
-  void releaseTarget(const std::string & key);
+  void releaseTargetLocked(const std::string & key);
   SubscriptionStatus status(const Subscription & subscription) const;
   void reportHeartbeat(AcceptedHeartbeat & accepted);
   void refreshStatusReport(const std::string & requester_identity, SubscriptionStatusReport & report) const;

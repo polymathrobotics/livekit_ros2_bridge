@@ -190,6 +190,12 @@ public:
     return state->published_data_calls.size();
   }
 
+  std::vector<std::string> unpublishedDataTrackNames() const
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return state->unpublished_data_track_names;
+  }
+
   void publishData(
     const std::vector<std::uint8_t> & payload,
     bool reliable,
