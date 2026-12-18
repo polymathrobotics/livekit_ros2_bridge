@@ -58,6 +58,14 @@
 namespace livekit_ros2_bridge::video
 {
 
+struct TrackPublisherTestAccess
+{
+  static bool senderIdle(const TrackPublisher & publisher)
+  {
+    return !publisher.sender_.busy();
+  }
+};
+
 namespace
 {
 
@@ -776,11 +784,9 @@ TEST_F(StreamTest, PassthroughResumesAtAKeyFrameAfterDroppingADeltaDuringFeedbac
   ForceKeyUnitCounts requests;
   std::promise<void> release;
   std::atomic<int> feedback_reads{0};
-  std::atomic<bool> released{false};
   TrackPublisher publisher(connection, spec, [&, resume = release.get_future().share()](const auto &) {
     if (++feedback_reads == 1) {
       EXPECT_EQ(resume.wait_for(kHangTimeout), std::future_status::ready);
-      released = true;
     }
     return livekit::EncodedVideoSource::Feedback{};
   });
@@ -797,29 +803,39 @@ TEST_F(StreamTest, PassthroughResumesAtAKeyFrameAfterDroppingADeltaDuringFeedbac
     pushIndexedFrame(GST_APP_SRC(source.get()), index, key, index * std::chrono::milliseconds(33));
   };
 
+  const auto rendered = [&]() {
+    GstStructure * stats = gst_base_sink_get_stats(GST_BASE_SINK(sink.get()));
+    guint64 count = 0U;
+    gst_structure_get_uint64(stats, "rendered", &count);
+    gst_structure_free(stats);
+    return count;
+  };
+  // The appsink must finish trySend() before we inspect its future. Feedback and
+  // keyframe requests both run before that future becomes ready.
+  const auto wait_for_send = [&](guint64 count) {
+    return test_support::waitUntil(
+      [&]() { return rendered() == count && TrackPublisherTestAccess::senderIdle(publisher); });
+  };
+
   {
     const ScopeExit unblock([&]() { release.set_value(); });
     push(0U, true);
     ASSERT_TRUE(test_support::waitUntil([&]() { return feedback_reads.load() == 1; }));
     push(1U, false);
     // The second callback must have returned while the first send was still blocked.
-    ASSERT_TRUE(test_support::waitUntil([&]() {
-      GstStructure * stats = gst_base_sink_get_stats(GST_BASE_SINK(sink.get()));
-      guint64 rendered = 0U;
-      gst_structure_get_uint64(stats, "rendered", &rendered);
-      gst_structure_free(stats);
-      return rendered == 2U;
-    }));
+    ASSERT_TRUE(test_support::waitUntil([&]() { return rendered() == 2U; }));
   }
-  ASSERT_TRUE(test_support::waitUntil([&]() { return released.load(); }));
+  ASSERT_TRUE(wait_for_send(2U));
   push(2U, false);
   // A quiet camera may wait for this request before it sends anything else.
-  ASSERT_TRUE(test_support::waitUntil([&]() { return requests.received.load() > 0; }));
+  ASSERT_TRUE(wait_for_send(3U));
+  ASSERT_EQ(requests.received.load(), 1);
   EXPECT_EQ(requests.without_all_headers.load(), 0);
   EXPECT_EQ(feedback_reads.load(), 1);
 
   push(3U, true);
-  ASSERT_TRUE(test_support::waitUntil([&]() { return feedback_reads.load() == 2; }));
+  ASSERT_TRUE(wait_for_send(4U));
+  ASSERT_EQ(feedback_reads.load(), 2);
   push(4U, false);
   EXPECT_TRUE(test_support::waitUntil([&]() { return feedback_reads.load() == 3; }));
 }

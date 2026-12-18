@@ -124,6 +124,7 @@ public:
 private:
   friend class GStreamerStream;
   friend class RosStream;
+  friend struct TrackPublisherTestAccess;
 
   // May be invoked from ROS, GStreamer, or LiveKit worker threads after close() starts.
   void onSampleUnpackFailed(const std::string & error);

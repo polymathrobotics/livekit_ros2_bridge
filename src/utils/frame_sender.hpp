@@ -34,12 +34,18 @@ namespace livekit_ros2_bridge::utils
 class FrameSender final
 {
 public:
+  // Producer only. Do not race trySend(), which replaces the future.
+  bool busy() const
+  {
+    return result_.valid() && result_.wait_for(std::chrono::seconds::zero()) != std::future_status::ready;
+  }
+
   // Each publisher has one appsink. Its sample callbacks serialize trySend()
   // calls, and the pipeline drains them before calling endRun().
   template <typename Send>
   bool trySend(Send && send, const std::function<void(const std::string &)> & on_failed)
   {
-    if (result_.valid() && result_.wait_for(std::chrono::seconds::zero()) != std::future_status::ready) {
+    if (busy()) {
       return false;
     }
     if (!notifications_) {
