@@ -803,7 +803,14 @@ TEST_F(StreamTest, PassthroughResumesAtAKeyFrameAfterDroppingADeltaDuringFeedbac
     pushIndexedFrame(GST_APP_SRC(source.get()), index, key, index * std::chrono::milliseconds(33));
   };
 
+  const GstObjectPtr<GstPad> sink_pad(gst_element_get_static_pad(sink.get(), "sink"));
+  ASSERT_NE(sink_pad, nullptr);
   const auto rendered = [&]() {
+    // Synchronize with the appsink callback without blocking the timeout in waitUntil().
+    if (!GST_PAD_STREAM_TRYLOCK(sink_pad.get())) {
+      return guint64{0};
+    }
+    const ScopeExit unlock([&]() { GST_PAD_STREAM_UNLOCK(sink_pad.get()); });
     GstStructure * stats = gst_base_sink_get_stats(GST_BASE_SINK(sink.get()));
     guint64 count = 0U;
     gst_structure_get_uint64(stats, "rendered", &count);
