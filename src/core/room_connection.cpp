@@ -14,6 +14,7 @@
 
 #include "core/room_connection.hpp"
 
+#include <condition_variable>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -150,7 +151,7 @@ public:
   void start(LiveKitConfig config, RoomEventCallbacks callbacks) override
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (started_) {
+    if (connect_task_.joinable() || stopping_) {
       return;
     }
 
@@ -159,15 +160,17 @@ public:
     cancel_connect_ = false;
     state_ = livekit::ConnectionState::Disconnected;
     connect_task_ = std::thread([this]() { run(); });
-    started_ = true;
   }
 
   void stop() override
   {
     std::unique_lock<std::mutex> lock(mutex_);
     if (!connect_task_.joinable()) {
+      // Another caller may have taken the task to join it.
+      stopped_.wait(lock, [this]() { return !stopping_; });
       return;
     }
+    stopping_ = true;
     cancel_connect_ = true;
     auto task = std::move(connect_task_);
     lock.unlock();
@@ -179,9 +182,9 @@ public:
 
     bool shutdown_sdk = false;
     {
+      RoomEventCallbacks callbacks;
       std::lock_guard<std::mutex> clear_lock(mutex_);
-      callbacks_ = RoomEventCallbacks{};
-      state_ = livekit::ConnectionState::Disconnected;
+      callbacks = std::move(callbacks_);
       shutdown_sdk = sdk_initialized_;
       sdk_initialized_ = false;
     }
@@ -189,25 +192,28 @@ public:
       livekit::shutdown();
     }
     lock.lock();
-    started_ = false;
+    stopping_ = false;
+    stopped_.notify_all();
   }
 
   bool registerRpc(const std::string & method, livekit::LocalParticipant::RpcHandler handler) override
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (started_) {
+    if (connect_task_.joinable() || stopping_) {
       return false;
     }
-    rpc_handlers_[method] = std::move(handler);
+    rpc_handlers_[method].swap(handler);
     return true;
   }
 
   void unregisterRpc(const std::string & method) override
   {
+    decltype(rpc_handlers_)::node_type removed;
     std::lock_guard<std::mutex> lock(mutex_);
     // LiveKit dispatch reads its method map without synchronizing with unregisterRpcMethod().
     // The router has closed admission, so leave SDK-owned handlers in place until room teardown.
-    if (rpc_handlers_.erase(method) != 0U) {
+    removed = rpc_handlers_.extract(method);
+    if (!removed.empty()) {
       cancel_connect_ = true;
     }
   }
@@ -760,8 +766,7 @@ private:
       return {};
     }
 
-    const auto participant = room.localParticipant().lock();
-    if (participant == nullptr) {
+    if (room.localParticipant().expired()) {
       LogEvent(kLogger, "room_connect_failed")
         .field("reason", "local_participant_unavailable")
         .fieldOr("url", config.url)
@@ -770,7 +775,12 @@ private:
       return {};
     }
 
-    return [participant](const std::string & method, livekit::LocalParticipant::RpcHandler handler) {
+    return [&room](const std::string & method, livekit::LocalParticipant::RpcHandler handler) {
+      // EOS removes the participant and clears its handlers before notifying the delegate.
+      const auto participant = room.localParticipant().lock();
+      if (participant == nullptr) {
+        throw std::runtime_error(kLocalParticipantUnavailable);
+      }
       participant->registerRpcMethod(method, std::move(handler));
     };
   }
@@ -789,13 +799,15 @@ private:
 
   bool activateRoom(const std::shared_ptr<livekit::Room> & room, const RegisterRpcMethod & register_method)
   {
+    // Destroy the snapshot after unlocking, even if shutdown removed the saved handlers.
+    decltype(rpc_handlers_) handlers;
     std::unique_lock<std::mutex> lock(mutex_);
     if (cancel_connect_) {
       return false;
     }
     // Shutdown can erase saved handlers while the SDK is blocked. Only the connection task
     // writes the SDK method table, and stop() joins it before tearing down the room.
-    const auto handlers = rpc_handlers_;
+    handlers = rpc_handlers_;
     for (const auto & [method, handler] : handlers) {
       lock.unlock();
       const bool registered = registerRpcWithSdk(register_method, method, handler);
@@ -840,7 +852,15 @@ private:
     std::function<void()> ready_callback;
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      if (&room != event_room_ || sdk_state_ == sdk_state) {
+      if (&room != event_room_) {
+        return;
+      }
+      // A terminal event can precede even the first Connected event.
+      if (sdk_state == livekit::ConnectionState::Disconnected && room_ == nullptr) {
+        cancel_connect_ = true;
+        event_room_ = nullptr;
+      }
+      if (sdk_state_ == sdk_state) {
         return;
       }
       sdk_state_ = sdk_state;
@@ -1109,7 +1129,8 @@ private:
   // The room whose delegate events are accepted; compared, never dereferenced.
   const livekit::Room * event_room_ = nullptr;
 
-  bool started_ = false;
+  std::condition_variable stopped_;
+  bool stopping_ = false;
   bool cancel_connect_ = false;
   bool sdk_initialized_ = false;
   std::uint64_t room_generation_ = 0;
