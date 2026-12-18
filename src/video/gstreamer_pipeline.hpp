@@ -56,6 +56,8 @@ struct PipelineCallbacks
   std::function<void(const std::string & error)> on_unpack_failed;
   std::function<void(const std::string & error)> on_capture_failed;
   std::function<void(const std::string & reason)> on_failed;
+  // Retire worker notifications after the last sample callback of each run.
+  std::function<void()> on_stopped = {};
 
   // The rest are used only with PipelineOutput::EncodedVideo.
   // discontinuous: frames before this one were dropped or lost.
@@ -82,8 +84,8 @@ public:
   void start(const std::string & description, bool require_appsrc);
   void stop();
 
-  // Call only from a pipeline callback (stop() waits for those before releasing the pad); the event
-  // runs on the calling thread, so a source element holding its stream lock can block it.
+  // Call only from a sample callback or a notification drained by on_stopped.
+  // The event runs on the calling thread and can block on a source element's stream lock.
   void requestKeyFrame();
 
 private:

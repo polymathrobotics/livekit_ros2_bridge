@@ -225,6 +225,9 @@ void GStreamerPipeline::stop()
     (void)gst_element_get_state(pipeline_.get(), nullptr, nullptr, GST_CLOCK_TIME_NONE);
   }
   stopCallbacksAndWait();
+  if (callbacks_.on_stopped) {
+    callbacks_.on_stopped();
+  }
 
   pipeline_.reset();
 }

@@ -15,10 +15,16 @@
 #pragma once
 
 #include <chrono>
+#include <exception>
+#include <functional>
 #include <future>
+#include <memory>
 #include <mutex>
+#include <string>
 #include <utility>
 
+#include "utils/callback_gate.hpp"
+#include "utils/log_event.hpp"
 #include "utils/pipeline_failure_handler.hpp"
 
 namespace livekit_ros2_bridge::utils
@@ -30,17 +36,33 @@ class FrameSender final
 {
 public:
   template <typename Send>
-  bool trySend(Send && send)
+  bool trySend(Send && send, const std::function<void(const std::string &)> & on_failed)
   {
     const std::lock_guard<std::mutex> lock(mutex_);
-    if (result_.valid()) {
-      if (result_.wait_for(std::chrono::seconds::zero()) != std::future_status::ready) {
-        return false;
-      }
-      // Report the previous send's exception through the pipeline's normal failure path.
-      result_.get();
+    if (result_.valid() && result_.wait_for(std::chrono::seconds::zero()) != std::future_status::ready) {
+      return false;
     }
-    task_ = std::packaged_task<void()>(std::forward<Send>(send));
+    if (!notifications_) {
+      notifications_ = std::make_shared<CallbackGate>();
+    } else if (notifications_->isClosed()) {
+      // A send failed. Drop samples until the pipeline restarts.
+      return false;
+    }
+    task_ = std::packaged_task<void()>([send = std::forward<Send>(send), on_failed, gate = notifications_]() mutable {
+      const auto fail = [&](const std::string & error) {
+        gate->run([&]() {
+          gate->close();
+          on_failed(error);
+        });
+      };
+      try {
+        send(*gate);
+      } catch (const std::exception & exc) {
+        fail(exc.what());
+      } catch (...) {
+        fail(std::string(kUnknownExceptionValue));
+      }
+    });
     auto result = task_.get_future();
     // If starting the worker throws, keep admission open for the next attempt.
     if (!worker_.requestRun()) {
@@ -48,6 +70,16 @@ public:
     }
     result_ = std::move(result);
     return true;
+  }
+
+  // Called after the pipeline has drained sample callbacks. Wait only for
+  // notifications to this run, never for a blocked SDK call.
+  void endRun()
+  {
+    if (notifications_) {
+      notifications_->closeAndWait();
+      notifications_.reset();
+    }
   }
 
   // Stop the pipeline first. The publisher and connection must outlive an active send.
@@ -58,6 +90,7 @@ public:
 
 private:
   std::mutex mutex_;
+  std::shared_ptr<CallbackGate> notifications_;
   std::packaged_task<void()> task_;
   std::future<void> result_;
   // requestRun() hands off task_ to the worker. Move it out before running
