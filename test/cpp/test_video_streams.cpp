@@ -60,6 +60,11 @@ namespace livekit_ros2_bridge::video
 
 struct TrackPublisherTestAccess
 {
+  static PipelineCallbacks rawCallbacks(TrackPublisher & publisher)
+  {
+    return publisher.makePipelineCallbacks([]() { return false; }, [](const auto & error) { ADD_FAILURE() << error; });
+  }
+
   static bool senderIdle(const TrackPublisher & publisher)
   {
     return !publisher.sender_.busy();
@@ -1067,6 +1072,36 @@ TEST_F(StreamTest, RosImageReportsFailedPublishWithoutAnotherImage)
     return logs.countLines({"video_stream_pipeline_recovery_disabled"}) == 1U &&
            logs.countLines({"video_stream_capture_failed", "publish failed"}) == 1U;
   }));
+}
+
+TEST_F(StreamTest, RetiredRawRunsStopAfterPublishAndUnpublish)
+{
+  test_support::ScopedLogCapture logs;
+  FakeRoomConnection connection;
+  TrackPublisher publisher(connection, makeOtherSpec());
+  const PipelineCallbacks callbacks = TrackPublisherTestAccess::rawCallbacks(publisher);
+  const auto retire = [stop = callbacks.on_stopped](const auto &) { stop(); };
+  const auto send = [&](int height, std::int64_t timestamp_us) {
+    callbacks.on_frame(livekit::VideoFrame::create(64, height, livekit::VideoBufferType::I420), timestamp_us);
+    return test_support::waitUntil([&]() { return TrackPublisherTestAccess::senderIdle(publisher); });
+  };
+
+  // Stop the first run inside publish. Keep its track for cleanup, but discard its frame.
+  connection.state->publish_video_track_hook = retire;
+  ASSERT_TRUE(send(48, 1000));
+  EXPECT_EQ(logs.countLines({"video_stream_frame_captured"}), 0U);
+
+  // Stop the second run while it removes the first track. Only the third run may republish.
+  connection.state->publish_video_track_hook = nullptr;
+  connection.state->unpublish_video_track_hook = retire;
+  ASSERT_TRUE(send(24, 2000));
+  EXPECT_EQ(connection.state->unpublished_video_track_names.size(), 1U);
+  EXPECT_EQ(connection.state->publishedVideoTrackCount(), 1U);
+
+  connection.state->unpublish_video_track_hook = nullptr;
+  ASSERT_TRUE(send(12, 3000));
+  EXPECT_EQ(connection.state->publishedVideoTrackCount(), 2U);
+  EXPECT_EQ(logs.fieldValues({"video_stream_frame_captured"}, "timestamp_us"), std::vector<std::string>{"3000"});
 }
 
 TEST_F(StreamTest, RosImageCanRebuildThePipelineWhileLiveKitIsPublishing)

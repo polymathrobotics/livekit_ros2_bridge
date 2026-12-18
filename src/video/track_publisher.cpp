@@ -202,7 +202,8 @@ PipelineCallbacks TrackPublisher::makePipelineCallbacks(
                          livekit::VideoFrame frame, std::int64_t timestamp_us) {
     if (!lease_.expired()) {
       sender_.trySend(
-        [this, frame = std::move(frame), timestamp_us](CallbackGate &) { capture(frame, timestamp_us); }, failed);
+        [this, frame = std::move(frame), timestamp_us](CallbackGate & run) { capture(frame, timestamp_us, run); },
+        failed);
     }
   };
   callbacks.on_unpack_failed = [this](const std::string & error) { onSampleUnpackFailed(error); };
@@ -238,29 +239,27 @@ PipelineCallbacks TrackPublisher::makeEncodedPipelineCallbacks(
   return callbacks;
 }
 
-void TrackPublisher::capture(const livekit::VideoFrame & frame, std::int64_t timestamp_us)
+void TrackPublisher::capture(const livekit::VideoFrame & frame, std::int64_t timestamp_us, const CallbackGate & run)
 {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (closed_) {
+  const auto stopped = [&]() { return closed_ || lease_.expired() || run.isClosed(); };
+  if (stopped()) {
     return;
   }
 
   const int width = frame.width();
   const int height = frame.height();
   if (source_ == nullptr || source_->width() != width || source_->height() != height) {
-    if (lease_.expired()) {
-      return;
-    }
     const bool republish = published_once_;
 
     tryUnpublish(connection_, track_);
     track_.reset();
     source_.reset();
-    if (closed_ || lease_.expired()) {
+    if (stopped()) {
       return;
     }
     auto source = std::make_shared<livekit::VideoSource>(width, height);
-    if (closed_ || lease_.expired()) {
+    if (stopped()) {
       return;
     }
     auto track =
@@ -279,8 +278,8 @@ void TrackPublisher::capture(const livekit::VideoFrame & frame, std::int64_t tim
     }
   }
 
-  // Unpublishing on resize and publishing the new track can both block past the deadline.
-  if (closed_ || lease_.expired()) {
+  // A publish can outlast this pipeline run or its lease. Keep the track for cleanup but drop the stale frame.
+  if (stopped()) {
     return;
   }
   source_->captureFrame(frame, captureOptions(timestamp_us));
