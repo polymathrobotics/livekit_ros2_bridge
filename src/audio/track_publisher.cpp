@@ -146,10 +146,10 @@ void TrackPublisher::capture(const livekit::AudioFrame & frame)
     return;
   }
   try {
-    source_->captureFrame(frame);
+    // The SDK's default 20 ms timeout can return with capture still pending.
+    // Keep the sender busy until LiveKit signals completion.
+    source_->captureFrame(frame, 0);
   } catch (const std::exception & exc) {
-    // captureFrame can time out when the LiveKit sink is backpressured; drop this
-    // frame but keep the pipeline and track alive rather than failing the stream.
     logTransientFailure("audio_stream_capture_failed_drop", exc.what());
     return;
   }
