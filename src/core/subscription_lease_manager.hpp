@@ -99,6 +99,7 @@ public:
     const std::string & requester_identity, const std::vector<std::uint8_t> & payload);
   void completeHeartbeat(AcceptedHeartbeat heartbeat);
   void handleHeartbeatPayload(const std::string & requester_identity, const std::vector<std::uint8_t> & payload);
+  bool needsPrune() const;
   void pruneExpiredLeases();
   void beginShutdown();
   void shutdown();
@@ -176,7 +177,7 @@ private:
   const audio::StreamConfig * audio_stream_config_;
   Clock::duration heartbeat_lease_duration_;
 
-  std::mutex mutex_;
+  mutable std::mutex mutex_;
   std::condition_variable state_changed_;
   CallbackGate calls_;
   std::once_flag cleanup_;

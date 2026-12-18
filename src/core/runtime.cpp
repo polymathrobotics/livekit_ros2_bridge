@@ -128,9 +128,7 @@ void Runtime::start(NodeInterfaces interfaces)
     kPruneInterval,
     [this, gate = callback_gate_]() {
       (void)gate->run([this]() {
-        runGuardedCallback(prune_failed_throttle_, "subscription_prune_failed", [this]() {
-          subscription_lease_manager_.pruneExpiredLeases();
-        });
+        runGuardedCallback(prune_failed_throttle_, "subscription_prune_failed", [this]() { startPrune(); });
       });
     },
     nullptr,
@@ -183,6 +181,7 @@ void Runtime::shutdown()
   // No callback can add work now. Releasing the last std::async futures joins
   // the running calls while the manager, room and SDK are all still alive.
   heartbeat_tasks_ = {};
+  prune_task_ = {};
   ros_topic_publisher_.shutdown();
   // Destroy the audio output manager before the room stops: it flips every
   // reader's stop flag and closes the streams so no reader thread outlives
@@ -294,6 +293,21 @@ void Runtime::onUserPacketReceived(const livekit::UserDataPacketEvent & event)
     .fieldOr("requester_identity", requester)
     .field("count", pending)
     .warn();
+}
+
+// Unpublishing can need the same SDK workers that are waiting for ROS service replies.
+void Runtime::startPrune()
+{
+  if (prune_task_.valid() && prune_task_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+    return;
+  }
+  if (subscription_lease_manager_.needsPrune()) {
+    prune_task_ = std::async(std::launch::async, [this]() {
+      runGuardedCallback(prune_failed_throttle_, "subscription_prune_failed", [this]() {
+        subscription_lease_manager_.pruneExpiredLeases();
+      });
+    });
+  }
 }
 
 // LiveKit may need the packet callback to return before a publish can finish.

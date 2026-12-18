@@ -1141,7 +1141,9 @@ TEST(SubscriptionLeaseManagerTest, PruneRetiresOldPublicationBeforeNewLeaseCompl
   std::this_thread::sleep_until(expiry);
   auto bob = leases.manager.acceptHeartbeat("bob", payload);
   ASSERT_TRUE(bob);
+  EXPECT_TRUE(leases.manager.needsPrune());
   leases.manager.pruneExpiredLeases();
+  EXPECT_FALSE(leases.manager.needsPrune());
   EXPECT_EQ(leases.state.unpublished_data_track_names, std::vector<std::string>{"lkros.data.battery.prune_after_gap"});
   EXPECT_EQ(leases.manager.dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "bob"), EchoOnceResult::None);
 
