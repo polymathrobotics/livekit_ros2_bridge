@@ -500,7 +500,7 @@ EchoOnceResult SubscriptionLeaseManager::echoCachedMessage(
       return EchoOnceResult::None;
     }
     const auto it = subscriptions_.find(key);
-    if (it == subscriptions_.end() || !it->second.hasLiveSubscription() || it->second.forwarding.expired()) {
+    if (it == subscriptions_.end() || !it->second.hasLiveSubscription()) {
       return EchoOnceResult::None;
     }
 
@@ -510,6 +510,10 @@ EchoOnceResult SubscriptionLeaseManager::echoCachedMessage(
       return EchoOnceResult::None;
     }
     snapshot = (*data_publisher_ptr)->cachedMessage();
+    // Reading the cache can wait for a large ROS sample to finish copying.
+    if (it->second.forwarding.expired()) {
+      return EchoOnceResult::None;
+    }
   }
   if (!snapshot.has_value()) {
     return EchoOnceResult::None;
