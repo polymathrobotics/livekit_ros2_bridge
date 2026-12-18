@@ -25,6 +25,7 @@ namespace livekit_ros2_bridge
 namespace
 {
 
+constexpr auto kShutdownTimeout = std::chrono::seconds(5);
 constexpr auto kExitDelay = std::chrono::milliseconds(100);
 constexpr std::string_view kStartupPendingReason = "startup_connect_pending";
 
@@ -45,6 +46,16 @@ ConnectionWatchdog::ConnectionWatchdog(RuntimeConfig::Watchdog config, rclcpp::L
 ConnectionWatchdog::~ConnectionWatchdog()
 {
   stop();
+}
+
+void ConnectionWatchdog::beginShutdown(rclcpp::Context::SharedPtr context)
+{
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    shutdown_context_ = std::move(context);
+    outage_.reset();
+  }
+  wake_.notify_all();
 }
 
 void ConnectionWatchdog::stop()
@@ -105,7 +116,7 @@ bool ConnectionWatchdog::startOutageTimer()
   const auto now = SteadyClock::now();
   const bool started = [&]() {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (stop_requested_ || outage_.has_value()) {
+    if (stop_requested_ || shutdown_context_ || outage_.has_value()) {
       // Do not extend outage deadlines; reconnect failure may never emit a terminal event.
       return false;
     }
@@ -146,9 +157,9 @@ void ConnectionWatchdog::startOutage(livekit::ConnectionState state)
 void ConnectionWatchdog::run()
 {
   std::unique_lock<std::mutex> lock(mutex_);
-  while (!stop_requested_) {
+  while (!stop_requested_ && !shutdown_context_) {
     if (!outage_.has_value()) {
-      wake_.wait(lock, [this]() { return stop_requested_ || outage_.has_value(); });
+      wake_.wait(lock);
       continue;
     }
 
@@ -168,6 +179,17 @@ void ConnectionWatchdog::run()
       .error();
 
     std::this_thread::sleep_for(kExitDelay);
+    std::_Exit(EXIT_FAILURE);
+  }
+
+  // A component can unload while the rest of its container is still running.
+  // Only a ROS shutdown starts the deadline, even if it arrives during teardown.
+  while (!stop_requested_ && shutdown_context_->is_valid()) {
+    wake_.wait_for(lock, std::chrono::milliseconds(100));
+  }
+  if (!stop_requested_ && !wake_.wait_for(lock, kShutdownTimeout, [this]() { return stop_requested_; })) {
+    lock.unlock();
+    LogEvent(logger_, "connection_watchdog_shutdown").field("shutdown_reason", "shutdown_timeout").error();
     std::_Exit(EXIT_FAILURE);
   }
 }

@@ -439,6 +439,24 @@ TEST_F(RuntimeTest, ShutdownPreventsPendingWatchdogExitDuringSlowRpcUnregistrati
     ".*");
 }
 
+TEST_F(RuntimeTest, WatchdogBoundsRoomStopAfterRosShutdown)
+{
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  EXPECT_EXIT(
+    {
+      auto harness = makeRuntimeHarness(makeStaticTokenOptions());
+      harness.fake_room_connection->emitConnected();
+      harness.state->stop_hook = [](FakeRoomConnection &) {
+        rclcpp::shutdown();
+        std::this_thread::sleep_for(std::chrono::seconds(7));
+      };
+      harness.runtime.reset();
+      std::_Exit(kRuntimeScenarioTimedOutWithoutWatchdog);
+    },
+    ::testing::ExitedWithCode(EXIT_FAILURE),
+    "shutdown_timeout");
+}
+
 TEST_F(RuntimeTest, StartupFailsWhenRequiredRpcRegistrationFails)
 {
   auto node = std::make_shared<rclcpp::Node>(nextNodeName("runtime_test_node"), makeStaticTokenOptions());
