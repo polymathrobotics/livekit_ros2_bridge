@@ -14,7 +14,6 @@
 
 #include <chrono>
 #include <cstdint>
-#include <functional>
 #include <future>
 #include <memory>
 #include <set>
@@ -27,6 +26,7 @@
 #include "gtest/gtest.h"
 #include "livekit/room_delegate.h"
 #include "protocol/constants.hpp"
+#include "support/detached_task.hpp"
 
 namespace livekit_ros2_bridge
 {
@@ -63,66 +63,71 @@ TEST(RoomConnectionRpcTest, ReportsConnectedOnlyAfterAllStartupMethodsAreRegiste
 
 TEST(RoomConnectionRpcTest, RoomEosDuringFirstRegistrationCancelsActivationBeforeAnyStateChange)
 {
-  std::promise<void> finished;
-  int registrations = 0;
-  const auto connection =
-    createRoomConnection([&](livekit::Room & room, livekit::RoomDelegate & delegate, const LiveKitConfig &) {
-      return [&](const std::string &, livekit::LocalParticipant::RpcHandler) {
-        ASSERT_EQ(++registrations, 1);
-        finished.set_value_at_thread_exit();
-        delegate.onRoomEos(room, {});
-        // A late Connected event must not revive this room.
-        delegate.onConnectionStateChanged(room, {livekit::ConnectionState::Connected});
-      };
-    });
-  ASSERT_TRUE(connection->registerRpc("first", [](const auto &) { return "first"; }));
-  ASSERT_TRUE(connection->registerRpc("second", [](const auto &) { return "second"; }));
-  RoomEventCallbacks callbacks;
-  callbacks.on_state_changed = [](livekit::ConnectionState) { ADD_FAILURE() << "Ended room was activated"; };
-  connection->start({}, std::move(callbacks));
-  EXPECT_EQ(finished.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
-  connection->stop();
-  EXPECT_EQ(registrations, 1);
+  // Reentering the room delegate under the registration lock could deadlock even stop().
+  const auto end_during_registration = []() {
+    std::promise<void> finished;
+    int registrations = 0;
+    const auto connection =
+      createRoomConnection([&](livekit::Room & room, livekit::RoomDelegate & delegate, const LiveKitConfig &) {
+        return [&](const std::string &, livekit::LocalParticipant::RpcHandler) {
+          if (++registrations != 1) {
+            return;
+          }
+          finished.set_value_at_thread_exit();
+          delegate.onRoomEos(room, {});
+          // A late Connected event must not revive this room.
+          delegate.onConnectionStateChanged(room, {livekit::ConnectionState::Connected});
+        };
+      });
+    ASSERT_TRUE(connection->registerRpc("first", [](const auto &) { return "first"; }));
+    ASSERT_TRUE(connection->registerRpc("second", [](const auto &) { return "second"; }));
+    RoomEventCallbacks callbacks;
+    callbacks.on_state_changed = [](livekit::ConnectionState) { ADD_FAILURE() << "Ended room was activated"; };
+    callbacks.on_remote_tracks_ready = []() { ADD_FAILURE() << "Late Connected event reached the ended room"; };
+    connection->start({}, std::move(callbacks));
+    EXPECT_EQ(finished.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    connection->stop();
+    EXPECT_EQ(registrations, 1);
+  };
+  ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(3), end_during_registration));
 }
 
 TEST(RoomConnectionTest, ConcurrentStopsWaitForTheConnectionTaskAndAllowRestart)
 {
-  std::promise<void> connecting;
+  const auto connecting = std::make_shared<std::promise<void>>();
+  const auto restarted = std::make_shared<std::promise<void>>();
   std::promise<void> release;
-  std::promise<void> restarted;
-  auto resume = release.get_future();
-  const auto connection = createRoomConnection(
-    [&](livekit::Room &, livekit::RoomDelegate &, const LiveKitConfig & config) -> RegisterRpcMethod {
+  const auto resume = release.get_future().share();
+  const std::shared_ptr<RoomConnection> connection = createRoomConnection(
+    [connecting, restarted, resume](
+      livekit::Room &, livekit::RoomDelegate &, const LiveKitConfig & config) -> RegisterRpcMethod {
       if (config.url == "initial") {
-        connecting.set_value();
+        connecting->set_value();
         EXPECT_EQ(resume.wait_for(std::chrono::seconds(5)), std::future_status::ready);
       } else {
-        restarted.set_value();
+        restarted->set_value();
       }
       return {};
     });
   connection->start({"initial", ""}, {});
-  ASSERT_EQ(connecting.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  ASSERT_EQ(connecting->get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
 
-  std::promise<void> first_call;
-  std::promise<void> second_call;
-  const auto stop = [&](std::promise<void> & calling) {
-    calling.set_value();
-    connection->stop();
-  };
-  auto first = std::async(std::launch::async, stop, std::ref(first_call));
-  auto second = std::async(std::launch::async, stop, std::ref(second_call));
-  first_call.get_future().wait();
-  second_call.get_future().wait();
-  EXPECT_EQ(first.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
-  EXPECT_EQ(second.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+  const auto stop = [connection]() { connection->stop(); };
+  test_support::DetachedTask first(stop);
+  test_support::DetachedTask second(stop);
+  ASSERT_TRUE(first.waitForStart(std::chrono::seconds(2)));
+  ASSERT_TRUE(second.waitForStart(std::chrono::seconds(2)));
+  EXPECT_FALSE(first.waitFor(std::chrono::milliseconds(50)));
+  EXPECT_FALSE(second.waitFor(std::chrono::milliseconds(50)));
   release.set_value();
+  ASSERT_TRUE(first.waitFor(std::chrono::seconds(2)));
+  ASSERT_TRUE(second.waitFor(std::chrono::seconds(2)));
   first.get();
   second.get();
 
   connection->start({"restart", ""}, {});
-  EXPECT_EQ(restarted.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
-  connection->stop();
+  EXPECT_EQ(restarted->get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  EXPECT_TRUE(test_support::finishesWithin(std::chrono::seconds(2), stop));
 }
 
 TEST(RoomConnectionRpcTest, FailedRegistrationLeavesTheBridgeDisconnected)
