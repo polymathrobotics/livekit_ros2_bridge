@@ -193,7 +193,6 @@ private:
   // A pipeline restart must not wait for an old send, or let it consume the restart signal.
   std::atomic<std::uint64_t> pipeline_generation_{0U};
   std::uint64_t capture_generation_ = 0U;
-  std::atomic<bool> request_key_frame_{false};
   bool awaiting_key_frame_ = true;
   // Only set while awaiting_key_frame_, by the first frame the wait discards or fails, so a slow
   // camera start doesn't count.

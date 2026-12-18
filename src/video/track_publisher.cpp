@@ -194,14 +194,20 @@ PipelineCallbacks TrackPublisher::makePipelineCallbacks(
 {
   PipelineCallbacks callbacks;
   callbacks.is_shutdown = std::move(is_shutdown);
-  callbacks.on_frame = [this](livekit::VideoFrame frame, std::int64_t timestamp_us) {
+  callbacks.on_capture_failed = [this, on_failed](const std::string & error) {
+    on_failed(error);
+    onCaptureFailed(error);
+  };
+  callbacks.on_frame = [this, failed = callbacks.on_capture_failed](
+                         livekit::VideoFrame frame, std::int64_t timestamp_us) {
     if (!lease_.expired()) {
-      sender_.trySend([this, frame = std::move(frame), timestamp_us]() { capture(frame, timestamp_us); });
+      sender_.trySend(
+        [this, frame = std::move(frame), timestamp_us](CallbackGate &) { capture(frame, timestamp_us); }, failed);
     }
   };
   callbacks.on_unpack_failed = [this](const std::string & error) { onSampleUnpackFailed(error); };
-  callbacks.on_capture_failed = [this](const std::string & error) { onCaptureFailed(error); };
   callbacks.on_failed = std::move(on_failed);
+  callbacks.on_stopped = [this]() { sender_.endRun(); };
   return callbacks;
 }
 
@@ -211,29 +217,22 @@ PipelineCallbacks TrackPublisher::makeEncodedPipelineCallbacks(
   std::function<void(const std::string & reason, const std::string & offered_caps)> on_caps_mismatch,
   std::function<void()> request_key_frame)
 {
-  PipelineCallbacks callbacks;
-  callbacks.is_shutdown = std::move(is_shutdown);
-  callbacks.on_unpack_failed = [this](const std::string & error) { onSampleUnpackFailed(error); };
-  callbacks.on_capture_failed = [this](const std::string & error) { onCaptureFailed(error); };
-  callbacks.on_failed = std::move(on_failed);
-  callbacks.on_encoded_frame = [this, request_key_frame, dropped = false](
+  PipelineCallbacks callbacks = makePipelineCallbacks(std::move(is_shutdown), std::move(on_failed));
+  callbacks.on_encoded_frame = [this, request_key_frame, failed = callbacks.on_capture_failed, dropped = false](
                                  EncodedVideoFrame encoded, bool discontinuous) mutable {
     if (lease_.expired()) {
       dropped = true;
       return;
     }
-    // Only this callback can safely use the pipeline's borrowed pad. The sender
-    // leaves the request here for the next sample, even across a restart.
-    if (request_key_frame_.exchange(false)) {
-      request_key_frame();
-    }
     // Appsink serializes its samples. Carry a lost frame forward as a gap so
     // later delta frames cannot follow it, even when GStreamer saw no loss.
     const auto generation = pipeline_generation_.load();
-    dropped =
-      !sender_.trySend([this, encoded = std::move(encoded), gap = discontinuous || dropped, generation]() mutable {
-        (void)captureEncoded(std::move(encoded), [this]() { request_key_frame_ = true; }, gap, generation);
-      });
+    dropped = !sender_.trySend(
+      [this, encoded = std::move(encoded), gap = discontinuous || dropped, generation, request_key_frame](
+        CallbackGate & notifications) mutable {
+        (void)captureEncoded(std::move(encoded), [&]() { notifications.run(request_key_frame); }, gap, generation);
+      },
+      failed);
   };
   callbacks.on_caps_mismatch = std::move(on_caps_mismatch);
   return callbacks;

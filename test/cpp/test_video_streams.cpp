@@ -955,10 +955,29 @@ sensor_msgs::msg::Image makeRgbImage()
   return image;
 }
 
+TEST_F(StreamTest, RosImageReportsFailedPublishWithoutAnotherImage)
+{
+  test_support::ScopedLogCapture logs;
+  const std::string topic = "/video_pipeline/failed_publish";
+  RosImageStreamHarness harness("video_pipeline_ros_publish_test", makeRosTopicSpec(topic, imageInterfaceType()));
+  const auto images = harness.node->create_publisher<sensor_msgs::msg::Image>(topic, 10);
+  harness.connection.state->publish_video_track_hook = [](const auto &) { throw std::runtime_error("publish failed"); };
+  harness.stream->start();
+  ASSERT_TRUE(test_support::spinUntil(harness.executor, [&]() { return images->get_subscription_count() == 1U; }));
+
+  images->publish(makeRgbImage());
+
+  EXPECT_TRUE(test_support::spinUntil(harness.executor, [&]() {
+    return logs.countLines({"video_stream_pipeline_recovery_disabled"}) == 1U &&
+           logs.countLines({"video_stream_capture_failed", "publish failed"}) == 1U;
+  }));
+}
+
 TEST_F(StreamTest, RosImageCanRebuildThePipelineWhileLiveKitIsPublishing)
 {
   using test_support::ControlledStartElement;
   ControlledStartElement::registerFactory();
+  test_support::ScopedLogCapture logs;
   const std::string topic = "/video_pipeline/resize";
   StreamSpec spec = makeRosTopicSpec(topic, imageInterfaceType());
   std::get<RosInput>(spec.input).transform_fragment = ControlledStartElement::kFactoryName;
@@ -968,8 +987,11 @@ TEST_F(StreamTest, RosImageCanRebuildThePipelineWhileLiveKitIsPublishing)
   ASSERT_TRUE(test_support::spinUntil(harness.executor, [&]() { return images->get_subscription_count() == 1U; }));
 
   std::promise<void> release;
-  harness.connection.state->publish_video_track_hook = [released = release.get_future().share()](const auto &) {
-    released.wait();
+  harness.connection.state->publish_video_track_hook = [&, released = release.get_future().share()](const auto &) {
+    if (harness.connection.state->publishedVideoTrackCount() == 1U) {
+      released.wait();
+      throw std::runtime_error("old publish failed");
+    }
   };
   auto image = makeRgbImage();
   images->publish(image);
@@ -986,7 +1008,19 @@ TEST_F(StreamTest, RosImageCanRebuildThePipelineWhileLiveKitIsPublishing)
   });
   EXPECT_EQ(resize.wait_for(std::chrono::seconds(3)), std::future_status::ready);
   release.set_value();
-  EXPECT_TRUE(resize.get());
+  ASSERT_TRUE(resize.get());
+
+  // Frames can be dropped while the old publish unwinds. Its exception must
+  // never fail a sample from the replacement pipeline or cause another start.
+  EXPECT_TRUE(test_support::spinUntil(harness.executor, [&]() {
+    if (logs.countLines({"video_stream_frame_captured", "height=24"}) != 0U) {
+      return true;
+    }
+    images->publish(image);
+    return false;
+  }));
+  EXPECT_EQ(logs.countLines({"video_stream_pipeline_recovery_disabled"}), 0U);
+  EXPECT_EQ(ControlledStartElement::startAttempts(), attempts + 1U);
 }
 
 // A transform that reports an error while the pipeline starts delivers it on the ROS

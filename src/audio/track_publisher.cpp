@@ -82,17 +82,21 @@ TrackPublisher::~TrackPublisher()
 PipelineCallbacks TrackPublisher::makePipelineCallbacks(
   std::function<bool()> is_shutdown, std::function<void(const std::string & reason)> on_failed)
 {
-  return PipelineCallbacks{
-    std::move(is_shutdown),
-    [this](const livekit::AudioFrame & frame) {
-      if (!lease_.expired()) {
-        sender_.trySend([this, frame]() { capture(frame); });
-      }
-    },
-    [this](const std::string & error) { onSampleUnpackFailed(error); },
-    [this](const std::string & error) { onCaptureFailed(error); },
-    std::move(on_failed),
+  PipelineCallbacks callbacks;
+  callbacks.is_shutdown = std::move(is_shutdown);
+  callbacks.on_capture_failed = [this, on_failed](const std::string & error) {
+    on_failed(error);
+    onCaptureFailed(error);
   };
+  callbacks.on_frame = [this, failed = callbacks.on_capture_failed](const livekit::AudioFrame & frame) {
+    if (!lease_.expired()) {
+      sender_.trySend([this, frame](CallbackGate &) { capture(frame); }, failed);
+    }
+  };
+  callbacks.on_unpack_failed = [this](const std::string & error) { onSampleUnpackFailed(error); };
+  callbacks.on_failed = std::move(on_failed);
+  callbacks.on_stopped = [this]() { sender_.endRun(); };
+  return callbacks;
 }
 
 void TrackPublisher::capture(const livekit::AudioFrame & frame)
