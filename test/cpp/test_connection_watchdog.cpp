@@ -40,7 +40,6 @@ namespace
 {
 
 constexpr auto kRecoveryTimeout = std::chrono::milliseconds(300);
-constexpr auto kWatchdogObservationWindow = std::chrono::seconds(2);
 constexpr auto kWatchdogThreadStartGrace = std::chrono::milliseconds(60);
 constexpr auto kRestartedOutageExtension = std::chrono::milliseconds(700);
 constexpr auto kStopAfterOriginalDeadline = std::chrono::milliseconds(250);
@@ -64,6 +63,7 @@ TEST(ConnectionWatchdogTest, ExitsWhenReconnectOutageOutlivesBlockedCaller)
 
   EXPECT_EXIT(
     {
+      ::alarm(3);
       ConnectionWatchdog watchdog(makeWatchdogConfig(), rclcpp::get_logger("test_connection_watchdog"));
       watchdog.onStateChanged(livekit::ConnectionState::Connected);
       rcutils_logging_set_output_handler([](auto, int severity, auto, auto, auto format, auto args) {
@@ -74,7 +74,7 @@ TEST(ConnectionWatchdogTest, ExitsWhenReconnectOutageOutlivesBlockedCaller)
       });
       watchdog.onStateChanged(livekit::ConnectionState::Reconnecting);
 
-      std::this_thread::sleep_for(kWatchdogObservationWindow);
+      ::pause();
       std::_Exit(kWatchdogScenarioTimedOutWithoutExit);
     },
     ::testing::ExitedWithCode(EXIT_FAILURE),
