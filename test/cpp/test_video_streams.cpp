@@ -749,6 +749,83 @@ TEST_F(StreamTest, PassthroughRestartsAndDropsFramesWhileLiveKitFeedbackIsBlocke
   EXPECT_EQ(feedback_reads.load(), 1);
 }
 
+// GStreamerStream owns the pipeline. Retain its bin just while testing so we can feed the
+// appsrc and see when the appsink has finished handling a buffer.
+GstElementPtr startWithAppSrc(GStreamerStream & stream)
+{
+  GstElementPtr bin;
+  const guint signal = g_signal_lookup("element-added", GST_TYPE_BIN);
+  const gulong hook = g_signal_add_emission_hook(
+    signal,
+    0U,
+    [](GSignalInvocationHint *, guint, const GValue * values, gpointer data) -> gboolean {
+      if (GST_IS_APP_SRC(g_value_get_object(&values[1]))) {
+        static_cast<GstElementPtr *>(data)->reset(GST_ELEMENT(g_value_dup_object(&values[0])));
+      }
+      return TRUE;
+    },
+    &bin,
+    nullptr);
+  const ScopeExit remove_hook([&]() { g_signal_remove_emission_hook(signal, hook); });
+  stream.start();
+  return bin;
+}
+
+TEST_F(StreamTest, PassthroughResumesAtAKeyFrameAfterDroppingADeltaDuringFeedback)
+{
+  const StreamSpec spec = makePassthroughSpec(kH264AppSrc);
+  FakeRoomConnection connection;
+  ForceKeyUnitCounts requests;
+  std::promise<void> release;
+  std::atomic<int> feedback_reads{0};
+  std::atomic<bool> released{false};
+  TrackPublisher publisher(connection, spec, [&, resume = release.get_future().share()](const auto &) {
+    if (++feedback_reads == 1) {
+      EXPECT_EQ(resume.wait_for(kHangTimeout), std::future_status::ready);
+      released = true;
+    }
+    return livekit::EncodedVideoSource::Feedback{};
+  });
+  GStreamerStream stream(spec, publisher);
+  const GstElementPtr bin = startWithAppSrc(stream);
+  ASSERT_NE(bin, nullptr);
+  const GstElementPtr source(gst_bin_get_by_name(GST_BIN(bin.get()), kBridgeAppSrcName));
+  const GstElementPtr sink(gst_bin_get_by_name(GST_BIN(bin.get()), kBridgeAppSinkName));
+  ASSERT_NE(source, nullptr);
+  ASSERT_NE(sink, nullptr);
+  const GstObjectPtr<GstPad> pad(gst_element_get_static_pad(source.get(), "src"));
+  gst_pad_add_probe(pad.get(), GST_PAD_PROBE_TYPE_EVENT_UPSTREAM, &countForceKeyUnitEvent, &requests, nullptr);
+  const auto push = [&](std::uint32_t index, bool key) {
+    pushIndexedFrame(GST_APP_SRC(source.get()), index, key, index * std::chrono::milliseconds(33));
+  };
+
+  {
+    const ScopeExit unblock([&]() { release.set_value(); });
+    push(0U, true);
+    ASSERT_TRUE(test_support::waitUntil([&]() { return feedback_reads.load() == 1; }));
+    push(1U, false);
+    // The second callback must have returned while the first send was still blocked.
+    ASSERT_TRUE(test_support::waitUntil([&]() {
+      GstStructure * stats = gst_base_sink_get_stats(GST_BASE_SINK(sink.get()));
+      guint64 rendered = 0U;
+      gst_structure_get_uint64(stats, "rendered", &rendered);
+      gst_structure_free(stats);
+      return rendered == 2U;
+    }));
+  }
+  ASSERT_TRUE(test_support::waitUntil([&]() { return released.load(); }));
+  push(2U, false);
+  // A quiet camera may wait for this request before it sends anything else.
+  ASSERT_TRUE(test_support::waitUntil([&]() { return requests.received.load() > 0; }));
+  EXPECT_EQ(requests.without_all_headers.load(), 0);
+  EXPECT_EQ(feedback_reads.load(), 1);
+
+  push(3U, true);
+  ASSERT_TRUE(test_support::waitUntil([&]() { return feedback_reads.load() == 2; }));
+  push(4U, false);
+  EXPECT_TRUE(test_support::waitUntil([&]() { return feedback_reads.load() == 3; }));
+}
+
 // multifilesrc sends one buffer per file and ends at the first missing one; the stream then restarts it.
 void runPassthroughStreamOverAccessUnits(
   const char * file_extension, const char * caps, const std::vector<AccessUnit> & access_units)
