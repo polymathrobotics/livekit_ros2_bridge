@@ -193,10 +193,9 @@ TEST_F(GStreamerResourcesTest, ErrorAndStringWrappersAdoptAllocatedValues)
   GstElementPtr source(gst_pipeline_new("test_source"));
   ASSERT_NE(source.get(), nullptr);
 
-  GstMessage * message = gst_message_new_error(
-    GST_OBJECT(source.get()),
-    g_error_new_literal(g_quark_from_static_string("livekit_ros2_bridge.tests"), 7, "synthetic failure"),
-    g_strdup("debug details"));
+  const GErrorPtr original(
+    g_error_new_literal(g_quark_from_static_string("livekit_ros2_bridge.tests"), 7, "synthetic failure"));
+  GstMessage * message = gst_message_new_error(GST_OBJECT(source.get()), original.get(), "debug details");
   ASSERT_NE(message, nullptr);
 
   GError * raw_error = nullptr;
