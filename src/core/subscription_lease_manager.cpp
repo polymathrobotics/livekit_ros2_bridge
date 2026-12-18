@@ -378,7 +378,10 @@ void SubscriptionLeaseManager::reportHeartbeat(AcceptedHeartbeat & accepted)
         continue;
       }
       const auto it = subscriptions_.find(demand->key);
-      if (it != subscriptions_.end() && it->second.hasLiveSubscription()) {
+      if (
+        it != subscriptions_.end() && it->second.hasLiveSubscription() &&
+        it->second.leases.count(accepted.requester_identity) != 0U)
+      {
         report.statuses[i] = status(*it->second.subscription);
       }
     }
@@ -564,9 +567,8 @@ void SubscriptionLeaseManager::Target::applyInterval() const
   }
 }
 
-void SubscriptionLeaseManager::releaseTarget(const std::string & key)
+void SubscriptionLeaseManager::releaseTargetLocked(const std::string & key)
 {
-  std::lock_guard<std::mutex> lock(mutex_);
   auto & target = subscriptions_.at(key);
   target.busy = false;
   target.replace_subscription = false;
@@ -583,7 +585,8 @@ SubscriptionStatus SubscriptionLeaseManager::ensure(
   std::unique_lock<std::mutex> lock(mutex_);
   const auto ready = [&]() {
     const auto it = subscriptions_.find(demand.key);
-    return calls_.isClosed() || expiry <= expiryCutoff() || it == subscriptions_.end() || !it->second.busy;
+    return calls_.isClosed() || expiry <= expiryCutoff() || it == subscriptions_.end() || !it->second.busy ||
+           it->second.leases.count(requester_identity) == 0U;
   };
   if (heartbeat_lease_duration_ == Clock::duration::zero()) {
     state_changed_.wait(lock, ready);
@@ -594,11 +597,12 @@ SubscriptionStatus SubscriptionLeaseManager::ensure(
   if (calls_.isClosed()) {
     throw std::runtime_error(kShutdownError);
   }
-  if (expiry <= expiryCutoff()) {
+  const auto it = subscriptions_.find(demand.key);
+  if (it == subscriptions_.end() || it->second.leases.count(requester_identity) == 0U || expiry <= expiryCutoff()) {
     throw std::runtime_error(kLeaseExpiredReason);
   }
 
-  auto & target = subscriptions_.at(demand.key);
+  auto & target = it->second;
   if (target.hasLiveSubscription()) {
     const auto * publisher = std::get_if<DataPublisher>(&target.subscription->runtime);
     if (publisher == nullptr || (*publisher)->isPublished()) {
@@ -618,7 +622,13 @@ SubscriptionStatus SubscriptionLeaseManager::ensure(
   ScopeExit release([&]() {
     if (!installed) {
       pending.reset();
-      releaseTarget(demand.key);
+      std::lock_guard<std::mutex> guard(mutex_);
+      // Roll back only this admission. A newer heartbeat may have renewed it during setup.
+      const auto lease = target.leases.find(requester_identity);
+      if (lease != target.leases.end() && lease->second.expiry == expiry) {
+        target.leases.erase(lease);
+      }
+      releaseTargetLocked(demand.key);
     }
   });
 
@@ -746,7 +756,8 @@ void SubscriptionLeaseManager::pruneLeases()
     }
     ScopeExit release([&]() {
       subscription.reset();
-      releaseTarget(key);
+      std::lock_guard<std::mutex> lock(mutex_);
+      releaseTargetLocked(key);
     });
     LogEvent(kLogger, "subscription_pruned")
       .field("resource", subscription->name)
