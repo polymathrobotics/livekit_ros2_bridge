@@ -80,7 +80,7 @@ public:
     RoomConnection & connection,
     StreamSpec spec,
     const SubscriptionQosConfig * qos_config,
-    ForwardingLease lease = {});
+    ForwardingLease lease);
 
   // The seam for tests: a real source can't be driven without a room.
   using EncodedFeedbackReader =

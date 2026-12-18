@@ -1220,8 +1220,13 @@ TEST(SubscriptionLeaseManagerTest, PruneExpiredLeasesKeepsSubscriptionAndRecompu
   ConcurrentLeases leases(lease);
   const std::string topic = "/battery/prune_shared_interval";
   auto publisher = leases.advertise(topic);
-  auto alice =
-    leases.manager.acceptHeartbeat("alice", heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand(topic, 50)})));
+  const auto payload = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand(topic, 50)}));
+  // Establish delivery before measuring the overlap so discovery cannot consume Bob's lease.
+  ASSERT_TRUE(publishUntil(leases.executor, publisher, makeBatteryState(), [&]() {
+    leases.manager.handleHeartbeatPayload("alice", payload);
+    return !leases.state.pushed_data_track_frames.empty();
+  }));
+  auto alice = leases.manager.acceptHeartbeat("alice", payload);
   ASSERT_TRUE(alice);
   const auto expiry = alice->expiry;
   leases.manager.completeHeartbeat(std::move(*alice));
@@ -1238,8 +1243,10 @@ TEST(SubscriptionLeaseManagerTest, PruneExpiredLeasesKeepsSubscriptionAndRecompu
   leases.state.published_data_calls.clear();
   std::this_thread::sleep_until(expiry);
   // Bob's lease keeps the shared track forwarding past Alice's deadline, even before prune.
-  ASSERT_TRUE(publishUntil(
-    leases.executor, publisher, makeBatteryState(), [&]() { return !leases.state.pushed_data_track_frames.empty(); }));
+  const auto frame_count = leases.state.pushed_data_track_frames.size();
+  ASSERT_TRUE(publishUntil(leases.executor, publisher, makeBatteryState(), [&]() {
+    return leases.state.pushed_data_track_frames.size() > frame_count;
+  }));
   leases.manager.pruneExpiredLeases();
   leases.manager.completeHeartbeat(std::move(*renewal));
 
@@ -2461,6 +2468,73 @@ TEST_F(SubscriptionLeaseManagerEchoOnceTest, DispatchOnVideoTopicReturnsNoneAndN
   EXPECT_TRUE(state_->sent_byte_streams.empty());
 
   (void)publisher;
+}
+
+TEST_F(SubscriptionLeaseManagerEchoOnceTest, TimelyRenewalKeepsSampleReceivedWhileResolvingTopic)
+{
+  class InterleavedTopics final : public rclcpp::node_interfaces::NodeTopics
+  {
+  public:
+    using NodeTopics::NodeTopics;
+    std::function<void()> on_resolve;
+
+    std::string resolve_topic_name(const std::string & name, bool only_expand) const override
+    {
+      if (on_resolve) {
+        on_resolve();
+      }
+      return NodeTopics::resolve_topic_name(name, only_expand);
+    }
+  };
+
+  const std::string topic = "/battery/renewal";
+  auto publisher = node_->create_publisher<sensor_msgs::msg::BatteryState>(topic, rclcpp::QoS(1).transient_local());
+  ASSERT_TRUE(waitForTopic<sensor_msgs::msg::BatteryState>(executor_, node_, topic));
+  auto topics = std::make_shared<InterleavedTopics>(
+    node_->get_node_base_interface().get(), node_->get_node_timers_interface().get());
+  constexpr auto lease = std::chrono::milliseconds(500);
+  SubscriptionLeaseManager manager(
+    node_->get_node_parameters_interface(),
+    topics,
+    node_->get_node_graph_interface(),
+    *fake_room_connection_,
+    makeSubscribePolicy({"*"}),
+    nullptr,
+    nullptr,
+    nullptr,
+    lease);
+  const auto payload = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand(topic)}));
+  auto sample = makeBatteryState();
+  ASSERT_TRUE(publishUntil(executor_, publisher, sample, [&]() {
+    manager.handleHeartbeatPayload("alice", payload);
+    return !state_->pushed_data_track_frames.empty();
+  }));
+
+  const auto first = manager.acceptHeartbeat("alice", payload);
+  ASSERT_TRUE(first);
+  const auto count = state_->pushed_data_track_frames.size();
+  sample.voltage += 1.0F;
+  // Receipt fixes the renewal time before name resolution updates the publisher's deadline.
+  topics->on_resolve = [&]() {
+    std::this_thread::sleep_until(first->expiry);
+    EXPECT_FALSE(publishUntil(
+      executor_,
+      publisher,
+      sample,
+      [&]() { return state_->pushed_data_track_frames.size() > count; },
+      std::chrono::milliseconds(80)));
+  };
+  std::this_thread::sleep_until(first->expiry - lease / 2);
+  auto renewal = manager.acceptHeartbeat("alice", payload);
+  topics->on_resolve = {};
+  ASSERT_TRUE(renewal);
+  ASSERT_LT(renewal->expiry - lease, first->expiry);
+  manager.completeHeartbeat(std::move(*renewal));
+
+  ASSERT_EQ(manager.dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "alice"), EchoOnceResult::Sent);
+  ASSERT_EQ(state_->sent_byte_streams.size(), 1U);
+  const auto echoed = deserializeMessage<sensor_msgs::msg::BatteryState>(state_->sent_byte_streams.front().payload);
+  EXPECT_FLOAT_EQ(echoed.voltage, sample.voltage);
 }
 
 TEST_F(SubscriptionLeaseManagerEchoOnceTest, DispatchStopsAtLeaseExpiryEvenBeforeTeardown)
