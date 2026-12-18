@@ -34,6 +34,7 @@
 #include "rclcpp/create_timer.hpp"
 #include "ros_interfaces/topic_creation.hpp"
 #include "utils/log_event.hpp"
+#include "utils/try_start_task.hpp"
 
 namespace livekit_ros2_bridge
 {
@@ -301,15 +302,13 @@ void Runtime::onUserPacketReceived(const livekit::UserDataPacketEvent & event)
 void Runtime::startHeartbeat(SubscriptionLeaseManager::AcceptedHeartbeat heartbeat)
 {
   std::lock_guard<std::mutex> lock(heartbeat_tasks_mutex_);
-  for (auto & task : heartbeat_tasks_) {
-    if (!task.valid() || task.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-      task = std::async(std::launch::async, [this, heartbeat = std::move(heartbeat)]() mutable {
-        runGuardedCallback(packet_handler_failed_throttle_, "livekit_packet_handler_failed", [this, &heartbeat]() {
-          subscription_lease_manager_.completeHeartbeat(std::move(heartbeat));
-        });
-      });
-      return;
-    }
+  const bool started = tryStartTask(heartbeat_tasks_, [this, heartbeat = std::move(heartbeat)]() mutable {
+    runGuardedCallback(packet_handler_failed_throttle_, "livekit_packet_handler_failed", [this, &heartbeat]() {
+      subscription_lease_manager_.completeHeartbeat(std::move(heartbeat));
+    });
+  });
+  if (started) {
+    return;
   }
   if (const auto count = packet_handler_failed_throttle_.record()) {
     LogEvent(logger_, "livekit_packet_handler_failed")

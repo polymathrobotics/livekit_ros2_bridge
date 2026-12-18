@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <future>
@@ -27,6 +28,7 @@
 #include "livekit/room_delegate.h"
 #include "protocol/constants.hpp"
 #include "support/detached_task.hpp"
+#include "utils/try_start_task.hpp"
 
 namespace livekit_ros2_bridge
 {
@@ -149,7 +151,22 @@ TEST(RoomConnectionRpcTest, FailedRegistrationLeavesTheBridgeDisconnected)
   connection->stop();
 }
 
-// The detached-thread body of sendByteStream (construct/write/close against the LiveKit SDK) needs a
+TEST(InFlightTaskTest, RejectsExcessWorkAndReusesACompletedSlot)
+{
+  std::array<std::future<void>, 1> tasks;
+  std::promise<void> release;
+  ASSERT_TRUE(tryStartTask(tasks, [resume = release.get_future()]() { resume.wait(); }));
+  EXPECT_FALSE(tryStartTask(tasks, []() { ADD_FAILURE() << "Excess work was queued"; }));
+
+  release.set_value();
+  ASSERT_EQ(tasks.front().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  std::promise<void> sent;
+  ASSERT_TRUE(tryStartTask(tasks, [&]() { sent.set_value(); }));
+  tasks = {};
+  EXPECT_EQ(sent.get_future().wait_for(std::chrono::seconds::zero()), std::future_status::ready);
+}
+
+// The asynchronous body of sendByteStream (construct/write/close against the LiveKit SDK) needs a
 // live room and is exercised by integration, like the rest of SdkRoomConnection. These tests cover
 // the synchronous guards that run before any thread is spawned, on a connection that was never
 // started: payload validation and the local-participant precondition. The latter is the exact

@@ -173,11 +173,9 @@ public:
   // `topic` is the fixed stream topic (e.g. lkros.echo.once); `name` is the per-delivery label the
   // recipient reads to route the stream (e.g. the requested ROS topic). `payload` is a shared,
   // immutable buffer (typically aliased from the publisher's cached last message), so dispatch never
-  // copies the bytes. Non-blocking: the actual SDK write runs on a detached thread, so a slow/hung
-  // client never blocks the caller. See the implementation for the threading rationale.
-  // Each call spawns one detached sender; sends are not rate-limited, so callers are responsible for
-  // any throttling. Throws synchronously if the payload is null or the local participant is
-  // unavailable; a transfer failure after handoff is logged by the sender, not thrown.
+  // copies the bytes. Dispatch starts a send immediately or throws if the payload is null,
+  // the participant is unavailable, or all sends are busy. The sender logs transfer failures.
+  // stop() waits for accepted sends before shutting down the SDK.
   virtual void sendByteStream(
     const std::string & topic,
     const std::string & name,
