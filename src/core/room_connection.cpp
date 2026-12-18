@@ -191,6 +191,7 @@ public:
     if (shutdown_sdk) {
       livekit::shutdown();
     }
+    detached_room_.reset();
     lock.lock();
     stopping_ = false;
     stopped_.notify_all();
@@ -718,7 +719,7 @@ private:
 
     const auto register_method = connect_room_(*room, *this, config);
     if (!register_method || !activateRoom(room, register_method)) {
-      abandonRoom(*room);
+      detachRoom(std::move(room));
       return false;
     }
 
@@ -785,18 +786,6 @@ private:
     };
   }
 
-  // Detaches a room that never became room_. It was never activated, so the bridge is still
-  // Disconnected and its late events can no longer report anything.
-  void abandonRoom(livekit::Room & room)
-  {
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      event_room_ = nullptr;
-      sdk_state_ = livekit::ConnectionState::Disconnected;
-    }
-    room.setDelegate(nullptr);
-  }
-
   bool activateRoom(const std::shared_ptr<livekit::Room> & room, const RegisterRpcMethod & register_method)
   {
     // Destroy the snapshot after unlocking, even if shutdown removed the saved handlers.
@@ -821,13 +810,13 @@ private:
     return true;
   }
 
-  void detachRoom()
+  // Called by the connection task with a room that failed activation, or by stop() after joining it.
+  void detachRoom(std::shared_ptr<livekit::Room> room = {})
   {
-    std::shared_ptr<livekit::Room> detached_room;
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      detached_room = std::move(room_);
-      if (detached_room != nullptr) {
+      if (room_ != nullptr) {
+        room = std::move(room_);
         ++room_generation_;
       }
       // Old-room tracks must not unpublish from the replacement room.
@@ -837,9 +826,12 @@ private:
       state_ = livekit::ConnectionState::Disconnected;
     }
 
-    if (detached_room != nullptr) {
-      detached_room->setDelegate(nullptr);
-      detached_room.reset();
+    if (room != nullptr) {
+      room->setDelegate(nullptr);
+      // If end-of-stream cleanup already claimed the room, disconnect() is a no-op even while
+      // the SDK listener is still using it. Keep the room until SDK shutdown drains listeners.
+      (void)room->disconnect();
+      detached_room_ = std::move(room);
     }
   }
 
@@ -1118,6 +1110,7 @@ private:
 
   // Set only after all startup RPCs have registered successfully.
   std::shared_ptr<livekit::Room> room_;
+  std::shared_ptr<livekit::Room> detached_room_;
   LiveKitConfig config_;
   RoomEventCallbacks callbacks_;
 
