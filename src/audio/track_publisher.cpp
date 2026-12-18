@@ -14,6 +14,7 @@
 
 #include "audio/track_publisher.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -90,7 +91,7 @@ PipelineCallbacks TrackPublisher::makePipelineCallbacks(
   };
   callbacks.on_frame = [this, failed = callbacks.on_capture_failed](const livekit::AudioFrame & frame) {
     if (!lease_.expired()) {
-      sender_.trySend([this, frame](CallbackGate &) { capture(frame); }, failed);
+      sender_.trySend([this, frame](CallbackGate & run) { capture(frame, run); }, failed);
     }
   };
   callbacks.on_unpack_failed = [this](const std::string & error) { onSampleUnpackFailed(error); };
@@ -99,10 +100,11 @@ PipelineCallbacks TrackPublisher::makePipelineCallbacks(
   return callbacks;
 }
 
-void TrackPublisher::capture(const livekit::AudioFrame & frame)
+void TrackPublisher::capture(const livekit::AudioFrame & frame, const CallbackGate & run)
 {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (closed_) {
+  const auto stopped = [&]() { return closed_ || lease_.expired() || run.isClosed(); };
+  if (stopped()) {
     return;
   }
 
@@ -120,14 +122,14 @@ void TrackPublisher::capture(const livekit::AudioFrame & frame)
     // risk is an SDK republish failure, which surfaces as a silent track gap
     // rather than being handled here.
     const auto now = std::chrono::steady_clock::now();
-    if (now < next_publish_attempt_ || lease_.expired()) {
+    if (now < next_publish_attempt_) {
       return;
     }
 
     try {
       auto source =
         std::make_shared<livekit::AudioSource>(frame.sampleRate(), frame.numChannels(), kAudioSourceQueueSizeMs);
-      if (closed_ || lease_.expired()) {
+      if (stopped()) {
         return;
       }
       auto track = connection_.publishAudioTrack(spec_.track_name, source, spec_.publish_options);
@@ -141,14 +143,26 @@ void TrackPublisher::capture(const livekit::AudioFrame & frame)
     }
   }
 
-  // Publishing can block past the deadline.
-  if (closed_ || lease_.expired()) {
-    return;
-  }
   try {
-    // The SDK's default 20 ms timeout can return with capture still pending.
-    // Keep the sender busy until LiveKit signals completion.
-    source_->captureFrame(frame, 0);
+    // The SDK drains large buffers one queue at a time. Submit those slices separately
+    // so expiry or shutdown can interrupt a long sample. A timeout can leave a send pending.
+    const int samples_per_10ms = std::max(1, frame.sampleRate() / 100);
+    const int slice_size = samples_per_10ms * (kAudioSourceQueueSizeMs / 10);
+    for (int offset = 0; offset < frame.samplesPerChannel();) {
+      if (stopped()) {
+        return;
+      }
+      const int count = std::min(slice_size, frame.samplesPerChannel() - offset);
+      if (count == frame.samplesPerChannel()) {
+        source_->captureFrame(frame, 0);
+      } else {
+        const auto channels = static_cast<std::ptrdiff_t>(frame.numChannels());
+        const auto first = frame.data().begin() + offset * channels;
+        const auto last = first + count * channels;
+        source_->captureFrame({{first, last}, frame.sampleRate(), frame.numChannels(), count}, 0);
+      }
+      offset += count;
+    }
   } catch (const std::exception & exc) {
     logTransientFailure("audio_stream_capture_failed_drop", exc.what());
     return;
