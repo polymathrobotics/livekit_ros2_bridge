@@ -15,6 +15,7 @@
 #include "core/connection_watchdog.hpp"
 
 #include <cstdlib>
+#include <future>
 #include <utility>
 
 #include "utils/log_event.hpp"
@@ -189,7 +190,17 @@ void ConnectionWatchdog::run()
   }
   if (!stop_requested_ && !wake_.wait_for(lock, kShutdownTimeout, [this]() { return stop_requested_; })) {
     lock.unlock();
-    LogEvent(logger_, "connection_watchdog_shutdown").field("shutdown_reason", "shutdown_timeout").error();
+    // A stalled log sink must not delay exit indefinitely. Keep the future alive
+    // through _Exit because destroying it would join the logging thread.
+    std::future<void> log;
+    try {
+      log = std::async(std::launch::async, [this]() {
+        LogEvent(logger_, "connection_watchdog_shutdown").field("shutdown_reason", "shutdown_timeout").error();
+      });
+      (void)log.wait_for(kExitDelay);
+    } catch (...) {
+      // Exit even if the logging thread could not start.
+    }
     std::_Exit(EXIT_FAILURE);
   }
 }

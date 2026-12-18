@@ -12,15 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <unistd.h>
+
 #include <chrono>
 #include <cstdlib>
+#include <memory>
 #include <mutex>
 #include <thread>
 
 #include "core/runtime_config.hpp"
 #include "gtest/gtest.h"
 #include "livekit/room_event_types.h"
+#include "rclcpp/context.hpp"
 #include "rclcpp/logger.hpp"
+#include "rcutils/logging.h"
 #include "support/scoped_log_capture.hpp"
 
 #define private public
@@ -66,6 +71,26 @@ TEST(ConnectionWatchdogTest, ExitsWhenReconnectOutageOutlivesBlockedCaller)
     },
     ::testing::ExitedWithCode(EXIT_FAILURE),
     ".*");
+}
+
+TEST(ConnectionWatchdogTest, ExitsWhenShutdownLoggingBlocks)
+{
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+
+  EXPECT_EXIT(
+    {
+      ::alarm(7);
+      ConnectionWatchdog watchdog(makeWatchdogConfig(), rclcpp::get_logger("test_connection_watchdog"));
+      rcutils_logging_set_output_handler([](auto... args) {
+        rcutils_logging_console_output_handler(args...);
+        ::pause();
+      });
+      watchdog.beginShutdown(std::make_shared<rclcpp::Context>());
+      ::pause();
+      std::_Exit(kWatchdogScenarioTimedOutWithoutExit);
+    },
+    ::testing::ExitedWithCode(EXIT_FAILURE),
+    "shutdown_reason=shutdown_timeout");
 }
 
 TEST(ConnectionWatchdogTest, IgnoresLateReconnectAfterStop)
