@@ -793,9 +793,12 @@ private:
     // writes the SDK method table, and stop() joins it before tearing down the room.
     handlers = rpc_handlers_;
     for (const auto & [method, handler] : handlers) {
+      registering_thread_ = std::this_thread::get_id();
       lock.unlock();
       const bool registered = registerRpcWithSdk(register_method, method, handler);
       lock.lock();
+      registering_thread_ = {};
+      registration_done_.notify_all();
       if (!registered || cancel_connect_) {
         return false;
       }
@@ -1044,8 +1047,19 @@ private:
 
   void onDisconnected(livekit::Room & room, const livekit::DisconnectedEvent & event) override
   {
+    // LiveKit 1.13.2 delivers Disconnected before EOS. Detach before EOS can snapshot the
+    // delegate: EOS removes its own listener before invoking that snapshot.
+    room.setDelegate(nullptr);
     LogEvent(kLogger, "room_disconnected").fieldEnum("disconnect_reason", event.reason).warn();
     updateSdkState(room, livekit::ConnectionState::Disconnected);
+
+    // EOS clears the participant's method table. Cancel activation first, then let the
+    // current registration finish. A synchronous disconnect on the registering thread
+    // is already sequenced with that call and must never wait for itself.
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (registering_thread_ != std::this_thread::get_id()) {
+      registration_done_.wait(lock, [this]() { return registering_thread_ == std::thread::id{}; });
+    }
   }
 
   void onReconnecting(livekit::Room & room, const livekit::ReconnectingEvent &) override
@@ -1111,6 +1125,8 @@ private:
   RoomEventCallbacks callbacks_;
 
   std::unordered_map<std::string, livekit::LocalParticipant::RpcHandler> rpc_handlers_;
+  std::thread::id registering_thread_;
+  std::condition_variable registration_done_;
   // Guards video unpublish against tracks published by an older room.
   std::unordered_map<const livekit::LocalVideoTrack *, std::uint64_t> track_room_generations_;
   // Guards audio unpublish against tracks published by an older room.
