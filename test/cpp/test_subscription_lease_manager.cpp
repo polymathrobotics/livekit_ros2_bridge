@@ -942,6 +942,38 @@ TEST(SubscriptionLeaseManagerTest, StalledSenderAllowsOneWaiterAndStillProcesses
   expectStatusEntry(next, "topic", "/other", "active");
 }
 
+TEST(SubscriptionLeaseManagerTest, SkippedRecoveryCorrectsInFlightErrorEvenWhenWaiterRequestsAnotherTopic)
+{
+  auto leases = std::make_shared<ConcurrentLeases>();
+  leases->advertise("/other");
+  std::promise<void> release;
+  auto entered = blockFirstStatus(leases->state, release);
+  const auto request = heartbeatTask(leases, "alice", {makeTopicDemand("/late")}, "tab");
+  DetachedTask missing(request);
+  ASSERT_EQ(entered.wait_for(kConcurrencyTimeout), std::future_status::ready);
+
+  // One /other reply must wait for the blocked error. The next one gets skipped.
+  const auto other = heartbeatTask(leases, "alice", {makeTopicDemand("/other")}, "tab");
+  DetachedTask first(other);
+  DetachedTask second(other);
+  ASSERT_TRUE(waitUntil([&]() { return first.ready() || second.ready(); }, kConcurrencyTimeout));
+  ASSERT_NE(first.ready(), second.ready());
+  leases->advertise("/late");
+  ASSERT_TRUE(test_support::finishesWithin(kConcurrencyTimeout, request));
+
+  release.set_value();
+  for (const auto * task : {&missing, &first, &second}) {
+    ASSERT_TRUE(task->waitFor(kConcurrencyTimeout));
+    task->get();
+  }
+  const auto & calls = leases->state.published_data_calls;
+  ASSERT_EQ(calls.size(), 3U);
+  const auto entry = [&](size_t i) { return extractStatusEntry(nlohmann::json::parse(calls[i].payload)); };
+  expectStatusEntry(entry(0), "topic", "/late", "error");
+  expectStatusEntry(entry(1), "topic", "/late", "active");
+  expectStatusEntry(entry(2), "topic", "/other", "active");
+}
+
 TEST(SubscriptionLeaseManagerTest, DelayedReportReflectsNewIntervalAndRecoveredTopic)
 {
   auto leases = std::make_shared<ConcurrentLeases>();

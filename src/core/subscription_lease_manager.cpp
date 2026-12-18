@@ -390,6 +390,7 @@ void SubscriptionLeaseManager::reportHeartbeat(AcceptedHeartbeat & accepted)
   }
   auto & sender = status_senders_[recipient];
   if (sender.workers == 2U) {
+    sender.skipped = true;
     lock.unlock();
     if (const auto count = status_skipped_throttle_.record()) {
       LogEvent(kLogger, "subscription_status_skipped")
@@ -404,27 +405,35 @@ void SubscriptionLeaseManager::reportHeartbeat(AcceptedHeartbeat & accepted)
   ++sender.workers;
   lock.unlock();
   ScopeExit release([&]() {
-    std::lock_guard<std::mutex> guard(mutex_);
+    if (!lock.owns_lock()) {
+      lock.lock();
+    }
     if (--sender.workers == 0U) {
       status_senders_.erase(recipient);
     }
   });
 
-  // Serialize the final refresh and SDK call for this recipient only.
   std::lock_guard<std::mutex> send(sender.mutex);
-  {
-    std::lock_guard<std::mutex> guard(mutex_);
-    if (calls_.isClosed() || accepted.expiry <= expiryCutoff()) {
-      return;
-    }
-    refreshStatusReport(accepted.requester_identity, report);
+  lock.lock();
+  if (calls_.isClosed() || accepted.expiry <= expiryCutoff()) {
+    return;
   }
-  publishStatusReport(accepted.requester_identity, report);
+  refreshStatusReport(accepted.requester_identity, report);
+  do {
+    sender.skipped = false;
+    lock.unlock();
+    publishStatusReport(accepted.requester_identity, report);
+    lock.lock();
+    // A skipped heartbeat may have fixed an error while the SDK was sending it.
+    // Each correction turns at least one error into an active entry, so this is bounded.
+  } while (sender.skipped && !calls_.isClosed() && accepted.expiry > expiryCutoff() &&
+           refreshStatusReport(accepted.requester_identity, report));
 }
 
-void SubscriptionLeaseManager::refreshStatusReport(
+bool SubscriptionLeaseManager::refreshStatusReport(
   const std::string & requester_identity, SubscriptionStatusReport & report) const
 {
+  bool recovered = false;
   for (auto & entry : report.statuses) {
     std::string key;
     if (const auto * active = std::get_if<SubscriptionStatus>(&entry)) {
@@ -446,10 +455,12 @@ void SubscriptionLeaseManager::refreshStatusReport(
     if (it != subscriptions_.end() && it->second.hasLiveSubscription()) {
       const auto lease = it->second.leases.find(requester_identity);
       if (lease != it->second.leases.end() && lease->second.expiry >= report.lease_expiry) {
+        recovered |= std::holds_alternative<SubscriptionErrorStatus>(entry);
         entry = status(*it->second.subscription);
       }
     }
   }
+  return recovered;
 }
 
 void SubscriptionLeaseManager::appendUnsupportedStatus(
