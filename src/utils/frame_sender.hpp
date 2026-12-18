@@ -19,7 +19,6 @@
 #include <functional>
 #include <future>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <utility>
 
@@ -35,10 +34,11 @@ namespace livekit_ros2_bridge::utils
 class FrameSender final
 {
 public:
+  // Each publisher has one appsink. Its sample callbacks serialize trySend()
+  // calls, and the pipeline drains them before calling endRun().
   template <typename Send>
   bool trySend(Send && send, const std::function<void(const std::string &)> & on_failed)
   {
-    const std::lock_guard<std::mutex> lock(mutex_);
     if (result_.valid() && result_.wait_for(std::chrono::seconds::zero()) != std::future_status::ready) {
       return false;
     }
@@ -89,7 +89,6 @@ public:
   }
 
 private:
-  std::mutex mutex_;
   std::shared_ptr<CallbackGate> notifications_;
   std::packaged_task<void()> task_;
   std::future<void> result_;
