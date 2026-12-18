@@ -194,8 +194,10 @@ PipelineCallbacks TrackPublisher::makePipelineCallbacks(
 {
   PipelineCallbacks callbacks;
   callbacks.is_shutdown = std::move(is_shutdown);
-  callbacks.on_frame = [this](const livekit::VideoFrame & frame, std::int64_t timestamp_us) {
-    capture(frame, timestamp_us);
+  callbacks.on_frame = [this](livekit::VideoFrame frame, std::int64_t timestamp_us) {
+    if (!lease_.expired()) {
+      sender_.trySend([this, frame = std::move(frame), timestamp_us]() { capture(frame, timestamp_us); });
+    }
   };
   callbacks.on_unpack_failed = [this](const std::string & error) { onSampleUnpackFailed(error); };
   callbacks.on_capture_failed = [this](const std::string & error) { onCaptureFailed(error); };
@@ -214,8 +216,24 @@ PipelineCallbacks TrackPublisher::makeEncodedPipelineCallbacks(
   callbacks.on_unpack_failed = [this](const std::string & error) { onSampleUnpackFailed(error); };
   callbacks.on_capture_failed = [this](const std::string & error) { onCaptureFailed(error); };
   callbacks.on_failed = std::move(on_failed);
-  callbacks.on_encoded_frame = [this, request_key_frame](EncodedVideoFrame encoded, bool discontinuous) {
-    (void)captureEncoded(std::move(encoded), request_key_frame, discontinuous);
+  callbacks.on_encoded_frame = [this, request_key_frame, dropped = false](
+                                 EncodedVideoFrame encoded, bool discontinuous) mutable {
+    if (lease_.expired()) {
+      dropped = true;
+      return;
+    }
+    // Only this callback can safely use the pipeline's borrowed pad. The sender
+    // leaves the request here for the next sample, even across a restart.
+    if (request_key_frame_.exchange(false)) {
+      request_key_frame();
+    }
+    // Appsink serializes its samples. Carry a lost frame forward as a gap so
+    // later delta frames cannot follow it, even when GStreamer saw no loss.
+    const auto generation = pipeline_generation_.load();
+    dropped =
+      !sender_.trySend([this, encoded = std::move(encoded), gap = discontinuous || dropped, generation]() mutable {
+        (void)captureEncoded(std::move(encoded), [this]() { request_key_frame_ = true; }, gap, generation);
+      });
   };
   callbacks.on_caps_mismatch = std::move(on_caps_mismatch);
   return callbacks;
@@ -239,8 +257,11 @@ void TrackPublisher::capture(const livekit::VideoFrame & frame, std::int64_t tim
     tryUnpublish(connection_, track_);
     track_.reset();
     source_.reset();
+    if (closed_ || lease_.expired()) {
+      return;
+    }
     auto source = std::make_shared<livekit::VideoSource>(width, height);
-    if (lease_.expired()) {
+    if (closed_ || lease_.expired()) {
       return;
     }
     auto track =
@@ -260,7 +281,7 @@ void TrackPublisher::capture(const livekit::VideoFrame & frame, std::int64_t tim
   }
 
   // Unpublishing on resize and publishing the new track can both block past the deadline.
-  if (lease_.expired()) {
+  if (closed_ || lease_.expired()) {
     return;
   }
   source_->captureFrame(frame, captureOptions(timestamp_us));
@@ -279,12 +300,25 @@ void TrackPublisher::capture(const livekit::VideoFrame & frame, std::int64_t tim
 bool TrackPublisher::captureEncoded(
   EncodedVideoFrame encoded, const std::function<void()> & request_key_frame, bool discontinuous)
 {
+  return captureEncoded(std::move(encoded), request_key_frame, discontinuous, pipeline_generation_.load());
+}
+
+bool TrackPublisher::captureEncoded(
+  EncodedVideoFrame encoded,
+  const std::function<void()> & request_key_frame,
+  bool discontinuous,
+  std::uint64_t generation)
+{
   bool sent = false;
   bool key_frame_needed = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (closed_) {
+    if (closed_ || generation != pipeline_generation_) {
       return false;
+    }
+    if (capture_generation_ != generation) {
+      capture_generation_ = generation;
+      awaitKeyFrameLocked();
     }
     if (lease_.expired()) {
       // A dropped frame breaks the delta chain even if the lease is renewed before teardown.
@@ -350,7 +384,7 @@ bool TrackPublisher::captureEncodedLocked(EncodedVideoFrame encoded, bool discon
       .fieldQuoted("hint", missingParameterSetsHint(encoded.codec))
       .warn();
   }
-  if (lease_.expired()) {
+  if (closed_ || lease_.expired() || capture_generation_ != pipeline_generation_) {
     awaitKeyFrameLocked();
     return false;
   }
@@ -521,12 +555,7 @@ bool TrackPublisher::sendEncodedFrameLocked(livekit::EncodedVideoSource::Frame &
 
 void TrackPublisher::awaitKeyFrame()
 {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (closed_) {
-    return;
-  }
-
-  awaitKeyFrameLocked();
+  ++pipeline_generation_;
 }
 
 void TrackPublisher::logDiscontinuityLocked()
@@ -589,7 +618,7 @@ bool TrackPublisher::publishEncodedSourceLocked(livekit::VideoCodec codec, std::
   // LiveKit rejects every frame when the source's codec and the track's differ.
   livekit::TrackPublishOptions options = publishOptionsWithFrameMetadata(spec_.publish_options);
   options.video_codec = codec;
-  if (lease_.expired()) {
+  if (closed_ || lease_.expired() || capture_generation_ != pipeline_generation_) {
     return false;
   }
   auto track = connection_.publishVideoTrack(spec_.track_name, source, options);
@@ -601,43 +630,19 @@ bool TrackPublisher::publishEncodedSourceLocked(livekit::VideoCodec codec, std::
 
 void TrackPublisher::close()
 {
-  // Stop streams outside mutex_; their callbacks can re-enter this publisher.
-  std::shared_ptr<RosStream> ros_stream;
-  std::unique_ptr<GStreamerStream> gstreamer_stream;
-  std::shared_ptr<livekit::VideoSource> source;
-  std::shared_ptr<livekit::EncodedVideoSource> encoded_source;
-  std::shared_ptr<livekit::LocalVideoTrack> track;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (closed_) {
-      return;
-    }
-
-    published_once_ = false;
-    captured_frame_logged_ = false;
-    closed_ = true;
-    ros_stream = std::move(ros_stream_);
-    gstreamer_stream = std::move(gstreamer_stream_);
-    source = std::move(source_);
-    encoded_source = std::move(encoded_source_);
-    track = std::move(track_);
+  closed_ = true;
+  if (ros_stream_ != nullptr) {
+    ros_stream_->close();
   }
-
-  if (ros_stream != nullptr) {
-    ros_stream->close();
+  if (gstreamer_stream_ != nullptr) {
+    gstreamer_stream_->close();
   }
-  if (gstreamer_stream != nullptr) {
-    gstreamer_stream->close();
-  }
-  tryUnpublish(connection_, track);
-  track.reset();
-  source.reset();
-  encoded_source.reset();
+  sender_.close();
+  tryUnpublish(connection_, track_);
 }
 
 void TrackPublisher::onSampleUnpackFailed(const std::string & error)
 {
-  std::lock_guard<std::mutex> lock(mutex_);
   if (closed_) {
     return;
   }
@@ -650,7 +655,6 @@ void TrackPublisher::onSampleUnpackFailed(const std::string & error)
 
 void TrackPublisher::onCaptureFailed(const std::string & error)
 {
-  std::lock_guard<std::mutex> lock(mutex_);
   if (closed_) {
     return;
   }
@@ -663,7 +667,6 @@ void TrackPublisher::onCaptureFailed(const std::string & error)
 
 void TrackPublisher::onRestartFailed(const std::string & error)
 {
-  std::lock_guard<std::mutex> lock(mutex_);
   if (closed_) {
     return;
   }
@@ -682,7 +685,6 @@ void TrackPublisher::onRestartFailed(const std::string & error)
 
 void TrackPublisher::onAppsrcPushFailed(const std::string & error)
 {
-  std::lock_guard<std::mutex> lock(mutex_);
   if (closed_) {
     return;
   }

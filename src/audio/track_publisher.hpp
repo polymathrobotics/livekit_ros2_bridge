@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -27,6 +28,7 @@
 #include "livekit/audio_frame.h"
 #include "livekit/audio_source.h"
 #include "utils/event_throttle.hpp"
+#include "utils/frame_sender.hpp"
 
 namespace livekit_ros2_bridge::audio
 {
@@ -77,7 +79,7 @@ private:
   PipelineCallbacks makePipelineCallbacks(
     std::function<bool()> is_shutdown, std::function<void(const std::string & reason)> on_failed);
 
-  // Logs a transient LiveKit failure at most once per interval. Caller holds mutex_.
+  // Logs a transient LiveKit failure at most once per interval.
   void logTransientFailure(const char * event_name, const std::string & error);
 
   void close();
@@ -88,9 +90,10 @@ private:
   StreamSpec spec_;
   ForwardingLease lease_;
 
-  // Guards stream handles, publication state, and late callbacks racing with close().
-  mutable std::mutex mutex_;
-  bool closed_ = false;
+  // Serializes captures. Pipeline callbacks and close() never wait for this lock.
+  std::mutex mutex_;
+  utils::FrameSender sender_;
+  std::atomic<bool> closed_{false};
   bool captured_frame_logged_ = false;
   // Backoff before the next (re)publish attempt after a LiveKit publish failure. Keeps a
   // dead room from turning a healthy pipeline into a per-frame publish storm.
