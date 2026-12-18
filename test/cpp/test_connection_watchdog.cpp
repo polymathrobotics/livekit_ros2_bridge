@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <memory>
 #include <mutex>
@@ -65,8 +66,8 @@ TEST(ConnectionWatchdogTest, ExitsWhenReconnectOutageOutlivesBlockedCaller)
     {
       ConnectionWatchdog watchdog(makeWatchdogConfig(), rclcpp::get_logger("test_connection_watchdog"));
       watchdog.onStateChanged(livekit::ConnectionState::Connected);
-      rcutils_logging_set_output_handler([](auto location, int severity, auto... args) {
-        rcutils_logging_console_output_handler(location, severity, args...);
+      rcutils_logging_set_output_handler([](auto, int severity, auto, auto, auto format, auto args) {
+        ::vdprintf(STDERR_FILENO, format, *args);
         if (severity == RCUTILS_LOG_SEVERITY_ERROR) {
           ::pause();
         }
@@ -90,11 +91,11 @@ TEST(ConnectionWatchdogTest, ExitsWhenShutdownLoggingBlocks)
       ConnectionWatchdog watchdog(makeWatchdogConfig(), rclcpp::get_logger("test_connection_watchdog"));
       const auto context = std::make_shared<rclcpp::Context>();
       static const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-      rcutils_logging_set_output_handler([](auto... args) {
+      rcutils_logging_set_output_handler([](auto, auto, auto, auto, auto format, auto args) {
         if (std::chrono::steady_clock::now() < deadline) {
           std::_Exit(kPrematureShutdownExitCode);
         }
-        rcutils_logging_console_output_handler(args...);
+        ::vdprintf(STDERR_FILENO, format, *args);
         ::pause();
       });
       watchdog.beginShutdown(context);

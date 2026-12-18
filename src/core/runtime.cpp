@@ -189,6 +189,8 @@ void Runtime::shutdown()
   // this Runtime.
   audio_output_manager_.reset();
   room_connection_->stop();
+  // Final publisher release can wait on another context's ROS lifecycle operation.
+  diagnostics_publisher_.reset();
   watchdog_.stop();
 }
 
