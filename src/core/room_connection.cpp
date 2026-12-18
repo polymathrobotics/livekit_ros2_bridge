@@ -14,11 +14,13 @@
 
 #include "core/room_connection.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -152,11 +154,10 @@ public:
       return;
     }
 
-    config_ = std::move(config);
     callbacks_ = std::move(callbacks);
     stop_requested_ = false;
     state_ = livekit::ConnectionState::Disconnected;
-    connect_task_ = std::thread([this]() { run(); });
+    connect_task_ = std::thread([this, config = std::move(config)]() { connect(config); });
   }
 
   void stop() override
@@ -173,17 +174,8 @@ public:
 
     detachRoom();
 
-    bool shutdown_sdk = false;
-    {
-      std::lock_guard<std::mutex> clear_lock(mutex_);
-      callbacks_ = RoomEventCallbacks{};
-      state_ = livekit::ConnectionState::Disconnected;
-      shutdown_sdk = sdk_initialized_;
-      sdk_initialized_ = false;
-    }
-    if (shutdown_sdk) {
-      livekit::shutdown();
-    }
+    std::lock_guard<std::mutex> clear_lock(mutex_);
+    callbacks_ = RoomEventCallbacks{};
   }
 
   bool registerRpc(const std::string & method, livekit::LocalParticipant::RpcHandler handler) override
@@ -504,14 +496,8 @@ public:
       throw std::runtime_error(kLocalParticipantUnavailable);
     }
 
-    // STOPGAP — converge with the broader uncancellable-blocking-.get() sweep.
-    //
-    // The writer constructor, write(), and close() are uncancellable blocking SDK calls that a
-    // stalled client can hang indefinitely. Running them on an RPC-handler or SDK-callback thread
-    // would wedge live data relay and callbacks, so they run on a detached thread holding the room.
-    //
-    // This is a deliberately localized fix; fold it into the systemic blocking-call sweep.
-    // Do not move write()/close() back onto an RPC-handler or SDK-callback thread.
+    // A write can stall indefinitely. The sender keeps the room and its SDK alive
+    // without making stop() wait for the write.
     std::thread([room = ref.room, topic, name, content_type, payload, destination_identity]() {
       // One backstop for the whole body: the ByteStreamWriter constructor, the write, and both
       // close() calls are uncancellable FFI that throw (per the SDK header) on transfer errors and
@@ -669,35 +655,11 @@ private:
     audio_track_room_generations_[track.get()] = room_generation;
   }
 
-  void run()
+  void connect(const LiveKitConfig & config)
   {
-    if (!livekit::initialize()) {
-      LogEvent(kLogger, "livekit_initialize_failed").error();
-      return;
-    }
-
-    bool should_connect = true;
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      sdk_initialized_ = true;
-      should_connect = !stop_requested_;
-    }
-    if (should_connect) {
-      (void)connect();
-    }
-  }
-
-  bool connect()
-  {
-    LiveKitConfig config;
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      config = config_;
-    }
-
     auto room = connectRoom(config);
     if (room == nullptr) {
-      return false;
+      return;
     }
 
     bool stop_requested = false;
@@ -707,14 +669,14 @@ private:
     }
     if (stop_requested) {
       abandonRoom(*room);
-      return false;
+      return;
     }
 
     auto active_room = room;
     if (!activateRoom(std::move(room))) {
       // The room was never activated, so the bridge never left Disconnected and nothing is reported.
       detachRoom();
-      return false;
+      return;
     }
 
     LogEvent(kLogger, "room_connected")
@@ -724,13 +686,15 @@ private:
       .info();
     // Reports Connected now if the SDK's Connected already arrived; otherwise that event will.
     reportBridgeState();
-    return true;
   }
 
   std::shared_ptr<livekit::Room> connectRoom(const LiveKitConfig & config)
   {
-    auto room = std::make_shared<livekit::Room>();
-    room->setDelegate(this);
+    auto room = createSdkRoom();
+    if (room == nullptr) {
+      LogEvent(kLogger, "livekit_initialize_failed").error();
+      return nullptr;
+    }
 
     // The bridge subscribes only to tracks it names; room-wide media
     // reception was never a contract. Track events still arrive for publications
@@ -741,10 +705,14 @@ private:
     // Set before connect(): the SDK can deliver this room's events before activateRoom() runs.
     {
       std::lock_guard<std::mutex> lock(mutex_);
+      if (stop_requested_) {
+        return nullptr;
+      }
       event_room_ = room.get();
       sdk_state_ = livekit::ConnectionState::Disconnected;
     }
 
+    room->setDelegate(this);
     bool connected = false;
     try {
       connected = room->connect(config.url, config.access_token, options);
@@ -829,7 +797,8 @@ private:
 
     if (detached_room != nullptr) {
       detached_room->setDelegate(nullptr);
-      detached_room.reset();
+      // A byte-stream sender can keep the room alive after the bridge leaves it.
+      (void)detached_room->disconnect();
     }
   }
 
@@ -1102,7 +1071,6 @@ private:
   std::thread connect_task_;
 
   std::shared_ptr<livekit::Room> room_;
-  LiveKitConfig config_;
   RoomEventCallbacks callbacks_;
 
   std::unordered_map<std::string, livekit::LocalParticipant::RpcHandler> rpc_handlers_;
@@ -1114,7 +1082,6 @@ private:
   const livekit::Room * event_room_ = nullptr;
 
   bool stop_requested_ = false;
-  bool sdk_initialized_ = false;
   // True between a successful activateRoom() and detachRoom().
   bool room_activated_ = false;
   std::uint64_t room_generation_ = 0;
@@ -1127,6 +1094,37 @@ private:
 };
 
 }  // namespace
+
+std::shared_ptr<livekit::Room> createSdkRoom()
+{
+  // A component can restart while a sender still owns its disconnected room.
+  // Only the first and last room touch the process-wide SDK lifecycle.
+  static std::mutex mutex;
+  static std::size_t rooms = 0;
+
+  struct Session
+  {
+    std::optional<livekit::Room> room;
+
+    ~Session()
+    {
+      room.reset();
+      std::lock_guard<std::mutex> lock(mutex);
+      if (--rooms == 0U) {
+        livekit::shutdown();
+      }
+    }
+  };
+
+  std::unique_lock<std::mutex> lock(mutex);
+  if (rooms == 0U && !livekit::initialize()) {
+    return nullptr;
+  }
+  auto session = std::make_shared<Session>();
+  ++rooms;
+  lock.unlock();
+  return {session, &session->room.emplace()};
+}
 
 std::unique_ptr<RoomConnection> createRoomConnection()
 {

@@ -19,12 +19,40 @@
 
 #include "core/room_connection.hpp"
 #include "gtest/gtest.h"
+#include "livekit/livekit.h"
 #include "protocol/constants.hpp"
 
 namespace livekit_ros2_bridge
 {
 namespace
 {
+
+TEST(RoomConnectionTest, LeavesAnExternallyInitializedSdkAlone)
+{
+  ASSERT_TRUE(livekit::initialize());
+  EXPECT_EQ(createSdkRoom(), nullptr);
+  EXPECT_FALSE(livekit::initialize());
+  livekit::shutdown();
+}
+
+TEST(RoomConnectionTest, OldSenderAndReplacementRoomKeepTheSdkAliveIndependently)
+{
+  auto room = createSdkRoom();
+  ASSERT_NE(room, nullptr);
+  auto sender = room;
+  room.reset();
+
+  // initialize() returns false while the SDK is already running.
+  EXPECT_FALSE(livekit::initialize());
+  auto replacement = createSdkRoom();
+  ASSERT_NE(replacement, nullptr);
+  sender.reset();
+  EXPECT_FALSE(livekit::initialize());
+
+  replacement.reset();
+  EXPECT_TRUE(livekit::initialize());
+  livekit::shutdown();
+}
 
 // The detached-thread body of sendByteStream (construct/write/close against the LiveKit SDK) needs a
 // live room and is exercised by integration, like the rest of SdkRoomConnection. These tests cover

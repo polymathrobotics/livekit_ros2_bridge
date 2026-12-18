@@ -30,6 +30,7 @@ namespace livekit
 class LocalAudioTrack;
 class LocalDataTrack;
 class LocalVideoTrack;
+class Room;
 struct LocalDataTrackTryPushError;
 template <typename T, typename E>
 class Result;
@@ -182,6 +183,8 @@ public:
     const std::string & destination_identity) = 0;
 };
 
+// Keeps the process-wide SDK initialized until the last room is destroyed.
+std::shared_ptr<livekit::Room> createSdkRoom();
 std::unique_ptr<RoomConnection> createRoomConnection();
 
 }  // namespace livekit_ros2_bridge
