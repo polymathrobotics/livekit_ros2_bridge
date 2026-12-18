@@ -45,6 +45,7 @@ constexpr auto kRestartedOutageExtension = std::chrono::milliseconds(700);
 constexpr auto kStopAfterOriginalDeadline = std::chrono::milliseconds(250);
 constexpr int kMissingOutageExitCode = 66;
 constexpr int kWatchdogScenarioTimedOutWithoutExit = 67;
+constexpr int kPrematureShutdownExitCode = 68;
 
 RuntimeConfig::Watchdog makeWatchdogConfig()
 {
@@ -81,11 +82,16 @@ TEST(ConnectionWatchdogTest, ExitsWhenShutdownLoggingBlocks)
     {
       ::alarm(7);
       ConnectionWatchdog watchdog(makeWatchdogConfig(), rclcpp::get_logger("test_connection_watchdog"));
+      const auto context = std::make_shared<rclcpp::Context>();
+      static const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
       rcutils_logging_set_output_handler([](auto... args) {
+        if (std::chrono::steady_clock::now() < deadline) {
+          std::_Exit(kPrematureShutdownExitCode);
+        }
         rcutils_logging_console_output_handler(args...);
         ::pause();
       });
-      watchdog.beginShutdown(std::make_shared<rclcpp::Context>());
+      watchdog.beginShutdown(context);
       ::pause();
       std::_Exit(kWatchdogScenarioTimedOutWithoutExit);
     },

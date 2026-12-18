@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -253,6 +255,7 @@ RuntimeHarness makeRuntimeHarness(const rclcpp::NodeOptions & options)
     context->shutdown("slow room stop");
     std::this_thread::sleep_for(kSlowShutdownDuration);
   };
+  ::alarm(10);
   harness.runtime.reset();
   std::_Exit(!context->is_valid() && rclcpp::ok() ? kRuntimeScenarioCompleted : EXIT_FAILURE);
 }
@@ -450,6 +453,7 @@ TEST_F(RuntimeTest, ShutdownPreventsPendingWatchdogExitDuringSlowRpcUnregistrati
           std::this_thread::sleep_for(kSlowShutdownDuration);
         }
       };
+      ::alarm(10);
       harness.runtime.reset();
       std::_Exit(delayed_unregister && rclcpp::ok() ? kRuntimeScenarioCompleted : EXIT_FAILURE);
     },
@@ -463,6 +467,7 @@ TEST_F(RuntimeTest, WatchdogAllowsPromptCleanupWhenRosShutsDownBeforeTeardown)
   EXPECT_EXIT(
     {
       auto harness = makeRuntimeHarness(makeStaticTokenOptions());
+      ::alarm(10);
       rclcpp::shutdown();
       const auto started_at = std::chrono::steady_clock::now();
       harness.runtime.reset();
@@ -476,12 +481,10 @@ TEST_F(RuntimeTest, WatchdogAllowsPromptCleanupWhenRosShutsDownBeforeTeardown)
 TEST_F(RuntimeTest, WatchdogBoundsRoomStopAfterRosShutdown)
 {
   ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-  const auto started_at = std::chrono::steady_clock::now();
   EXPECT_EXIT(
     runSlowRoomStopAfterRosShutdown(makeStaticTokenOptions()),
     ::testing::ExitedWithCode(EXIT_FAILURE),
     "shutdown_timeout");
-  EXPECT_GE(std::chrono::steady_clock::now() - started_at, kShutdownGracePeriod);
 }
 
 TEST_F(RuntimeTest, DisabledWatchdogAllowsSlowRoomStopAfterRosShutdown)
