@@ -1219,7 +1219,7 @@ TEST(SubscriptionLeaseManagerTest, PruneExpiredLeasesKeepsSubscriptionAndRecompu
   constexpr auto lease = std::chrono::milliseconds(500);
   ConcurrentLeases leases(lease);
   const std::string topic = "/battery/prune_shared_interval";
-  leases.advertise(topic);
+  auto publisher = leases.advertise(topic);
   auto alice =
     leases.manager.acceptHeartbeat("alice", heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand(topic, 50)})));
   ASSERT_TRUE(alice);
@@ -1237,6 +1237,9 @@ TEST(SubscriptionLeaseManagerTest, PruneExpiredLeasesKeepsSubscriptionAndRecompu
   ASSERT_LT(renewal->expiry - lease, expiry);
   leases.state.published_data_calls.clear();
   std::this_thread::sleep_until(expiry);
+  // Bob's lease keeps the shared track forwarding past Alice's deadline, even before prune.
+  ASSERT_TRUE(publishUntil(
+    leases.executor, publisher, makeBatteryState(), [&]() { return !leases.state.pushed_data_track_frames.empty(); }));
   leases.manager.pruneExpiredLeases();
   leases.manager.completeHeartbeat(std::move(*renewal));
 
@@ -1257,10 +1260,15 @@ TEST(SubscriptionLeaseManagerTest, PruneRetiresOldPublicationBeforeNewLeaseCompl
   ASSERT_TRUE(publishUntil(
     leases.executor, publisher, makeBatteryState(), [&]() { return !leases.state.pushed_data_track_frames.empty(); }));
 
-  // A new lease arrived after a gap, but its worker might never run.
+  // Cleanup may be stuck on another track. Neither expiry nor a new admission can
+  // leave the old publisher forwarding fresh samples.
+  const auto frame_count = leases.state.pushed_data_track_frames.size();
+  const auto forwarded = [&]() { return leases.state.pushed_data_track_frames.size() > frame_count; };
   std::this_thread::sleep_until(expiry);
+  EXPECT_FALSE(publishUntil(leases.executor, publisher, makeBatteryState(), forwarded, std::chrono::milliseconds(80)));
   auto bob = leases.manager.acceptHeartbeat("bob", payload);
   ASSERT_TRUE(bob);
+  EXPECT_FALSE(publishUntil(leases.executor, publisher, makeBatteryState(), forwarded, std::chrono::milliseconds(80)));
   EXPECT_TRUE(leases.manager.needsPrune());
   leases.manager.pruneExpiredLeases();
   EXPECT_FALSE(leases.manager.needsPrune());
@@ -1277,6 +1285,7 @@ TEST(SubscriptionLeaseManagerTest, PruneRetiresOldPublicationBeforeNewLeaseCompl
   EXPECT_TRUE(leases.state.sent_byte_streams.empty());
   EXPECT_EQ(leases.state.published_data_track_names.size(), 2U);
   EXPECT_EQ(leases.state.unpublished_data_track_names.size(), 1U);
+  EXPECT_TRUE(publishUntil(leases.executor, publisher, makeBatteryState(), forwarded));
 }
 
 TEST(SubscriptionLeaseManagerTest, OmittedHeartbeatTargetExpiresWhileRenewedSiblingTargetStaysActive)
