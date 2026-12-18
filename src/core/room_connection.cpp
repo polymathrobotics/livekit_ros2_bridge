@@ -181,10 +181,7 @@ public:
     // Join outside mutex_; the connection task may reacquire it before exit.
     task.join();
 
-    // Disconnect first so a writer waiting on LiveKit's data channel can return.
-    // Join outside mutex_ while the room and the SDK are still alive.
-    detachRoom();
-    byte_stream_tasks_ = {};
+    disconnectAndJoinByteStreams(byte_stream_tasks_, [this]() { detachRoom(); });
 
     bool shutdown_sdk = false;
     {

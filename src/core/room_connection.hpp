@@ -14,8 +14,11 @@
 
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <string>
 #include <vector>
@@ -192,5 +195,14 @@ std::unique_ptr<RoomConnection> createRoomConnection();
 using RegisterRpcMethod = std::function<void(const std::string &, livekit::LocalParticipant::RpcHandler)>;
 using ConnectRoom = std::function<RegisterRpcMethod(livekit::Room &, livekit::RoomDelegate &, const LiveKitConfig &)>;
 std::unique_ptr<RoomConnection> createRoomConnection(ConnectRoom connect_room);
+
+// Close admission and disconnect first so writers waiting on the data channel can return.
+// Releasing their async futures joins them while the room and SDK are still alive.
+template <std::size_t Size, typename Disconnect>
+void disconnectAndJoinByteStreams(std::array<std::future<void>, Size> & tasks, Disconnect disconnect)
+{
+  disconnect();
+  tasks = {};
+}
 
 }  // namespace livekit_ros2_bridge

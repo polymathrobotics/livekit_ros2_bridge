@@ -219,6 +219,26 @@ TEST(InFlightTaskTest, RejectsExcessWorkAndReusesACompletedSlot)
   EXPECT_EQ(sent.get_future().wait_for(std::chrono::seconds::zero()), std::future_status::ready);
 }
 
+TEST(RoomConnectionSendByteStreamTest, DisconnectUnblocksTheWriterBeforeJoiningIt)
+{
+  std::promise<void> writing;
+  std::promise<void> disconnect;
+  std::promise<void> finished;
+  std::array<std::future<void>, 1> tasks;
+  ASSERT_TRUE(tryStartTask(tasks, [&, interrupted = disconnect.get_future()]() {
+    writing.set_value();
+    // Bound the failure if shutdown tries to join the writer before disconnecting.
+    EXPECT_EQ(interrupted.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    finished.set_value_at_thread_exit();
+  }));
+  ASSERT_EQ(writing.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+
+  disconnectAndJoinByteStreams(tasks, [&]() { disconnect.set_value(); });
+
+  EXPECT_FALSE(tasks.front().valid());
+  EXPECT_EQ(finished.get_future().wait_for(std::chrono::seconds::zero()), std::future_status::ready);
+}
+
 // The asynchronous body of sendByteStream (construct/write/close against the LiveKit SDK) needs a
 // live room and is exercised by integration, like the rest of SdkRoomConnection. These tests cover
 // the synchronous guards that run before any thread is spawned, on a connection that was never
