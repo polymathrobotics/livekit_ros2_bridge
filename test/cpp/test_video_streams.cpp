@@ -352,8 +352,8 @@ GstPadProbeReturn countForceKeyUnitEvent(GstPad *, GstPadProbeInfo * info, gpoin
   auto * counts = static_cast<ForceKeyUnitCounts *>(user_data);
   gboolean all_headers = FALSE;
   gst_video_event_parse_upstream_force_key_unit(event, nullptr, &all_headers, nullptr);
-  ++counts->received;
   counts->without_all_headers += all_headers == TRUE ? 0 : 1;
+  ++counts->received;
   return GST_PAD_PROBE_OK;
 }
 
@@ -530,8 +530,8 @@ TEST_F(StreamTest, OtherVideoLifecycleIsIdempotent)
 // all of it alive on its abandoned thread.
 struct OtherStreamHarness
 {
-  explicit OtherStreamHarness(const StreamSpec & spec)
-  : track_publisher(connection, spec)
+  explicit OtherStreamHarness(const StreamSpec & spec, TrackPublisher::EncodedFeedbackReader read_feedback = {})
+  : track_publisher(connection, spec, std::move(read_feedback))
   , stream(spec, track_publisher)
   {}
 
@@ -726,27 +726,25 @@ TEST_F(StreamTest, PassthroughRestartsAndDropsFramesWhileLiveKitFeedbackIsBlocke
   const StreamSpec spec = makePassthroughSpec(
     "filesrc location=" + path.string() + " ! " + kH264Caps + ",width=64,height=48 ! " +
     ControlledStartElement::kFactoryName);
-  FakeRoomConnection connection;
   std::promise<void> release;
-  std::atomic<int> feedback_reads{0};
-  {
-    TrackPublisher publisher(connection, spec, [&, released = release.get_future().share()](const auto &) {
-      ++feedback_reads;
-      released.wait();
+  const auto feedback_reads = std::make_shared<std::atomic<int>>(0);
+  auto harness =
+    std::make_shared<OtherStreamHarness>(spec, [feedback_reads, released = release.get_future().share()](const auto &) {
+      ++*feedback_reads;
+      EXPECT_EQ(released.wait_for(kHangTimeout), std::future_status::ready);
       return livekit::EncodedVideoSource::Feedback{};
     });
-    GStreamerStream stream(spec, publisher);
-    stream.start();
-    EXPECT_TRUE(test_support::waitUntil([&]() { return feedback_reads.load() == 1; }));
+  {
+    const ScopeExit unblock([&]() { release.set_value(); });
+    ASSERT_TRUE(test_support::finishesWithin(kHangTimeout, [harness]() { harness->stream.start(); }));
+    EXPECT_TRUE(test_support::waitUntil([&]() { return feedback_reads->load() == 1; }));
     const auto attempts = ControlledStartElement::startAttempts();
     EXPECT_TRUE(test_support::waitUntil(
       [&]() { return ControlledStartElement::startAttempts() >= attempts + 3U; }, std::chrono::seconds(5)));
-    auto stop = std::async(std::launch::async, [&]() { stream.close(); });
-    EXPECT_EQ(stop.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-    release.set_value();
-    stop.get();
+    ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(2), [harness]() { harness->stream.close(); }));
   }
-  EXPECT_EQ(feedback_reads.load(), 1);
+  ASSERT_TRUE(test_support::finishesWithin(kHangTimeout, [owned = std::move(harness)]() mutable { owned.reset(); }));
+  EXPECT_EQ(feedback_reads->load(), 1);
 }
 
 // GStreamerStream owns the pipeline. Retain its bin just while testing so we can feed the
@@ -1058,38 +1056,41 @@ TEST_F(StreamTest, RosImageCanRebuildThePipelineWhileLiveKitIsPublishing)
   const std::string topic = "/video_pipeline/resize";
   StreamSpec spec = makeRosTopicSpec(topic, imageInterfaceType());
   std::get<RosInput>(spec.input).transform_fragment = ControlledStartElement::kFactoryName;
-  RosImageStreamHarness harness("video_pipeline_ros_resize_test", spec);
-  const auto images = harness.node->create_publisher<sensor_msgs::msg::Image>(topic, 10);
-  harness.stream->start();
-  ASSERT_TRUE(test_support::spinUntil(harness.executor, [&]() { return images->get_subscription_count() == 1U; }));
+  auto harness = std::make_shared<RosImageStreamHarness>("video_pipeline_ros_resize_test", spec);
+  const auto images = harness->node->create_publisher<sensor_msgs::msg::Image>(topic, 10);
+  harness->stream->start();
+  ASSERT_TRUE(test_support::spinUntil(harness->executor, [&]() { return images->get_subscription_count() == 1U; }));
 
   std::promise<void> release;
-  harness.connection.state->publish_video_track_hook = [&, released = release.get_future().share()](const auto &) {
-    if (harness.connection.state->publishedVideoTrackCount() == 1U) {
-      released.wait();
+  auto * state = harness->connection.state.get();
+  state->publish_video_track_hook = [state, released = release.get_future().share()](const auto &) {
+    if (state->publishedVideoTrackCount() == 1U) {
+      EXPECT_EQ(released.wait_for(kHangTimeout), std::future_status::ready);
       throw std::runtime_error("old publish failed");
     }
   };
   auto image = makeRgbImage();
-  images->publish(image);
-  EXPECT_TRUE(test_support::spinUntil(
-    harness.executor, [&]() { return harness.connection.state->publishedVideoTrackCount() == 1U; }));
+  std::size_t attempts = 0U;
+  {
+    const ScopeExit unblock([&]() { release.set_value(); });
+    images->publish(image);
+    ASSERT_TRUE(test_support::spinUntil(harness->executor, [&]() { return state->publishedVideoTrackCount() == 1U; }));
 
-  const auto attempts = ControlledStartElement::startAttempts();
-  image.height /= 2U;
-  image.data.resize(image.step * image.height);
-  images->publish(image);
-  auto resize = std::async(std::launch::async, [&]() {
-    return test_support::spinUntil(
-      harness.executor, [&]() { return ControlledStartElement::startAttempts() > attempts; });
-  });
-  EXPECT_EQ(resize.wait_for(std::chrono::seconds(3)), std::future_status::ready);
-  release.set_value();
-  ASSERT_TRUE(resize.get());
+    attempts = ControlledStartElement::startAttempts();
+    image.height /= 2U;
+    image.data.resize(image.step * image.height);
+    images->publish(image);
+    const auto resize = [harness, attempts]() {
+      test_support::spinUntil(
+        harness->executor, [attempts]() { return ControlledStartElement::startAttempts() > attempts; });
+    };
+    ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(3), resize));
+    ASSERT_GT(ControlledStartElement::startAttempts(), attempts);
+  }
 
   // Frames can be dropped while the old publish unwinds. Its exception must
   // never fail a sample from the replacement pipeline or cause another start.
-  EXPECT_TRUE(test_support::spinUntil(harness.executor, [&]() {
+  EXPECT_TRUE(test_support::spinUntil(harness->executor, [&]() {
     if (logs.countLines({"video_stream_frame_captured", "height=24"}) != 0U) {
       return true;
     }
