@@ -65,6 +65,12 @@ struct TrackPublisherTestAccess
     return publisher.makePipelineCallbacks([]() { return false; }, [](const auto & error) { ADD_FAILURE() << error; });
   }
 
+  static PipelineCallbacks encodedCallbacks(TrackPublisher & publisher, std::function<void()> request)
+  {
+    return publisher.makeEncodedPipelineCallbacks(
+      []() { return false; }, [](const auto & error) { ADD_FAILURE() << error; }, {}, std::move(request));
+  }
+
   static bool senderIdle(const TrackPublisher & publisher)
   {
     return !publisher.sender_.busy();
@@ -782,6 +788,57 @@ GstElementPtr startWithAppSrc(GStreamerStream & stream)
   return bin;
 }
 
+TEST_F(StreamTest, PassthroughRetiresAPendingPublishBeforeStopOrRestart)
+{
+  enum class Action
+  {
+    Stop,
+    Restart,
+    RestartThenStop
+  };
+  for (const auto action : {Action::Stop, Action::Restart, Action::RestartThenStop}) {
+    SCOPED_TRACE(static_cast<int>(action));
+    FakeRoomConnection connection;
+    std::promise<void> publishing;
+    std::promise<void> release;
+    connection.state->publish_video_track_hook = [&](const auto &) {
+      publishing.set_value();
+      EXPECT_EQ(release.get_future().wait_for(kHangTimeout), std::future_status::ready);
+    };
+    std::atomic<int> requests{0};
+    std::atomic<int> feedback_reads{0};
+    TrackPublisher publisher(connection, makePassthroughSpec(kH264AppSrc), [&](const auto &) {
+      ++feedback_reads;
+      return livekit::EncodedVideoSource::Feedback{};
+    });
+    const auto callbacks = TrackPublisherTestAccess::encodedCallbacks(publisher, [&]() { ++requests; });
+    {
+      const ScopeExit unblock([&]() { release.set_value(); });
+      callbacks.on_encoded_frame(makeEncodedFrame(true), false);
+      ASSERT_EQ(publishing.get_future().wait_for(kHangTimeout), std::future_status::ready);
+      callbacks.on_stopped();
+      if (action != Action::Stop) {
+        publisher.awaitKeyFrame();
+        // The replacement sends only this delta until the bridge asks for a keyframe.
+        callbacks.on_encoded_frame(makeEncodedFrame(false), false);
+        EXPECT_EQ(requests.load(), 0);
+        if (action == Action::RestartThenStop) {
+          callbacks.on_stopped();
+        }
+      }
+    }
+    const bool expect_request = action == Action::Restart;
+    ASSERT_TRUE(test_support::waitUntil(
+      [&]() { return TrackPublisherTestAccess::senderIdle(publisher) && (!expect_request || requests.load() != 0); }));
+    EXPECT_EQ(feedback_reads.load(), 0);
+    EXPECT_EQ(requests.load(), expect_request ? 1 : 0);
+    if (expect_request) {
+      callbacks.on_encoded_frame(makeEncodedFrame(true), false);
+      EXPECT_TRUE(test_support::waitUntil([&]() { return feedback_reads.load() == 1; }));
+    }
+  }
+}
+
 TEST_F(StreamTest, PassthroughResumesAtAKeyFrameAfterDroppingADeltaDuringFeedback)
 {
   const StreamSpec spec = makePassthroughSpec(kH264AppSrc);
@@ -811,7 +868,7 @@ TEST_F(StreamTest, PassthroughResumesAtAKeyFrameAfterDroppingADeltaDuringFeedbac
   const GstObjectPtr<GstPad> sink_pad(gst_element_get_static_pad(sink.get(), "sink"));
   ASSERT_NE(sink_pad, nullptr);
   const auto rendered = [&](guint64 expected, bool require_idle) {
-    // Keep the pad locked through the future read so trySend() cannot replace it.
+    // Sample the render count and sender state between appsink callbacks.
     if (!GST_PAD_STREAM_TRYLOCK(sink_pad.get())) {
       return false;
     }
@@ -822,7 +879,7 @@ TEST_F(StreamTest, PassthroughResumesAtAKeyFrameAfterDroppingADeltaDuringFeedbac
     gst_structure_free(stats);
     return count == expected && (!require_idle || TrackPublisherTestAccess::senderIdle(publisher));
   };
-  // Feedback and keyframe requests both run before the sender's future becomes ready.
+  // Wait for feedback and any request from this send before pushing another frame.
   const auto wait_for_send = [&](guint64 count) {
     return test_support::waitUntil([&]() { return rendered(count, true); });
   };
