@@ -788,15 +788,24 @@ private:
 
   bool activateRoom(const std::shared_ptr<livekit::Room> & room, const RegisterRpcMethod & register_method)
   {
-    // Destroy the snapshot after unlocking, even if shutdown removed the saved handlers.
-    decltype(rpc_handlers_) handlers;
+    // Keep completed copies alive until after unlocking, even if a later handler throws.
+    std::vector<decltype(rpc_handlers_)::value_type> handlers;
     std::unique_lock<std::mutex> lock(mutex_);
     if (cancel_connect_) {
       return false;
     }
     // Shutdown can erase saved handlers while the SDK is blocked. Only the connection task
     // writes the SDK method table, and stop() joins it before tearing down the room.
-    handlers = rpc_handlers_;
+    try {
+      handlers.reserve(rpc_handlers_.size());
+      for (const auto & entry : rpc_handlers_) {
+        handlers.push_back(entry);
+      }
+    } catch (...) {
+      lock.unlock();
+      LogEvent(kLogger, "rpc_handler_snapshot_failed").fieldException("error", std::current_exception()).error();
+      return false;
+    }
     for (const auto & [method, handler] : handlers) {
       registering_thread_ = std::this_thread::get_id();
       lock.unlock();
