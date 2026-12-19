@@ -14,6 +14,7 @@
 
 #include "core/room_connection.hpp"
 
+#include <condition_variable>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -138,7 +139,9 @@ std::shared_ptr<livekit::RemoteTrackPublication> findRemotePublication(
 class SdkRoomConnection final : public RoomConnection, private livekit::RoomDelegate
 {
 public:
-  SdkRoomConnection() = default;
+  explicit SdkRoomConnection(ConnectRoom connect_room = connectSdkRoom)
+  : connect_room_(std::move(connect_room))
+  {}
 
   ~SdkRoomConnection() override
   {
@@ -148,13 +151,13 @@ public:
   void start(LiveKitConfig config, RoomEventCallbacks callbacks) override
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (connect_task_.joinable()) {
+    if (connect_task_.joinable() || stopping_) {
       return;
     }
 
     config_ = std::move(config);
     callbacks_ = std::move(callbacks);
-    stop_requested_ = false;
+    cancel_connect_ = false;
     state_ = livekit::ConnectionState::Disconnected;
     connect_task_ = std::thread([this]() { run(); });
   }
@@ -163,42 +166,57 @@ public:
   {
     std::unique_lock<std::mutex> lock(mutex_);
     if (!connect_task_.joinable()) {
+      // Another caller may have taken the task to join it.
+      stopped_.wait(lock, [this]() { return !stopping_; });
       return;
     }
-    stop_requested_ = true;
+    stopping_ = true;
+    cancel_connect_ = true;
+    auto task = std::move(connect_task_);
     lock.unlock();
 
     // Join outside mutex_; the connection task may reacquire it before exit.
-    connect_task_.join();
+    task.join();
 
     detachRoom();
 
     bool shutdown_sdk = false;
     {
+      RoomEventCallbacks callbacks;
       std::lock_guard<std::mutex> clear_lock(mutex_);
-      callbacks_ = RoomEventCallbacks{};
-      state_ = livekit::ConnectionState::Disconnected;
+      callbacks = std::move(callbacks_);
       shutdown_sdk = sdk_initialized_;
       sdk_initialized_ = false;
     }
     if (shutdown_sdk) {
       livekit::shutdown();
     }
+    detached_room_.reset();
+    lock.lock();
+    stopping_ = false;
+    stopped_.notify_all();
   }
 
   bool registerRpc(const std::string & method, livekit::LocalParticipant::RpcHandler handler) override
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    rpc_handlers_[method] = std::move(handler);
-    return registerRpcLocked(method);
+    if (connect_task_.joinable() || stopping_) {
+      return false;
+    }
+    rpc_handlers_[method].swap(handler);
+    return true;
   }
 
   void unregisterRpc(const std::string & method) override
   {
+    decltype(rpc_handlers_)::node_type removed;
     std::lock_guard<std::mutex> lock(mutex_);
     // LiveKit dispatch reads its method map without synchronizing with unregisterRpcMethod().
     // The router has closed admission, so leave SDK-owned handlers in place until room teardown.
-    rpc_handlers_.erase(method);
+    removed = rpc_handlers_.extract(method);
+    if (!removed.empty()) {
+      cancel_connect_ = true;
+    }
   }
 
   void publishData(
@@ -680,7 +698,7 @@ private:
     {
       std::lock_guard<std::mutex> lock(mutex_);
       sdk_initialized_ = true;
-      should_connect = !stop_requested_;
+      should_connect = !cancel_connect_;
     }
     if (should_connect) {
       (void)connect();
@@ -689,48 +707,36 @@ private:
 
   bool connect()
   {
+    auto room = std::make_shared<livekit::Room>();
     LiveKitConfig config;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       config = config_;
+      // SDK events may arrive before registration finishes.
+      event_room_ = room.get();
+      sdk_state_ = livekit::ConnectionState::Disconnected;
     }
 
-    auto room = connectRoom(config);
-    if (room == nullptr) {
-      return false;
-    }
-
-    bool stop_requested = false;
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      stop_requested = stop_requested_;
-    }
-    if (stop_requested) {
-      abandonRoom(*room);
-      return false;
-    }
-
-    auto active_room = room;
-    if (!activateRoom(std::move(room))) {
-      // The room was never activated, so the bridge never left Disconnected and nothing is reported.
-      detachRoom();
+    const auto register_method = connect_room_(*room, *this, config);
+    if (!register_method || !activateRoom(room, register_method)) {
+      detachRoom(std::move(room));
       return false;
     }
 
     LogEvent(kLogger, "room_connected")
       .fieldOr("url", config.url)
-      .fieldOr("room_sid", active_room->roomInfo().sid)
-      .fieldOr("room_name", active_room->roomInfo().name)
+      .fieldOr("room_sid", room->roomInfo().sid)
+      .fieldOr("room_name", room->roomInfo().name)
       .info();
     // Reports Connected now if the SDK's Connected already arrived; otherwise that event will.
     reportBridgeState();
     return true;
   }
 
-  std::shared_ptr<livekit::Room> connectRoom(const LiveKitConfig & config)
+  static RegisterRpcMethod connectSdkRoom(
+    livekit::Room & room, livekit::RoomDelegate & delegate, const LiveKitConfig & config)
   {
-    auto room = std::make_shared<livekit::Room>();
-    room->setDelegate(this);
+    room.setDelegate(&delegate);
 
     // The bridge subscribes only to tracks it names; room-wide media
     // reception was never a contract. Track events still arrive for publications
@@ -738,16 +744,9 @@ private:
     livekit::RoomOptions options;
     options.auto_subscribe = false;
 
-    // Set before connect(): the SDK can deliver this room's events before activateRoom() runs.
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      event_room_ = room.get();
-      sdk_state_ = livekit::ConnectionState::Disconnected;
-    }
-
     bool connected = false;
     try {
-      connected = room->connect(config.url, config.access_token, options);
+      connected = room.connect(config.url, config.access_token, options);
       if (!connected) {
         LogEvent(kLogger, "room_connect_failed")
           .field("reason", "connect_returned_false")
@@ -765,71 +764,86 @@ private:
     }
 
     if (!connected) {
-      abandonRoom(*room);
-      return nullptr;
+      return {};
     }
 
-    if (room->localParticipant().lock() == nullptr) {
+    if (room.localParticipant().expired()) {
       LogEvent(kLogger, "room_connect_failed")
         .field("reason", "local_participant_unavailable")
         .fieldOr("url", config.url)
         .field("token_present", !config.access_token.empty())
         .error();
-      abandonRoom(*room);
-      return nullptr;
+      return {};
     }
 
-    return room;
+    return [&room](const std::string & method, livekit::LocalParticipant::RpcHandler handler) {
+      // EOS removes the participant and clears its handlers before notifying the delegate.
+      const auto participant = room.localParticipant().lock();
+      if (participant == nullptr) {
+        throw std::runtime_error(kLocalParticipantUnavailable);
+      }
+      participant->registerRpcMethod(method, std::move(handler));
+    };
   }
 
-  // Detaches a room that never became room_. It was never activated, so the bridge is still
-  // Disconnected and its late events can no longer report anything.
-  void abandonRoom(livekit::Room & room)
+  bool activateRoom(const std::shared_ptr<livekit::Room> & room, const RegisterRpcMethod & register_method)
   {
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      event_room_ = nullptr;
-      sdk_state_ = livekit::ConnectionState::Disconnected;
+    // Keep completed copies alive until after unlocking, even if a later handler throws.
+    std::vector<decltype(rpc_handlers_)::value_type> handlers;
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (cancel_connect_) {
+      return false;
     }
-    room.setDelegate(nullptr);
-  }
-
-  bool activateRoom(std::shared_ptr<livekit::Room> room)
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    ++room_generation_;
-    room_ = std::move(room);
-
-    bool registered = true;
-    for (const auto & entry : rpc_handlers_) {
-      if (!registerRpcLocked(entry.first)) {
-        registered = false;
+    // Shutdown can erase saved handlers while the SDK is blocked. Only the connection task
+    // writes the SDK method table, and stop() joins it before tearing down the room.
+    try {
+      handlers.reserve(rpc_handlers_.size());
+      for (const auto & entry : rpc_handlers_) {
+        handlers.push_back(entry);
+      }
+    } catch (...) {
+      lock.unlock();
+      LogEvent(kLogger, "rpc_handler_snapshot_failed").fieldException("error", std::current_exception()).error();
+      return false;
+    }
+    for (const auto & [method, handler] : handlers) {
+      registering_thread_ = std::this_thread::get_id();
+      lock.unlock();
+      const bool registered = registerRpcWithSdk(register_method, method, handler);
+      lock.lock();
+      registering_thread_ = {};
+      registration_done_.notify_all();
+      if (!registered || cancel_connect_) {
+        return false;
       }
     }
-    room_activated_ = registered;
-    return registered;
+    ++room_generation_;
+    room_ = room;
+    return true;
   }
 
-  void detachRoom()
+  // Called by the connection task with a room that failed activation, or by stop() after joining it.
+  void detachRoom(std::shared_ptr<livekit::Room> room = {})
   {
-    std::shared_ptr<livekit::Room> detached_room;
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      detached_room = std::move(room_);
-      if (detached_room != nullptr) {
+      if (room_ != nullptr) {
+        room = std::move(room_);
         ++room_generation_;
       }
       // Old-room tracks must not unpublish from the replacement room.
       track_room_generations_.clear();
       event_room_ = nullptr;
-      room_activated_ = false;
       sdk_state_ = livekit::ConnectionState::Disconnected;
       state_ = livekit::ConnectionState::Disconnected;
     }
 
-    if (detached_room != nullptr) {
-      detached_room->setDelegate(nullptr);
-      detached_room.reset();
+    if (room != nullptr) {
+      room->setDelegate(nullptr);
+      // If end-of-stream cleanup already claimed the room, disconnect() is a no-op even while
+      // the SDK listener is still using it. Keep the room until SDK shutdown drains listeners.
+      (void)room->disconnect();
+      detached_room_ = std::move(room);
     }
   }
 
@@ -842,7 +856,15 @@ private:
     std::function<void()> ready_callback;
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      if (&room != event_room_ || sdk_state_ == sdk_state) {
+      if (&room != event_room_) {
+        return;
+      }
+      // A terminal event can precede even the first Connected event.
+      if (sdk_state == livekit::ConnectionState::Disconnected && room_ == nullptr) {
+        cancel_connect_ = true;
+        event_room_ = nullptr;
+      }
+      if (sdk_state_ == sdk_state) {
         return;
       }
       sdk_state_ = sdk_state;
@@ -857,7 +879,7 @@ private:
     }
   }
 
-  // Reports a change in the bridge state derived from sdk_state_ and room_activated_. The connect
+  // Reports a change in the bridge state derived from sdk_state_ and the active room. The connect
   // thread and the SDK thread both report, so state_report_mutex_ keeps their reports in order.
   void reportBridgeState()
   {
@@ -866,7 +888,7 @@ private:
     livekit::ConnectionState state = livekit::ConnectionState::Disconnected;
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      state = bridgeConnectionState(sdk_state_, room_activated_);
+      state = bridgeConnectionState(sdk_state_, room_ != nullptr);
       if (state_ == state) {
         return;
       }
@@ -1039,8 +1061,19 @@ private:
 
   void onDisconnected(livekit::Room & room, const livekit::DisconnectedEvent & event) override
   {
+    // LiveKit 1.13.2 delivers Disconnected before EOS. Detach before EOS can snapshot the
+    // delegate: EOS removes its own listener before invoking that snapshot.
+    room.setDelegate(nullptr);
     LogEvent(kLogger, "room_disconnected").fieldEnum("disconnect_reason", event.reason).warn();
     updateSdkState(room, livekit::ConnectionState::Disconnected);
+
+    // EOS clears the participant's method table. Cancel activation first, then let the
+    // current registration finish. A synchronous disconnect on the registering thread
+    // is already sequenced with that call and must never wait for itself.
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (registering_thread_ != std::this_thread::get_id()) {
+      registration_done_.wait(lock, [this]() { return registering_thread_ == std::thread::id{}; });
+    }
   }
 
   void onReconnecting(livekit::Room & room, const livekit::ReconnectingEvent &) override
@@ -1061,19 +1094,15 @@ private:
     updateSdkState(room, livekit::ConnectionState::Disconnected);
   }
 
-  bool registerRpcLocked(const std::string & method)
+  static bool registerRpcWithSdk(
+    const RegisterRpcMethod & register_method,
+    const std::string & method,
+    const livekit::LocalParticipant::RpcHandler & handler)
   {
-    auto participant = lockedLocalParticipant(room_);
-    const auto it = rpc_handlers_.find(method);
-    if (participant == nullptr || it == rpc_handlers_.end()) {
-      return true;
-    }
-
     try {
       // LiveKit retains this callback independently of rpc_handlers_.
-      participant->registerRpcMethod(
-        method,
-        [method, handler = it->second](const livekit::RpcInvocationData & invocation) -> std::optional<std::string> {
+      register_method(
+        method, [method, handler](const livekit::RpcInvocationData & invocation) -> std::optional<std::string> {
           try {
             return handler(invocation);
           } catch (const livekit::RpcError &) {
@@ -1098,14 +1127,19 @@ private:
     return true;
   }
 
+  const ConnectRoom connect_room_;
   mutable std::mutex mutex_;
   std::thread connect_task_;
 
+  // Set only after all startup RPCs have registered successfully.
   std::shared_ptr<livekit::Room> room_;
+  std::shared_ptr<livekit::Room> detached_room_;
   LiveKitConfig config_;
   RoomEventCallbacks callbacks_;
 
   std::unordered_map<std::string, livekit::LocalParticipant::RpcHandler> rpc_handlers_;
+  std::thread::id registering_thread_;
+  std::condition_variable registration_done_;
   // Guards video unpublish against tracks published by an older room.
   std::unordered_map<const livekit::LocalVideoTrack *, std::uint64_t> track_room_generations_;
   // Guards audio unpublish against tracks published by an older room.
@@ -1113,10 +1147,10 @@ private:
   // The room whose delegate events are accepted; compared, never dereferenced.
   const livekit::Room * event_room_ = nullptr;
 
-  bool stop_requested_ = false;
+  std::condition_variable stopped_;
+  bool stopping_ = false;
+  bool cancel_connect_ = false;
   bool sdk_initialized_ = false;
-  // True between a successful activateRoom() and detachRoom().
-  bool room_activated_ = false;
   std::uint64_t room_generation_ = 0;
   // The SDK's state for event_room_; gates remote-track events.
   livekit::ConnectionState sdk_state_ = livekit::ConnectionState::Disconnected;
@@ -1131,6 +1165,11 @@ private:
 std::unique_ptr<RoomConnection> createRoomConnection()
 {
   return std::make_unique<SdkRoomConnection>();
+}
+
+std::unique_ptr<RoomConnection> createRoomConnection(ConnectRoom connect_room)
+{
+  return std::make_unique<SdkRoomConnection>(std::move(connect_room));
 }
 
 }  // namespace livekit_ros2_bridge
