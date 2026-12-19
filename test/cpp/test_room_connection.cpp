@@ -95,7 +95,7 @@ TEST(RoomConnectionRpcTest, RoomEosDuringFirstRegistrationCancelsActivationBefor
   ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(3), end_during_registration));
 }
 
-TEST(RoomConnectionRpcTest, DisconnectCancelsActivationButDelaysSdkCleanupUntilRegistrationReturns)
+void disconnectDuringRegistration()
 {
   std::promise<void> registering;
   std::promise<void> resume;
@@ -142,6 +142,12 @@ TEST(RoomConnectionRpcTest, DisconnectCancelsActivationButDelaysSdkCleanupUntilR
   delegate->onRoomEos(*room, {});
   connection->stop();
   EXPECT_TRUE(room_lifetime.expired());
+}
+
+TEST(RoomConnectionRpcTest, DisconnectCancelsActivationButDelaysSdkCleanupUntilRegistrationReturns)
+{
+  // A lost wakeup would also block the async future's destructor.
+  ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(6), disconnectDuringRegistration));
 }
 
 TEST(RoomConnectionTest, ConcurrentStopsWaitForTheConnectionTaskAndAllowRestart)
