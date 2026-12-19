@@ -19,6 +19,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 
@@ -34,18 +35,29 @@ namespace livekit_ros2_bridge::utils
 class FrameSender final
 {
 public:
-  // Producer only. Do not race trySend(), which replaces the future.
   bool busy() const
   {
-    return result_.valid() && result_.wait_for(std::chrono::seconds::zero()) != std::future_status::ready;
+    const std::lock_guard<std::mutex> lock(mutex_);
+    return sending_;
   }
 
   // Each publisher has one appsink. Its sample callbacks serialize trySend()
   // calls, and the pipeline drains them before calling endRun().
   template <typename Send>
-  bool trySend(Send && send, const std::function<void(const std::string &)> & on_failed)
+  bool trySend(
+    Send && send,
+    const std::function<void(const std::string &)> & on_failed,
+    const std::function<void()> & on_restart_drop = {})
   {
-    if (busy()) {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    if (sending_) {
+      // A previous run still owns the sender. Keep one notification for the new
+      // run's first dropped frame, without retaining the frame itself.
+      if (!notifications_ && on_restart_drop) {
+        notifications_ = std::make_shared<CallbackGate>();
+        on_idle_ =
+          std::packaged_task<void()>([gate = notifications_, on_restart_drop]() { gate->run(on_restart_drop); });
+      }
       return false;
     }
     if (!notifications_) {
@@ -69,13 +81,9 @@ public:
         fail(std::string(kUnknownExceptionValue));
       }
     });
-    auto result = task_.get_future();
     // If starting the worker throws, keep admission open for the next attempt.
-    if (!worker_.requestRun()) {
-      return false;
-    }
-    result_ = std::move(result);
-    return true;
+    sending_ = worker_.requestRun();
+    return sending_;
   }
 
   // Called after the pipeline has drained sample callbacks. Wait only for
@@ -97,12 +105,20 @@ public:
 private:
   std::shared_ptr<CallbackGate> notifications_;
   std::packaged_task<void()> task_;
-  std::future<void> result_;
-  // requestRun() hands off task_ to the worker. Move it out before running
-  // it, since the producer can replace it as soon as the future is ready.
+  mutable std::mutex mutex_;
+  bool sending_ = false;
+  std::packaged_task<void()> on_idle_;
   PipelineFailureHandler worker_{std::chrono::milliseconds::zero(), [this]() {
                                    auto task = std::move(task_);
                                    task();
+                                   // Admit the response before asking the source for it.
+                                   std::unique_lock<std::mutex> lock(mutex_);
+                                   sending_ = false;
+                                   auto notify = std::move(on_idle_);
+                                   lock.unlock();
+                                   if (notify.valid()) {
+                                     notify();
+                                   }
                                  }};
 };
 

@@ -219,6 +219,11 @@ PipelineCallbacks TrackPublisher::makeEncodedPipelineCallbacks(
   std::function<void()> request_key_frame)
 {
   PipelineCallbacks callbacks = makePipelineCallbacks(std::move(is_shutdown), std::move(on_failed));
+  callbacks.on_stopped = [this]() {
+    // A publish may return after stop but before the next pipeline starts.
+    awaitKeyFrame();
+    sender_.endRun();
+  };
   callbacks.on_encoded_frame = [this, request_key_frame, failed = callbacks.on_capture_failed, dropped = false](
                                  EncodedVideoFrame encoded, bool discontinuous) mutable {
     if (lease_.expired()) {
@@ -228,12 +233,22 @@ PipelineCallbacks TrackPublisher::makeEncodedPipelineCallbacks(
     // Appsink serializes its samples. Carry a lost frame forward as a gap so
     // later delta frames cannot follow it, even when GStreamer saw no loss.
     const auto generation = pipeline_generation_.load();
+    const auto codec = encoded.codec;
     dropped = !sender_.trySend(
       [this, encoded = std::move(encoded), gap = discontinuous || dropped, generation, request_key_frame](
         CallbackGate & notifications) mutable {
         (void)captureEncoded(std::move(encoded), [&]() { notifications.run(request_key_frame); }, gap, generation);
       },
-      failed);
+      failed,
+      [this, generation, codec, request_key_frame]() {
+        // The replacement camera may wait for this request before sending another frame.
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (!prepareEncodedCaptureLocked(codec, generation) || !keyFrameRequestDueLocked()) {
+          return;
+        }
+        lock.unlock();
+        request_key_frame();
+      });
   };
   callbacks.on_caps_mismatch = std::move(on_caps_mismatch);
   return callbacks;
@@ -311,24 +326,7 @@ bool TrackPublisher::captureEncoded(
   bool key_frame_needed = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (closed_ || generation != pipeline_generation_) {
-      return false;
-    }
-    if (capture_generation_ != generation) {
-      capture_generation_ = generation;
-      awaitKeyFrameLocked(true);
-    }
-    if (lease_.expired()) {
-      // A dropped frame breaks the delta chain even if the lease is renewed before teardown.
-      awaitKeyFrameLocked();
-      return false;
-    }
-    // A track keeps the codec it was published with, and LiveKit rejects every frame in another one.
-    // Restarting the pipeline or asking the source for a keyframe can't help, so drop the frames
-    // without either; if the source goes back to the original codec, it resumes at a keyframe.
-    if (encoded_source_ != nullptr && encoded_source_->codec() != encoded.codec) {
-      awaitKeyFrameLocked();
-      logCodecChangedLocked(encoded_source_->codec(), encoded.codec);
+    if (!prepareEncodedCaptureLocked(encoded.codec, generation)) {
       return false;
     }
     sent = captureEncodedLocked(std::move(encoded), discontinuous);
@@ -347,6 +345,31 @@ bool TrackPublisher::captureEncoded(
     request_key_frame();
   }
   return sent;
+}
+
+bool TrackPublisher::prepareEncodedCaptureLocked(livekit::VideoCodec codec, std::uint64_t generation)
+{
+  if (closed_ || generation != pipeline_generation_) {
+    return false;
+  }
+  if (capture_generation_ != generation) {
+    capture_generation_ = generation;
+    awaitKeyFrameLocked(true);
+  }
+  if (lease_.expired()) {
+    // A dropped frame breaks the delta chain even if the lease is renewed before teardown.
+    awaitKeyFrameLocked();
+    return false;
+  }
+  // A track keeps the codec it was published with, and LiveKit rejects every frame in another one.
+  // Restarting the pipeline or asking the source for a keyframe can't help, so drop the frames
+  // without either; if the source goes back to the original codec, it resumes at a keyframe.
+  if (encoded_source_ != nullptr && encoded_source_->codec() != codec) {
+    awaitKeyFrameLocked();
+    logCodecChangedLocked(encoded_source_->codec(), codec);
+    return false;
+  }
+  return true;
 }
 
 bool TrackPublisher::captureEncodedLocked(EncodedVideoFrame encoded, bool discontinuous)

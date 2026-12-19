@@ -148,6 +148,7 @@ private:
     const std::function<void()> & request_key_frame,
     bool discontinuous,
     std::uint64_t generation);
+  bool prepareEncodedCaptureLocked(livekit::VideoCodec codec, std::uint64_t generation);
   bool captureEncodedLocked(EncodedVideoFrame encoded, bool discontinuous);
   void logWaitingForFirstKeyFrameLocked();
   bool sendEncodedFrameLocked(livekit::EncodedVideoSource::Frame & frame);
