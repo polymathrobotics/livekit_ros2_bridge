@@ -16,6 +16,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -173,14 +174,65 @@ TEST_F(AudioStreamTest, OtherAudioLifecycleIsIdempotent)
 struct OtherStreamHarness
 {
   explicit OtherStreamHarness(const StreamSpec & spec)
-  : track_publisher(connection, spec)
+  : track_publisher(connection, spec, TrackPublisher::kDefaultPublishRetryInterval, lease)
   , stream(spec, track_publisher)
   {}
 
   FakeRoomConnection connection;
+  ForwardingLease lease;
   TrackPublisher track_publisher;
   GStreamerStream stream;
 };
+
+TEST_F(AudioStreamTest, PipelineCanStopWhileLiveKitIsPublishing)
+{
+  test_support::ScopedLogCapture logs;
+  StreamSpec spec = makeOtherSpec();
+  spec.input.source_fragment = "audiotestsrc is-live=true";
+  auto harness = std::make_shared<OtherStreamHarness>(spec);
+  const auto state = harness->connection.state;
+  const auto publishing = std::make_shared<std::promise<void>>();
+  // Destroying the promise also releases the hook if the test returns early.
+  std::promise<void> release;
+  state->publish_audio_track_hook = [publishing, released = release.get_future().share()](const std::string &) {
+    publishing->set_value();
+    EXPECT_EQ(released.wait_for(kHangTimeout), std::future_status::ready);
+  };
+
+  ASSERT_TRUE(test_support::finishesWithin(kHangTimeout, [harness]() { harness->stream.start(); }));
+  EXPECT_EQ(publishing->get_future().wait_for(kHangTimeout), std::future_status::ready);
+  harness->lease.setExpiry(std::chrono::steady_clock::now());
+
+  const test_support::DetachedTask stop([harness]() { harness->stream.close(); });
+  EXPECT_TRUE(stop.waitFor(std::chrono::seconds(2))) << "Pipeline close waited for publication.";
+  release.set_value();
+  ASSERT_TRUE(stop.waitFor(kHangTimeout)) << "Pipeline close did not finish after release.";
+  stop.get();
+  ASSERT_TRUE(test_support::finishesWithin(kHangTimeout, [owned = std::move(harness)]() mutable { owned.reset(); }));
+
+  EXPECT_EQ(logs.countLines({"audio_stream_frame_captured"}), 0U);
+  EXPECT_EQ(state->published_audio_track_names, std::vector<std::string>{spec.track_name});
+  EXPECT_EQ(state->unpublished_audio_track_names, std::vector<std::string>{spec.track_name});
+}
+
+TEST_F(AudioStreamTest, SlowAudioCaptureDoesNotOverlapTheNextSend)
+{
+  test_support::ScopedLogCapture logs;
+  StreamSpec spec = makeOtherSpec();
+  // Send 300 ms of audio every 50 ms. LiveKit's 100 ms queue needs longer
+  // than its default 20 ms timeout to accept a buffer and rejects overlap.
+  spec.input.source_fragment =
+    "audiotestsrc samplesperbuffer=14400 num-buffers=6 ! audio/x-raw,rate=48000 ! identity sleep-time=50000";
+  auto harness = std::make_shared<OtherStreamHarness>(spec);
+  ASSERT_TRUE(test_support::finishesWithin(kHangTimeout, [harness]() { harness->stream.start(); }));
+  EXPECT_TRUE(test_support::waitUntil([&]() {
+    return logs.countLines({"audio_stream_pipeline_recovery_scheduled", "reason=\"eos\""}) > 0U &&
+           logs.countLines({"audio_stream_frame_captured"}) > 0U;
+  }));
+  ASSERT_TRUE(test_support::finishesWithin(kHangTimeout, [owned = std::move(harness)]() mutable { owned.reset(); }));
+  EXPECT_EQ(logs.countLines({"audio_stream_frame_captured"}), 1U);
+  EXPECT_EQ(logs.countLines({"audio_stream_capture_failed_drop"}), 0U);
+}
 
 // A source that fails while the state change runs (missing file) is delivered
 // through the sync bus handler on the calling thread. The failure path must not
