@@ -518,7 +518,7 @@ Frames arrive at 10 ms cadence, 48 kHz mono int16 PCM. The bridge reads the firs
 - The bridge MUST send a stream only when a cached value exists for the topic.
 - The stream MUST be targeted to exactly the requesting client identity; existing subscribers MUST NOT receive it.
 - The subscribe access policy applies exactly as for live delivery; the requesting identity's `access.rules.subscribe.*` is re-checked on every call.
-- The byte-stream dispatch is non-blocking: the bridge hands the cached bytes to an asynchronous sender and reports `"sent"` at that point (see [`ros2.topic.echo.once`](#rpc-ros2topicechoonce)). A transfer failure that occurs after the handoff is logged by the bridge but does not change the already-returned `"sent"` result.
+- The byte-stream dispatch is non-blocking: the bridge hands the cached bytes to an asynchronous sender and reports `"sent"` at that point (see [`ros2.topic.echo.once`](#rpc-ros2topicechoonce)). The bridge allows up to 16 simultaneous sends per room. When all slots are busy, the RPC returns `"none"`. A transfer failure that occurs after the handoff is logged by the bridge but does not change the already-returned `"sent"` result.
 
 ### Notes
 

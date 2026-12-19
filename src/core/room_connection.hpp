@@ -14,8 +14,11 @@
 
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <string>
 #include <vector>
@@ -173,11 +176,9 @@ public:
   // `topic` is the fixed stream topic (e.g. lkros.echo.once); `name` is the per-delivery label the
   // recipient reads to route the stream (e.g. the requested ROS topic). `payload` is a shared,
   // immutable buffer (typically aliased from the publisher's cached last message), so dispatch never
-  // copies the bytes. Non-blocking: the actual SDK write runs on a detached thread, so a slow/hung
-  // client never blocks the caller. See the implementation for the threading rationale.
-  // Each call spawns one detached sender; sends are not rate-limited, so callers are responsible for
-  // any throttling. Throws synchronously if the payload is null or the local participant is
-  // unavailable; a transfer failure after handoff is logged by the sender, not thrown.
+  // copies the bytes. Dispatch starts a send immediately or throws if the payload is null,
+  // the participant is unavailable, or all sends are busy. The sender logs transfer failures.
+  // stop() disconnects the room to interrupt transfers, then joins senders before SDK shutdown.
   virtual void sendByteStream(
     const std::string & topic,
     const std::string & name,
@@ -194,5 +195,14 @@ std::unique_ptr<RoomConnection> createRoomConnection();
 using RegisterRpcMethod = std::function<void(const std::string &, livekit::LocalParticipant::RpcHandler)>;
 using ConnectRoom = std::function<RegisterRpcMethod(livekit::Room &, livekit::RoomDelegate &, const LiveKitConfig &)>;
 std::unique_ptr<RoomConnection> createRoomConnection(ConnectRoom connect_room);
+
+// Close admission and disconnect first so writers waiting on the data channel can return.
+// Releasing their async futures joins them while the room and SDK are still alive.
+template <std::size_t Size, typename Disconnect>
+void disconnectAndJoinByteStreams(std::array<std::future<void>, Size> & tasks, Disconnect disconnect)
+{
+  disconnect();
+  tasks = {};
+}
 
 }  // namespace livekit_ros2_bridge

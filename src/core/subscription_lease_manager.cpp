@@ -455,7 +455,7 @@ EchoOnceResult SubscriptionLeaseManager::echoCachedMessage(
   }
 
   try {
-    // The send is non-blocking (fire-and-forget on a detached thread), so a later transfer failure
+    // The send is non-blocking, so a later transfer failure
     // is logged inside the sender, not surfaced here. We report Sent the moment the cached bytes are
     // handed off. `name` carries the resolved ROS topic so the client's one handler can route it.
     room_connection_.sendByteStream(
