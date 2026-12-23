@@ -368,25 +368,74 @@ void SubscriptionLeaseManager::reportHeartbeat(AcceptedHeartbeat & accepted)
     appendUnsupportedStatus(report, accepted.requester_identity, unsupported);
   }
 
-  // An earlier target may have changed interval or recovered while a later one blocked.
-  // Only resolved demands can be refreshed. Admission errors retain their original reason.
+  // Limit only status sends. Even during a stall, every heartbeat can still renew and create tracks.
+  const Recipient recipient{accepted.requester_identity, accepted.session_id};
+  std::unique_lock<std::mutex> lock(mutex_);
+  if (calls_.isClosed() || accepted.expiry <= expiryCutoff()) {
+    return;
+  }
+  auto & sender = status_senders_[recipient];
+  if (sender.workers == 2U) {
+    lock.unlock();
+    if (const auto count = status_skipped_throttle_.record()) {
+      LogEvent(kLogger, "subscription_status_skipped")
+        .field("reason", "too_many_in_flight")
+        .field("requester_identity", accepted.requester_identity)
+        .fieldOr("session_id", accepted.session_id, "<absent>")
+        .field("count", count)
+        .warn();
+    }
+    return;
+  }
+  ++sender.workers;
+  lock.unlock();
+  ScopeExit release([&]() {
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (--sender.workers == 0U) {
+      status_senders_.erase(recipient);
+    }
+  });
+
+  // Serialize the final refresh and SDK call for this recipient only.
+  std::lock_guard<std::mutex> send(sender.mutex);
   {
-    std::lock_guard<std::mutex> lock(mutex_);
-    for (std::size_t i = 0; i < accepted.demands.size(); ++i) {
-      const auto * demand = std::get_if<ResolvedDemand>(&accepted.demands[i]);
-      if (!demand) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (calls_.isClosed() || accepted.expiry <= expiryCutoff()) {
+      return;
+    }
+    refreshStatusReport(accepted.requester_identity, report);
+  }
+  publishStatusReport(accepted.requester_identity, report);
+}
+
+void SubscriptionLeaseManager::refreshStatusReport(
+  const std::string & requester_identity, SubscriptionStatusReport & report) const
+{
+  for (auto & entry : report.statuses) {
+    std::string key;
+    if (const auto * active = std::get_if<SubscriptionStatus>(&entry)) {
+      key = makeKey(active->kind, active->name);
+    } else {
+      const auto & error = std::get<SubscriptionErrorStatus>(entry);
+      if (error.reason != SubscriptionErrorReason::NotFound) {
         continue;
       }
-      const auto it = subscriptions_.find(demand->key);
-      if (
-        it != subscriptions_.end() && it->second.hasLiveSubscription() &&
-        it->second.leases.count(accepted.requester_identity) != 0U)
-      {
-        report.statuses[i] = status(*it->second.subscription);
+      // Errors carry the requested name. Resolution may now succeed, including ROS remapping.
+      try {
+        const auto topics = node_interfaces_.get_node_topics_interface();
+        key = makeKey(error.kind, resolveName(*topics, error.kind, error.name));
+      } catch (const std::exception &) {
+        continue;
+      }
+    }
+    const auto it = subscriptions_.find(key);
+    if (it != subscriptions_.end() && it->second.hasLiveSubscription()) {
+      const auto lease = it->second.leases.find(requester_identity);
+      if (lease != it->second.leases.end() && lease->second.expiry >= report.lease_expiry) {
+        entry = status(*it->second.subscription);
       }
     }
   }
-  publishStatusReport(accepted.requester_identity, accepted.session_id, report);
 }
 
 void SubscriptionLeaseManager::appendUnsupportedStatus(
@@ -489,9 +538,7 @@ EchoOnceResult SubscriptionLeaseManager::echoCachedMessage(
 }
 
 void SubscriptionLeaseManager::publishStatusReport(
-  const std::string & requester_identity,
-  const std::optional<std::string> & session_id,
-  const SubscriptionStatusReport & report)
+  const std::string & requester_identity, const SubscriptionStatusReport & report)
 {
   // Session-only heartbeats skip status envelopes.
   if (report.statuses.empty()) {
@@ -518,7 +565,7 @@ void SubscriptionLeaseManager::publishStatusReport(
 
     LogEvent(kLogger, "subscription_status_publish_failed")
       .field("requester_identity", requester_identity)
-      .fieldOr("session_id", session_id, "<absent>")
+      .fieldOr("session_id", report.session_id, "<absent>")
       .fieldQuoted("error", exc.what())
       .field("count", pending)
       .warn();

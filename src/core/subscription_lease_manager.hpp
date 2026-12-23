@@ -16,6 +16,7 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -23,6 +24,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -160,6 +162,12 @@ private:
     void applyInterval() const;
   };
 
+  struct StatusSender
+  {
+    std::mutex mutex;
+    std::size_t workers = 0;  // Guarded by mutex_. Includes the publisher and at most one waiter.
+  };
+
   using Subscriptions = std::unordered_map<std::string, Target>;
 
   static constexpr auto kLogThrottle = std::chrono::seconds(5);
@@ -179,6 +187,8 @@ private:
 
   mutable std::mutex mutex_;
   std::condition_variable state_changed_;
+  using Recipient = std::pair<std::string, std::optional<std::string>>;
+  std::map<Recipient, StatusSender> status_senders_;
   CallbackGate calls_;
   std::once_flag cleanup_;
 
@@ -195,6 +205,7 @@ private:
   EventThrottle conflict_throttle_{kLogThrottle};
   EventThrottle unsupported_kind_throttle_{kLogThrottle};
   EventThrottle echo_once_send_failed_throttle_{kLogThrottle};
+  EventThrottle status_skipped_throttle_{kLogThrottle};
   EventThrottle status_publish_failed_throttle_{kLogThrottle};
 
   Clock::time_point expiryCutoff(Clock::time_point now = Clock::now()) const;
@@ -218,14 +229,12 @@ private:
   void releaseTargetLocked(const std::string & key);
   SubscriptionStatus status(const Subscription & subscription) const;
   void reportHeartbeat(AcceptedHeartbeat & accepted);
+  void refreshStatusReport(const std::string & requester_identity, SubscriptionStatusReport & report) const;
   void appendUnsupportedStatus(
     SubscriptionStatusReport & report,
     const std::string & requester_identity,
     const UnsupportedSubscription & unsupported);
-  void publishStatusReport(
-    const std::string & requester_identity,
-    const std::optional<std::string> & session_id,
-    const SubscriptionStatusReport & report);
+  void publishStatusReport(const std::string & requester_identity, const SubscriptionStatusReport & report);
 };
 
 }  // namespace livekit_ros2_bridge
