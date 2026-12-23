@@ -24,6 +24,7 @@
 #include "audio/track_publisher.hpp"
 #include "gtest/gtest.h"
 #include "livekit/audio_frame.h"
+#include "support/detached_task.hpp"
 #include "support/fake_room_connection.hpp"
 #include "support/ros_test_support.hpp"
 #include "support/scoped_log_capture.hpp"
@@ -95,6 +96,30 @@ TEST(AudioTrackPublisherTest, ExpiryStopsPublishAndCaptureUntilRenewal)
   publisher.capture(makeFrame());
   EXPECT_EQ(logs.countLines({"audio_stream_frame_captured"}), 1U);
   EXPECT_EQ(connection.state->published_audio_track_names.size(), 1U);
+}
+
+TEST(AudioTrackPublisherTest, ExpiryInterruptsAMultiSecondAudioBuffer)
+{
+  const auto capture_until_expiry = []() {
+    using Clock = std::chrono::steady_clock;
+    FakeRoomConnection connection;
+    ForwardingLease lease;
+    TrackPublisher publisher(
+      connection,
+      makeSpec("other_audio:long", "lkros.audio.other.long"),
+      TrackPublisher::kDefaultPublishRetryInterval,
+      lease);
+    // Start the lease at publication so setup time cannot use up the capture window.
+    connection.state->publish_audio_track_hook = [&](const std::string &) {
+      lease.setExpiry(Clock::now() + std::chrono::milliseconds(300));
+    };
+
+    test_support::ScopedLogCapture logs;
+    publisher.capture(makeFrame(48000, 2, 3 * 48000));
+    EXPECT_TRUE(lease.expired()) << "Capture dropped the buffer before expiry.";
+    EXPECT_EQ(logs.countLines({"audio_stream_capture_failed_drop"}), 0U);
+  };
+  ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(2), capture_until_expiry));
 }
 
 TEST(AudioTrackPublisherTest, PublishOptionsFlowThroughToRoomConnection)

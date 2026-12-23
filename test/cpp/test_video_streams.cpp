@@ -22,6 +22,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -56,6 +57,25 @@
 
 namespace livekit_ros2_bridge::video
 {
+
+struct TrackPublisherTestAccess
+{
+  static PipelineCallbacks rawCallbacks(TrackPublisher & publisher)
+  {
+    return publisher.makePipelineCallbacks([]() { return false; }, [](const auto & error) { ADD_FAILURE() << error; });
+  }
+
+  static PipelineCallbacks encodedCallbacks(TrackPublisher & publisher, std::function<void()> request)
+  {
+    return publisher.makeEncodedPipelineCallbacks(
+      []() { return false; }, [](const auto & error) { ADD_FAILURE() << error; }, {}, std::move(request));
+  }
+
+  static bool senderIdle(const TrackPublisher & publisher)
+  {
+    return !publisher.sender_.busy();
+  }
+};
 
 namespace
 {
@@ -351,8 +371,8 @@ GstPadProbeReturn countForceKeyUnitEvent(GstPad *, GstPadProbeInfo * info, gpoin
   auto * counts = static_cast<ForceKeyUnitCounts *>(user_data);
   gboolean all_headers = FALSE;
   gst_video_event_parse_upstream_force_key_unit(event, nullptr, &all_headers, nullptr);
-  ++counts->received;
   counts->without_all_headers += all_headers == TRUE ? 0 : 1;
+  ++counts->received;
   return GST_PAD_PROBE_OK;
 }
 
@@ -529,8 +549,8 @@ TEST_F(StreamTest, OtherVideoLifecycleIsIdempotent)
 // all of it alive on its abandoned thread.
 struct OtherStreamHarness
 {
-  explicit OtherStreamHarness(const StreamSpec & spec)
-  : track_publisher(connection, spec)
+  explicit OtherStreamHarness(const StreamSpec & spec, TrackPublisher::EncodedFeedbackReader read_feedback = {})
+  : track_publisher(connection, spec, std::move(read_feedback))
   , stream(spec, track_publisher)
   {}
 
@@ -710,6 +730,182 @@ const AccessUnit kH264ParameterSets = {
   0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E, 0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x38, 0x80};
 const AccessUnit kH264IdrSlice = {0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x00};
 const AccessUnit kH264DeltaSlice = {0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x00};
+
+TEST_F(StreamTest, PassthroughRestartsAndDropsFramesWhileLiveKitFeedbackIsBlocked)
+{
+  using test_support::ControlledStartElement;
+  ControlledStartElement::registerFactory();
+  const auto path = std::filesystem::temp_directory_path() / ("lkros_blocked_" + std::to_string(::getpid()));
+  const ScopeExit remove_input([&]() { std::filesystem::remove(path); });
+  const AccessUnit keyframe = concatenate(kH264ParameterSets, kH264IdrSlice);
+  std::ofstream(path, std::ios::binary)
+    .write(reinterpret_cast<const char *>(keyframe.data()), static_cast<std::streamsize>(keyframe.size()));
+  // One keyframe and EOS each run. While the first send is blocked, two more
+  // runs must finish without saving their frames for delivery later.
+  const StreamSpec spec = makePassthroughSpec(
+    "filesrc location=" + path.string() + " ! " + kH264Caps + ",width=64,height=48 ! " +
+    ControlledStartElement::kFactoryName);
+  std::promise<void> release;
+  const auto feedback_reads = std::make_shared<std::atomic<int>>(0);
+  auto harness =
+    std::make_shared<OtherStreamHarness>(spec, [feedback_reads, released = release.get_future().share()](const auto &) {
+      ++*feedback_reads;
+      EXPECT_EQ(released.wait_for(kHangTimeout), std::future_status::ready);
+      return livekit::EncodedVideoSource::Feedback{};
+    });
+  {
+    const ScopeExit unblock([&]() { release.set_value(); });
+    ASSERT_TRUE(test_support::finishesWithin(kHangTimeout, [harness]() { harness->stream.start(); }));
+    EXPECT_TRUE(test_support::waitUntil([&]() { return feedback_reads->load() == 1; }));
+    const auto attempts = ControlledStartElement::startAttempts();
+    EXPECT_TRUE(test_support::waitUntil(
+      [&]() { return ControlledStartElement::startAttempts() >= attempts + 3U; }, std::chrono::seconds(5)));
+    ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(2), [harness]() { harness->stream.close(); }));
+  }
+  ASSERT_TRUE(test_support::finishesWithin(kHangTimeout, [owned = std::move(harness)]() mutable { owned.reset(); }));
+  EXPECT_EQ(feedback_reads->load(), 1);
+}
+
+// GStreamerStream owns the pipeline. Retain its bin just while testing so we can feed the
+// appsrc and see when the appsink has finished handling a buffer.
+GstElementPtr startWithAppSrc(GStreamerStream & stream)
+{
+  GstElementPtr bin;
+  const guint signal = g_signal_lookup("element-added", GST_TYPE_BIN);
+  const gulong hook = g_signal_add_emission_hook(
+    signal,
+    0U,
+    [](GSignalInvocationHint *, guint, const GValue * values, gpointer data) -> gboolean {
+      if (GST_IS_APP_SRC(g_value_get_object(&values[1]))) {
+        static_cast<GstElementPtr *>(data)->reset(GST_ELEMENT(g_value_dup_object(&values[0])));
+      }
+      return TRUE;
+    },
+    &bin,
+    nullptr);
+  const ScopeExit remove_hook([&]() { g_signal_remove_emission_hook(signal, hook); });
+  stream.start();
+  return bin;
+}
+
+TEST_F(StreamTest, PassthroughRetiresAPendingPublishBeforeStopOrRestart)
+{
+  enum class Action
+  {
+    Stop,
+    Restart,
+    RestartThenStop
+  };
+  for (const auto action : {Action::Stop, Action::Restart, Action::RestartThenStop}) {
+    SCOPED_TRACE(static_cast<int>(action));
+    FakeRoomConnection connection;
+    std::promise<void> publishing;
+    std::promise<void> release;
+    connection.state->publish_video_track_hook = [&](const auto &) {
+      publishing.set_value();
+      EXPECT_EQ(release.get_future().wait_for(kHangTimeout), std::future_status::ready);
+    };
+    std::atomic<int> requests{0};
+    std::atomic<int> feedback_reads{0};
+    TrackPublisher publisher(connection, makePassthroughSpec(kH264AppSrc), [&](const auto &) {
+      ++feedback_reads;
+      return livekit::EncodedVideoSource::Feedback{};
+    });
+    const auto callbacks = TrackPublisherTestAccess::encodedCallbacks(publisher, [&]() { ++requests; });
+    {
+      const ScopeExit unblock([&]() { release.set_value(); });
+      callbacks.on_encoded_frame(makeEncodedFrame(true), false);
+      ASSERT_EQ(publishing.get_future().wait_for(kHangTimeout), std::future_status::ready);
+      callbacks.on_stopped();
+      if (action != Action::Stop) {
+        publisher.awaitKeyFrame();
+        // The replacement sends only this delta until the bridge asks for a keyframe.
+        callbacks.on_encoded_frame(makeEncodedFrame(false), false);
+        EXPECT_EQ(requests.load(), 0);
+        if (action == Action::RestartThenStop) {
+          callbacks.on_stopped();
+        }
+      }
+    }
+    const bool expect_request = action == Action::Restart;
+    ASSERT_TRUE(test_support::waitUntil(
+      [&]() { return TrackPublisherTestAccess::senderIdle(publisher) && (!expect_request || requests.load() != 0); }));
+    EXPECT_EQ(feedback_reads.load(), 0);
+    EXPECT_EQ(requests.load(), expect_request ? 1 : 0);
+    if (expect_request) {
+      callbacks.on_encoded_frame(makeEncodedFrame(true), false);
+      EXPECT_TRUE(test_support::waitUntil([&]() { return feedback_reads.load() == 1; }));
+    }
+  }
+}
+
+TEST_F(StreamTest, PassthroughResumesAtAKeyFrameAfterDroppingADeltaDuringFeedback)
+{
+  const StreamSpec spec = makePassthroughSpec(kH264AppSrc);
+  FakeRoomConnection connection;
+  ForceKeyUnitCounts requests;
+  std::promise<void> release;
+  std::atomic<int> feedback_reads{0};
+  TrackPublisher publisher(connection, spec, [&, resume = release.get_future().share()](const auto &) {
+    if (++feedback_reads == 1) {
+      EXPECT_EQ(resume.wait_for(kHangTimeout), std::future_status::ready);
+    }
+    return livekit::EncodedVideoSource::Feedback{};
+  });
+  GStreamerStream stream(spec, publisher);
+  const GstElementPtr bin = startWithAppSrc(stream);
+  ASSERT_NE(bin, nullptr);
+  const GstElementPtr source(gst_bin_get_by_name(GST_BIN(bin.get()), kBridgeAppSrcName));
+  const GstElementPtr sink(gst_bin_get_by_name(GST_BIN(bin.get()), kBridgeAppSinkName));
+  ASSERT_NE(source, nullptr);
+  ASSERT_NE(sink, nullptr);
+  const GstObjectPtr<GstPad> pad(gst_element_get_static_pad(source.get(), "src"));
+  gst_pad_add_probe(pad.get(), GST_PAD_PROBE_TYPE_EVENT_UPSTREAM, &countForceKeyUnitEvent, &requests, nullptr);
+  const auto push = [&](std::uint32_t index, bool key) {
+    pushIndexedFrame(GST_APP_SRC(source.get()), index, key, index * std::chrono::milliseconds(33));
+  };
+
+  const GstObjectPtr<GstPad> sink_pad(gst_element_get_static_pad(sink.get(), "sink"));
+  ASSERT_NE(sink_pad, nullptr);
+  const auto rendered = [&](guint64 expected, bool require_idle) {
+    // Sample the render count and sender state between appsink callbacks.
+    if (!GST_PAD_STREAM_TRYLOCK(sink_pad.get())) {
+      return false;
+    }
+    const ScopeExit unlock([&]() { GST_PAD_STREAM_UNLOCK(sink_pad.get()); });
+    GstStructure * stats = gst_base_sink_get_stats(GST_BASE_SINK(sink.get()));
+    guint64 count = 0U;
+    gst_structure_get_uint64(stats, "rendered", &count);
+    gst_structure_free(stats);
+    return count == expected && (!require_idle || TrackPublisherTestAccess::senderIdle(publisher));
+  };
+  // Wait for feedback and any request from this send before pushing another frame.
+  const auto wait_for_send = [&](guint64 count) {
+    return test_support::waitUntil([&]() { return rendered(count, true); });
+  };
+
+  {
+    const ScopeExit unblock([&]() { release.set_value(); });
+    push(0U, true);
+    ASSERT_TRUE(test_support::waitUntil([&]() { return feedback_reads.load() == 1; }));
+    push(1U, false);
+    // The second callback must have returned while the first send was still blocked.
+    ASSERT_TRUE(test_support::waitUntil([&]() { return rendered(2U, false); }));
+  }
+  ASSERT_TRUE(wait_for_send(2U));
+  push(2U, false);
+  // A quiet camera may wait for this request before it sends anything else.
+  ASSERT_TRUE(wait_for_send(3U));
+  ASSERT_EQ(requests.received.load(), 1);
+  EXPECT_EQ(requests.without_all_headers.load(), 0);
+  EXPECT_EQ(feedback_reads.load(), 1);
+
+  push(3U, true);
+  ASSERT_TRUE(wait_for_send(4U));
+  ASSERT_EQ(feedback_reads.load(), 2);
+  push(4U, false);
+  EXPECT_TRUE(test_support::waitUntil([&]() { return feedback_reads.load() == 3; }));
+}
 
 // multifilesrc sends one buffer per file and ends at the first missing one; the stream then restarts it.
 void runPassthroughStreamOverAccessUnits(
@@ -915,6 +1111,107 @@ sensor_msgs::msg::Image makeRgbImage()
   image.step = 192U;
   image.data.resize(image.step * image.height);
   return image;
+}
+
+TEST_F(StreamTest, RosImageReportsFailedPublishWithoutAnotherImage)
+{
+  test_support::ScopedLogCapture logs;
+  const std::string topic = "/video_pipeline/failed_publish";
+  RosImageStreamHarness harness("video_pipeline_ros_publish_test", makeRosTopicSpec(topic, imageInterfaceType()));
+  const auto images = harness.node->create_publisher<sensor_msgs::msg::Image>(topic, 10);
+  harness.connection.state->publish_video_track_hook = [](const auto &) { throw std::runtime_error("publish failed"); };
+  harness.stream->start();
+  ASSERT_TRUE(test_support::spinUntil(harness.executor, [&]() { return images->get_subscription_count() == 1U; }));
+
+  images->publish(makeRgbImage());
+
+  EXPECT_TRUE(test_support::spinUntil(harness.executor, [&]() {
+    return logs.countLines({"video_stream_pipeline_recovery_disabled"}) == 1U &&
+           logs.countLines({"video_stream_capture_failed", "publish failed"}) == 1U;
+  }));
+}
+
+TEST_F(StreamTest, RetiredRawRunsStopAfterPublishAndUnpublish)
+{
+  test_support::ScopedLogCapture logs;
+  FakeRoomConnection connection;
+  TrackPublisher publisher(connection, makeOtherSpec());
+  const PipelineCallbacks callbacks = TrackPublisherTestAccess::rawCallbacks(publisher);
+  const auto retire = [stop = callbacks.on_stopped](const auto &) { stop(); };
+  const auto send = [&](int height, std::int64_t timestamp_us) {
+    callbacks.on_frame(livekit::VideoFrame::create(64, height, livekit::VideoBufferType::I420), timestamp_us);
+    return test_support::waitUntil([&]() { return TrackPublisherTestAccess::senderIdle(publisher); });
+  };
+
+  // Stop the first run inside publish. Keep its track for cleanup, but discard its frame.
+  connection.state->publish_video_track_hook = retire;
+  ASSERT_TRUE(send(48, 1000));
+  EXPECT_EQ(logs.countLines({"video_stream_frame_captured"}), 0U);
+
+  // Stop the second run while it removes the first track. Only the third run may republish.
+  connection.state->publish_video_track_hook = nullptr;
+  connection.state->unpublish_video_track_hook = retire;
+  ASSERT_TRUE(send(24, 2000));
+  EXPECT_EQ(connection.state->unpublished_video_track_names.size(), 1U);
+  EXPECT_EQ(connection.state->publishedVideoTrackCount(), 1U);
+
+  connection.state->unpublish_video_track_hook = nullptr;
+  ASSERT_TRUE(send(12, 3000));
+  EXPECT_EQ(connection.state->publishedVideoTrackCount(), 2U);
+  EXPECT_EQ(logs.fieldValues({"video_stream_frame_captured"}, "timestamp_us"), std::vector<std::string>{"3000"});
+}
+
+TEST_F(StreamTest, RosImageCanRebuildThePipelineWhileLiveKitIsPublishing)
+{
+  using test_support::ControlledStartElement;
+  ControlledStartElement::registerFactory();
+  test_support::ScopedLogCapture logs;
+  const std::string topic = "/video_pipeline/resize";
+  StreamSpec spec = makeRosTopicSpec(topic, imageInterfaceType());
+  std::get<RosInput>(spec.input).transform_fragment = ControlledStartElement::kFactoryName;
+  auto harness = std::make_shared<RosImageStreamHarness>("video_pipeline_ros_resize_test", spec);
+  const auto images = harness->node->create_publisher<sensor_msgs::msg::Image>(topic, 10);
+  harness->stream->start();
+  ASSERT_TRUE(test_support::spinUntil(harness->executor, [&]() { return images->get_subscription_count() == 1U; }));
+
+  std::promise<void> release;
+  auto * state = harness->connection.state.get();
+  state->publish_video_track_hook = [state, released = release.get_future().share()](const auto &) {
+    if (state->publishedVideoTrackCount() == 1U) {
+      EXPECT_EQ(released.wait_for(kHangTimeout), std::future_status::ready);
+      throw std::runtime_error("old publish failed");
+    }
+  };
+  auto image = makeRgbImage();
+  std::size_t attempts = 0U;
+  {
+    const ScopeExit unblock([&]() { release.set_value(); });
+    images->publish(image);
+    ASSERT_TRUE(test_support::spinUntil(harness->executor, [&]() { return state->publishedVideoTrackCount() == 1U; }));
+
+    attempts = ControlledStartElement::startAttempts();
+    image.height /= 2U;
+    image.data.resize(image.step * image.height);
+    images->publish(image);
+    const auto resize = [harness, attempts]() {
+      test_support::spinUntil(
+        harness->executor, [attempts]() { return ControlledStartElement::startAttempts() > attempts; });
+    };
+    ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(3), resize));
+    ASSERT_GT(ControlledStartElement::startAttempts(), attempts);
+  }
+
+  // Frames can be dropped while the old publish unwinds. Its exception must
+  // never fail a sample from the replacement pipeline or cause another start.
+  EXPECT_TRUE(test_support::spinUntil(harness->executor, [&]() {
+    if (logs.countLines({"video_stream_frame_captured", "height=24"}) != 0U) {
+      return true;
+    }
+    images->publish(image);
+    return false;
+  }));
+  EXPECT_EQ(logs.countLines({"video_stream_pipeline_recovery_disabled"}), 0U);
+  EXPECT_EQ(ControlledStartElement::startAttempts(), attempts + 1U);
 }
 
 // A transform that reports an error while the pipeline starts delivers it on the ROS

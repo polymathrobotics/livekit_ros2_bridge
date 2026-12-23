@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -34,7 +35,9 @@
 #include "rclcpp/node_interfaces/node_interfaces.hpp"
 #include "rclcpp/node_interfaces/node_parameters_interface.hpp"
 #include "rclcpp/node_interfaces/node_topics_interface.hpp"
+#include "utils/callback_gate.hpp"
 #include "utils/event_throttle.hpp"
+#include "utils/frame_sender.hpp"
 #include "video/stream_spec.hpp"
 
 namespace livekit_ros2_bridge::video
@@ -110,7 +113,7 @@ public:
   }
 
   // First frame publishes; size changes recreate the LiveKit VideoSource.
-  void capture(const livekit::VideoFrame & frame, std::int64_t timestamp_us);
+  void capture(const livekit::VideoFrame & frame, std::int64_t timestamp_us, const CallbackGate & run = {});
 
   // Passthrough: publishes on the first keyframe, in its codec. Discards frames until then, after a
   // gap, on a failed send, or in another codec. Passes on LiveKit's keyframe requests. Throws on a
@@ -122,6 +125,7 @@ public:
 private:
   friend class GStreamerStream;
   friend class RosStream;
+  friend struct TrackPublisherTestAccess;
 
   // May be invoked from ROS, GStreamer, or LiveKit worker threads after close() starts.
   void onSampleUnpackFailed(const std::string & error);
@@ -139,10 +143,16 @@ private:
 
   void close();
 
+  bool captureEncoded(
+    EncodedVideoFrame encoded,
+    const std::function<void()> & request_key_frame,
+    bool discontinuous,
+    std::uint64_t generation);
+  bool prepareEncodedCaptureLocked(livekit::VideoCodec codec, std::uint64_t generation);
   bool captureEncodedLocked(EncodedVideoFrame encoded, bool discontinuous);
   void logWaitingForFirstKeyFrameLocked();
   bool sendEncodedFrameLocked(livekit::EncodedVideoSource::Frame & frame);
-  void awaitKeyFrameLocked();
+  void awaitKeyFrameLocked(bool new_run = false);
   bool keyFrameRequestDueLocked();
   void checkKeyFrameStallLocked();
   bool publishEncodedSourceLocked(livekit::VideoCodec codec, std::uint32_t width, std::uint32_t height);
@@ -169,9 +179,10 @@ private:
   // Doubles after each stall restart and persists across them; a sent keyframe resets it.
   std::chrono::milliseconds current_key_frame_stall_timeout_ = kKeyFrameStallTimeout;
 
-  // Guards stream handles, publication state, and late callbacks racing with close().
+  // Serializes captures. Pipeline callbacks and close() never wait for this lock.
   std::mutex mutex_;
-  bool closed_ = false;
+  utils::FrameSender sender_;
+  std::atomic<bool> closed_{false};
   bool published_once_ = false;
   bool captured_frame_logged_ = false;
   std::shared_ptr<RosStream> ros_stream_;
@@ -182,11 +193,14 @@ private:
   std::shared_ptr<livekit::LocalVideoTrack> track_;
 
   std::shared_ptr<livekit::EncodedVideoSource> encoded_source_;
+  // A pipeline restart must not wait for an old send, or let it consume the restart signal.
+  std::atomic<std::uint64_t> pipeline_generation_{0U};
+  std::uint64_t capture_generation_ = 0U;
   bool awaiting_key_frame_ = true;
   // Only set while awaiting_key_frame_, by the first frame the wait discards or fails, so a slow
   // camera start doesn't count.
   std::optional<std::chrono::steady_clock::time_point> awaiting_since_;
-  // Set by a publish, which stalls the sample thread, so a gap right after it is expected.
+  // A publish can take longer than one frame, so a gap right after it is expected.
   bool just_published_ = false;
   // LiveKit asks once and then drops delta frames until a keyframe arrives, so keep asking the source.
   bool livekit_key_frame_request_pending_ = false;
