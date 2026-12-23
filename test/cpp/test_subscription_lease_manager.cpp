@@ -452,6 +452,8 @@ protected:
     return makeLeaseManager(*node_, *fake_room_connection_, std::move(access_policy), video_config, audio_config);
   }
 
+  SubscriptionLeaseManager makeManagerWithFailingTopics();
+
   std::shared_ptr<rclcpp::Node> node_;
   std::unique_ptr<FakeRoomConnection> fake_room_connection_;
   std::shared_ptr<FakeRoomConnectionState> state_;
@@ -852,6 +854,92 @@ TEST(SubscriptionLeaseManagerTest, DelayedHeartbeatCannotOverwriteANewerLeaseFor
   const auto status = sendHeartbeatAndExtractStatus(
     leases->manager, leases->state, "bob", makeHeartbeat({makeTopicDemand("/battery", 1000)}));
   EXPECT_EQ(status["delivery"]["interval_ms"], 100);
+}
+
+std::future<void> blockFirstStatus(FakeRoomConnectionState & state, std::promise<void> & release)
+{
+  auto entered = std::make_shared<std::promise<void>>();
+  state.publish_data_hook =
+    [first = std::make_shared<std::atomic<bool>>(true), entered, released = release.get_future().share()]() {
+      if (first->exchange(false)) {
+        entered->set_value();
+        released.wait();
+      }
+    };
+  return entered->get_future();
+}
+
+TEST(SubscriptionLeaseManagerTest, BlockedNotFoundStatusCannotOvertakeRecoveryForTheSameSession)
+{
+  auto leases = std::make_shared<ConcurrentLeases>();
+  std::promise<void> release;
+  auto entered = blockFirstStatus(leases->state, release);
+  DetachedTask missing(heartbeatTask(leases, "alice", {makeTopicDemand("/late")}, "tab"));
+  ASSERT_EQ(entered.wait_for(kConcurrencyTimeout), std::future_status::ready);
+  auto publisher = leases->advertise("/late");
+  DetachedTask recovered(heartbeatTask(leases, "", {makeTopicDemand("/late", 500)}, "tab"));
+  ASSERT_TRUE(spinUntil(leases->executor, [&]() { return publisher->get_subscription_count() == 1U; }));
+  EXPECT_FALSE(recovered.ready());
+  EXPECT_EQ(leases->session.publishedStatusCount(), 0U);
+  // Only this tab's status publication should wait. Other tabs still get replies.
+  ASSERT_TRUE(test_support::finishesWithin(
+    kConcurrencyTimeout, heartbeatTask(leases, "alice", {makeTopicDemand("/late", 100)}, "another-tab")));
+  EXPECT_EQ(leases->session.publishedStatusCount(), 1U);
+
+  release.set_value();
+  ASSERT_TRUE(missing.waitFor(kConcurrencyTimeout));
+  ASSERT_TRUE(recovered.waitFor(kConcurrencyTimeout));
+  missing.get();
+  recovered.get();
+  const auto & calls = leases->state.published_data_calls;
+  ASSERT_EQ(calls.size(), 3U);
+  const auto latest = nlohmann::json::parse(calls.back().payload);
+  EXPECT_EQ(latest.at("session_id"), "tab");
+  const auto active = extractStatusEntry(latest);
+  expectStatusEntry(active, "topic", "/late", "active");
+  EXPECT_EQ(active.at("delivery").at("interval_ms"), 100);
+  const auto error = extractStatusEntry(nlohmann::json::parse(calls[1].payload));
+  ASSERT_EQ(error.at("status"), "error");
+  EXPECT_EQ(error.at("error").at("reason"), "not_found");
+}
+
+TEST(SubscriptionLeaseManagerTest, StalledSenderAllowsOneWaiterAndStillProcessesOtherLeases)
+{
+  auto leases = std::make_shared<ConcurrentLeases>();
+  leases->advertise("/battery");
+  leases->advertise("/other");
+  test_support::ScopedLogCapture logs;
+  std::promise<void> release;
+  auto entered = blockFirstStatus(leases->state, release);
+  DetachedTask sender(heartbeatTask(leases, "alice", {makeTopicDemand("/first")}));
+  ASSERT_EQ(entered.wait_for(kConcurrencyTimeout), std::future_status::ready);
+
+  // Either worker can be the waiter. Once one returns, both status slots are occupied.
+  const auto renew = heartbeatTask(leases, "alice", {makeTopicDemand("/battery", 500)});
+  DetachedTask first(renew);
+  DetachedTask second(renew);
+  EXPECT_TRUE(waitUntil([&]() { return first.ready() || second.ready(); }, kConcurrencyTimeout));
+  EXPECT_NE(first.ready(), second.ready());
+  DetachedTask excess(heartbeatTask(leases, "alice", {makeTopicDemand("/battery", 100), makeTopicDemand("/other")}));
+  EXPECT_TRUE(excess.waitFor(kConcurrencyTimeout));
+  EXPECT_EQ(leases->session.publishedStatusCount(), 0U);
+
+  release.set_value();
+  for (const auto * task : {&sender, &first, &second, &excess}) {
+    ASSERT_TRUE(task->waitFor(kConcurrencyTimeout));
+    task->get();
+  }
+  EXPECT_EQ(logs.countLines({"event=subscription_status_skipped", "requester_identity=alice"}), 1U);
+  EXPECT_EQ(
+    leases->state.published_data_track_names, (std::vector<std::string>{"lkros.data.battery", "lkros.data.other"}));
+  const auto & calls = leases->state.published_data_calls;
+  ASSERT_EQ(calls.size(), 2U);
+  const auto waited = extractStatusEntry(nlohmann::json::parse(calls.back().payload));
+  EXPECT_EQ(waited.at("delivery").at("interval_ms"), 100);
+
+  const auto next =
+    sendHeartbeatAndExtractStatus(leases->manager, leases->state, "alice", makeHeartbeat({makeTopicDemand("/other")}));
+  expectStatusEntry(next, "topic", "/other", "active");
 }
 
 TEST(SubscriptionLeaseManagerTest, DelayedReportReflectsNewIntervalAndRecoveredTopic)
@@ -2255,7 +2343,7 @@ TEST_F(SubscriptionLeaseManagerHeartbeatTest, WarningSitesThrottleIndependentlyW
   EXPECT_EQ(logs.fieldValues({"subscription_status_publish_failed"}, "count"), first_line_count);
 }
 
-TEST_F(SubscriptionLeaseManagerHeartbeatTest, TopicResolutionFailureIsReportedAlongsideValidTargets)
+SubscriptionLeaseManager SubscriptionLeaseManagerHeartbeatTest::makeManagerWithFailingTopics()
 {
   class FailingTopics final : public rclcpp::node_interfaces::NodeTopics
   {
@@ -2264,8 +2352,11 @@ TEST_F(SubscriptionLeaseManagerHeartbeatTest, TopicResolutionFailureIsReportedAl
 
     std::string resolve_topic_name(const std::string & name, bool only_expand) const override
     {
-      if (name == "/broken" && !std::exchange(failed_, true)) {
-        throw std::runtime_error("simulated resolution failure");
+      if (name == "/broken") {
+        if (!std::exchange(failed_, true)) {
+          throw std::runtime_error("simulated resolution failure");
+        }
+        return "/recovered";
       }
       return NodeTopics::resolve_topic_name(name, only_expand);
     }
@@ -2274,17 +2365,51 @@ TEST_F(SubscriptionLeaseManagerHeartbeatTest, TopicResolutionFailureIsReportedAl
     mutable bool failed_ = false;
   };
 
-  rclcpp::executors::SingleThreadedExecutor executor;
-  executor.add_node(node_);
-  auto publisher = advertiseTopic<sensor_msgs::msg::BatteryState>(executor, node_, "/battery");
   auto topics =
     std::make_shared<FailingTopics>(node_->get_node_base_interface().get(), node_->get_node_timers_interface().get());
-  SubscriptionLeaseManager manager(
+  return SubscriptionLeaseManager(
     node_->get_node_parameters_interface(),
     topics,
     node_->get_node_graph_interface(),
     *fake_room_connection_,
     access_policy_);
+}
+
+TEST_F(SubscriptionLeaseManagerHeartbeatTest, LateResolutionFailureReflectsOnlyTheRequestersOwnRecovery)
+{
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node_);
+  auto publisher = advertiseTopic<sensor_msgs::msg::BatteryState>(executor, node_, "/recovered");
+  const auto heartbeat = makeHeartbeat({makeTopicDemand("/broken")});
+  const std::pair<std::string, bool> cases[] = {{"alice", false}, {"bob", false}, {"bob", true}};
+  for (const auto & [requester, older_alice_lease] : cases) {
+    auto manager = makeManagerWithFailingTopics();
+    if (older_alice_lease) {
+      const auto prior =
+        sendHeartbeatAndExtractStatus(manager, *state_, "alice", makeHeartbeat({makeTopicDemand("/recovered")}));
+      expectStatusEntry(prior, "topic", "/recovered", "active");
+    }
+    auto delayed = manager.acceptHeartbeat("alice", heartbeatPayloadBytes(heartbeat));
+    ASSERT_TRUE(delayed);
+    const auto active = sendHeartbeatAndExtractStatus(manager, *state_, requester, heartbeat);
+    expectStatusEntry(active, "topic", "/recovered", "active");
+    state_->published_data_calls.clear();
+    manager.completeHeartbeat(std::move(*delayed));
+    const auto latest = extractPublishedStatusEntry(*state_, "alice");
+    if (requester == "alice") {
+      EXPECT_EQ(latest, active);
+    } else {
+      EXPECT_EQ(latest.at("error").at("reason"), "not_found");
+    }
+  }
+}
+
+TEST_F(SubscriptionLeaseManagerHeartbeatTest, TopicResolutionFailureIsReportedAlongsideValidTargets)
+{
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node_);
+  auto publisher = advertiseTopic<sensor_msgs::msg::BatteryState>(executor, node_, "/battery");
+  auto manager = makeManagerWithFailingTopics();
   const auto envelope = sendHeartbeatAndExtractEnvelope(
     manager, *state_, "alice", makeHeartbeat({makeTopicDemand("/broken"), makeTopicDemand("/battery")}));
 
