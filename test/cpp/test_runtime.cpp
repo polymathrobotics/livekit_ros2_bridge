@@ -855,7 +855,8 @@ TEST_F(RuntimeTest, StalledSessionCannotOccupyEveryHeartbeatWorker)
     const std::string heartbeat = R"({"session_id":"tab","subscriptions":[{"kind":"topic","name":"/unknown"}]})";
     room.emitUserPacket(heartbeat, protocol::kHeartbeatTopic, "alice");
     ASSERT_TRUE(waitUntil([&]() { return !*first; }));
-    for (std::size_t i = 1; i < 64; ++i) {
+    constexpr std::size_t kLimit = 64;
+    for (std::size_t i = 1; i < kLimit; ++i) {
       room.emitUserPacket(heartbeat, protocol::kHeartbeatTopic, "");
     }
     // Retry if the burst still has all workers briefly in flight.

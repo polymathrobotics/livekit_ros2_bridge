@@ -168,9 +168,9 @@ private:
 
   struct StatusSender
   {
-    std::mutex mutex;
-    // Both fields are guarded by the manager mutex.
+    // All fields are guarded by the manager mutex.
     std::size_t workers = 0;  // One publisher and at most one waiter.
+    bool sending = false;
     bool skipped = false;
   };
 
@@ -194,6 +194,7 @@ private:
   mutable std::mutex mutex_;
   std::condition_variable state_changed_;
   using Recipient = std::pair<std::string, std::optional<std::string>>;
+  // Must remain node-based: reportHeartbeat holds iterators/references across unlocks and erases by iterator.
   std::map<Recipient, StatusSender> status_senders_;
   CallbackGate calls_;
   std::once_flag cleanup_;
@@ -236,7 +237,8 @@ private:
   void releaseTargetLocked(Subscriptions::iterator it);
   SubscriptionStatus status(const Subscription & subscription) const;
   void reportHeartbeat(AcceptedHeartbeat & accepted);
-  bool refreshStatusReport(const std::string & requester_identity, SubscriptionStatusReport & report) const;
+  bool refreshStatusReport(
+    const std::string & requester_identity, std::uint64_t admission_id, SubscriptionStatusReport & report) const;
   void appendUnsupportedStatus(
     SubscriptionStatusReport & report,
     const std::string & requester_identity,

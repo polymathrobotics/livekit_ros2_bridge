@@ -388,7 +388,9 @@ void SubscriptionLeaseManager::reportHeartbeat(AcceptedHeartbeat & accepted)
   if (calls_.isClosed() || accepted.expiry <= expiryCutoff()) {
     return;
   }
-  auto & sender = status_senders_[recipient];
+  const auto [sender_it, inserted] = status_senders_.try_emplace(recipient);
+  (void)inserted;
+  auto & sender = sender_it->second;
   if (sender.workers == 2U) {
     sender.skipped = true;
     lock.unlock();
@@ -403,22 +405,31 @@ void SubscriptionLeaseManager::reportHeartbeat(AcceptedHeartbeat & accepted)
     return;
   }
   ++sender.workers;
-  lock.unlock();
+  bool owns_send = false;
   ScopeExit release([&]() {
     if (!lock.owns_lock()) {
       lock.lock();
     }
     if (--sender.workers == 0U) {
-      status_senders_.erase(recipient);
+      status_senders_.erase(sender_it);
+    } else if (owns_send) {
+      sender.sending = false;
+      state_changed_.notify_all();
     }
   });
 
-  std::lock_guard<std::mutex> send(sender.mutex);
-  lock.lock();
-  if (calls_.isClosed() || accepted.expiry <= expiryCutoff()) {
+  const auto ready = [&]() { return calls_.isClosed() || accepted.expiry <= expiryCutoff() || !sender.sending; };
+  if (heartbeat_lease_duration_ == Clock::duration::zero()) {
+    state_changed_.wait(lock, ready);
+  } else {
+    state_changed_.wait_until(lock, accepted.expiry, ready);
+  }
+  if (calls_.isClosed() || accepted.expiry <= expiryCutoff() || sender.sending) {
     return;
   }
-  refreshStatusReport(accepted.requester_identity, report);
+  sender.sending = true;
+  owns_send = true;
+  refreshStatusReport(accepted.requester_identity, accepted.admission_id, report);
   do {
     sender.skipped = false;
     lock.unlock();
@@ -426,14 +437,16 @@ void SubscriptionLeaseManager::reportHeartbeat(AcceptedHeartbeat & accepted)
     lock.lock();
     // A skipped heartbeat may have fixed an error while the SDK was sending it.
     // Each correction turns at least one error into an active entry, so this is bounded.
+    // If publishData stalled past this heartbeat's own lease, leave recovery to the next heartbeat.
   } while (sender.skipped && !calls_.isClosed() && accepted.expiry > expiryCutoff() &&
-           refreshStatusReport(accepted.requester_identity, report));
+           refreshStatusReport(accepted.requester_identity, accepted.admission_id, report));
 }
 
 bool SubscriptionLeaseManager::refreshStatusReport(
-  const std::string & requester_identity, SubscriptionStatusReport & report) const
+  const std::string & requester_identity, std::uint64_t admission_id, SubscriptionStatusReport & report) const
 {
   bool recovered = false;
+  rclcpp::node_interfaces::NodeTopicsInterface::ConstSharedPtr topics;
   for (auto & entry : report.statuses) {
     std::string key;
     if (const auto * active = std::get_if<SubscriptionStatus>(&entry)) {
@@ -445,7 +458,9 @@ bool SubscriptionLeaseManager::refreshStatusReport(
       }
       // Errors carry the requested name. Resolution may now succeed, including ROS remapping.
       try {
-        const auto topics = node_interfaces_.get_node_topics_interface();
+        if (!topics) {
+          topics = node_interfaces_.get_node_topics_interface();
+        }
         key = makeKey(error.kind, resolveName(*topics, error.kind, error.name));
       } catch (const std::exception &) {
         continue;
@@ -454,8 +469,11 @@ bool SubscriptionLeaseManager::refreshStatusReport(
     const auto it = subscriptions_.find(key);
     if (it != subscriptions_.end() && it->second.hasLiveSubscription()) {
       const auto lease = it->second.leases.find(requester_identity);
-      if (lease != it->second.leases.end() && lease->second.expiry >= report.lease_expiry) {
-        recovered |= std::holds_alternative<SubscriptionErrorStatus>(entry);
+      const bool is_error = std::holds_alternative<SubscriptionErrorStatus>(entry);
+      const bool eligible = lease != it->second.leases.end() && (is_error ? lease->second.admission_id > admission_id
+                                                                          : lease->second.admission_id >= admission_id);
+      if (eligible) {
+        recovered |= is_error;
         entry = status(*it->second.subscription);
       }
     }

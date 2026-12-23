@@ -929,7 +929,9 @@ TEST(SubscriptionLeaseManagerTest, StalledSenderAllowsOneWaiterAndStillProcesses
     ASSERT_TRUE(task->waitFor(kConcurrencyTimeout));
     task->get();
   }
-  EXPECT_EQ(logs.countLines({"event=subscription_status_skipped", "requester_identity=alice"}), 1U);
+  EXPECT_EQ(
+    logs.countLines({"event=subscription_status_skipped", "reason=too_many_in_flight", "requester_identity=alice"}),
+    1U);
   EXPECT_EQ(
     leases->state.published_data_track_names, (std::vector<std::string>{"lkros.data.battery", "lkros.data.other"}));
   const auto & calls = leases->state.published_data_calls;
@@ -940,6 +942,117 @@ TEST(SubscriptionLeaseManagerTest, StalledSenderAllowsOneWaiterAndStillProcesses
   const auto next =
     sendHeartbeatAndExtractStatus(leases->manager, leases->state, "alice", makeHeartbeat({makeTopicDemand("/other")}));
   expectStatusEntry(next, "topic", "/other", "active");
+}
+
+TEST(SubscriptionLeaseManagerTest, ExpiredStatusWaiterExitsAndFreesSlotForFreshHeartbeat)
+{
+  auto leases = std::make_shared<ConcurrentLeases>(std::chrono::milliseconds(500));
+  leases->advertise("/battery");
+  test_support::ScopedLogCapture logs;
+  std::promise<void> release;
+  auto entered = blockFirstStatus(leases->state, release);
+  DetachedTask sender(heartbeatTask(leases, "alice", {makeTopicDemand("/first")}));
+  ASSERT_EQ(entered.wait_for(kConcurrencyTimeout), std::future_status::ready);
+
+  DetachedTask expired_waiter(heartbeatTask(leases, "alice", {makeTopicDemand("/wait_expired")}));
+  ASSERT_TRUE(expired_waiter.waitForStart(kConcurrencyTimeout));
+  EXPECT_FALSE(expired_waiter.waitFor(kBlockedObservationWindow));
+
+  // The waiting status worker exits at lease expiry even while the active sender stays blocked.
+  ASSERT_TRUE(expired_waiter.waitFor(kConcurrencyTimeout));
+  expired_waiter.get();
+
+  // Create /battery on Bob right before Alice's fresh heartbeat so Alice hits the fast path.
+  sendHeartbeat(leases->manager, leases->state, "bob", makeHeartbeat({makeTopicDemand("/battery", 500)}));
+  leases->state.published_data_calls.clear();
+  DetachedTask fresh_waiter(heartbeatTask(leases, "alice", {makeTopicDemand("/battery", 100)}));
+  DetachedTask probe(heartbeatTask(leases, "alice", {makeTopicDemand("/battery", 100)}));
+  ASSERT_TRUE(waitUntil([&]() { return fresh_waiter.ready() || probe.ready(); }, kConcurrencyTimeout));
+  EXPECT_NE(fresh_waiter.ready(), probe.ready());
+
+  release.set_value();
+  for (const auto * task : {&sender, &fresh_waiter, &probe}) {
+    ASSERT_TRUE(task->waitFor(kConcurrencyTimeout));
+    task->get();
+  }
+
+  EXPECT_EQ(logs.countLines({"event=subscription_status_skipped", "reason=too_many_in_flight"}), 1U);
+  const auto & calls = leases->state.published_data_calls;
+  ASSERT_EQ(calls.size(), 2U);
+  const auto fresh = extractStatusEntry(nlohmann::json::parse(calls.back().payload));
+  expectStatusEntry(fresh, "topic", "/battery", "active");
+  EXPECT_EQ(fresh.at("delivery").at("interval_ms"), 100);
+}
+
+TEST(SubscriptionLeaseManagerTest, PruneWakesZeroDurationStatusWaiterAndFreesSlot)
+{
+  auto leases = std::make_shared<ConcurrentLeases>(std::chrono::seconds(0));
+  leases->advertise("/battery");
+  std::promise<void> release;
+  auto entered = blockFirstStatus(leases->state, release);
+  DetachedTask sender(heartbeatTask(leases, "alice", {makeTopicDemand("/first")}));
+  ASSERT_EQ(entered.wait_for(kConcurrencyTimeout), std::future_status::ready);
+
+  // Fill the waiter slot and verify an extra heartbeat skips immediately.
+  const auto wait_task = heartbeatTask(leases, "alice", {makeTopicDemand("/wait_zero")});
+  DetachedTask first(wait_task);
+  DetachedTask second(wait_task);
+  ASSERT_TRUE(waitUntil([&]() { return first.ready() || second.ready(); }, kConcurrencyTimeout));
+  EXPECT_NE(first.ready(), second.ready());
+
+  // Prune wakes the zero-duration status waiter even while the active sender stays blocked.
+  leases->manager.pruneExpiredLeases();
+  ASSERT_TRUE(first.waitFor(kConcurrencyTimeout));
+  ASSERT_TRUE(second.waitFor(kConcurrencyTimeout));
+  first.get();
+  second.get();
+
+  // A fresh heartbeat can now claim the freed waiter slot and deliver status once sender finishes.
+  DetachedTask fresh(heartbeatTask(leases, "alice", {makeTopicDemand("/battery", 100)}));
+  DetachedTask probe(heartbeatTask(leases, "alice", {makeTopicDemand("/battery", 100)}));
+  ASSERT_TRUE(waitUntil([&]() { return fresh.ready() || probe.ready(); }, kConcurrencyTimeout));
+  EXPECT_NE(fresh.ready(), probe.ready());
+
+  release.set_value();
+  for (const auto * task : {&sender, &fresh, &probe}) {
+    ASSERT_TRUE(task->waitFor(kConcurrencyTimeout));
+    task->get();
+  }
+
+  const auto & calls = leases->state.published_data_calls;
+  ASSERT_EQ(calls.size(), 2U);
+  const auto status = extractStatusEntry(nlohmann::json::parse(calls.back().payload));
+  expectStatusEntry(status, "topic", "/battery", "active");
+  EXPECT_EQ(status.at("delivery").at("interval_ms"), 100);
+}
+
+TEST(SubscriptionLeaseManagerTest, ShutdownWakesWaitingStatusWorkerWithoutPublishing)
+{
+  auto leases = std::make_shared<ConcurrentLeases>();
+  auto publisher = leases->advertise("/battery");
+  std::promise<void> release;
+  auto entered = blockFirstStatus(leases->state, release);
+  DetachedTask sender(heartbeatTask(leases, "alice", {makeTopicDemand("/first")}));
+  ASSERT_EQ(entered.wait_for(kConcurrencyTimeout), std::future_status::ready);
+
+  const auto renew = heartbeatTask(leases, "alice", {makeTopicDemand("/battery", 500)});
+  DetachedTask first(renew);
+  DetachedTask second(renew);
+  ASSERT_TRUE(spinUntil(leases->executor, [&]() { return publisher->get_subscription_count() == 1U; }));
+  ASSERT_TRUE(waitUntil([&]() { return first.ready() || second.ready(); }, kConcurrencyTimeout));
+  EXPECT_NE(first.ready(), second.ready());
+
+  leases->manager.beginShutdown();
+  ASSERT_TRUE(first.waitFor(kConcurrencyTimeout));
+  ASSERT_TRUE(second.waitFor(kConcurrencyTimeout));
+  first.get();
+  second.get();
+
+  release.set_value();
+  ASSERT_TRUE(sender.waitFor(kConcurrencyTimeout));
+  sender.get();
+
+  EXPECT_EQ(leases->state.published_data_calls.size(), 1U);
 }
 
 TEST(SubscriptionLeaseManagerTest, SkippedRecoveryCorrectsInFlightErrorEvenWhenWaiterRequestsAnotherTopic)
