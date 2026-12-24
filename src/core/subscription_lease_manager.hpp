@@ -16,6 +16,7 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -23,6 +24,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -164,6 +166,14 @@ private:
     void applyInterval() const;
   };
 
+  struct StatusSender
+  {
+    // All fields are guarded by the manager mutex.
+    std::size_t workers = 0;  // One publisher and at most one waiter.
+    bool sending = false;
+    bool skipped = false;
+  };
+
   using Subscriptions = std::unordered_map<std::string, Target>;
 
   static constexpr auto kLogThrottle = std::chrono::seconds(5);
@@ -183,6 +193,9 @@ private:
 
   mutable std::mutex mutex_;
   std::condition_variable state_changed_;
+  using Recipient = std::pair<std::string, std::optional<std::string>>;
+  // Must remain node-based: reportHeartbeat holds iterators/references across unlocks and erases by iterator.
+  std::map<Recipient, StatusSender> status_senders_;
   CallbackGate calls_;
   std::once_flag cleanup_;
 
@@ -200,9 +213,24 @@ private:
   EventThrottle conflict_throttle_{kLogThrottle};
   EventThrottle unsupported_kind_throttle_{kLogThrottle};
   EventThrottle echo_once_send_failed_throttle_{kLogThrottle};
+  EventThrottle status_skipped_throttle_{kLogThrottle};
   EventThrottle status_publish_failed_throttle_{kLogThrottle};
 
   Clock::time_point expiryCutoff(Clock::time_point now = Clock::now()) const;
+
+  template <typename Predicate>
+  bool waitWhileLive(std::unique_lock<std::mutex> & lock, Clock::time_point expiry, Predicate ready)
+  {
+    const auto wake = [&]() { return calls_.isClosed() || expiry <= expiryCutoff() || ready(); };
+    if (heartbeat_lease_duration_ == Clock::duration::zero()) {
+      state_changed_.wait(lock, wake);
+    } else {
+      // Newer renewals can prevent prune from ever waking this older report.
+      state_changed_.wait_until(lock, expiry, wake);
+    }
+    return !calls_.isClosed() && expiry > expiryCutoff();
+  }
+
   std::optional<SubscriptionHeartbeat> parseHeartbeat(
     const std::string & requester_identity, const std::vector<std::uint8_t> & payload);
   std::optional<std::string> resolveIdentity(
@@ -223,14 +251,12 @@ private:
   void releaseTargetLocked(Subscriptions::iterator it);
   SubscriptionStatus status(const Subscription & subscription) const;
   void reportHeartbeat(AcceptedHeartbeat & accepted);
+  bool refreshStatusReport(const AcceptedHeartbeat & accepted, SubscriptionStatusReport & report) const;
   void appendUnsupportedStatus(
     SubscriptionStatusReport & report,
     const std::string & requester_identity,
     const UnsupportedSubscription & unsupported);
-  void publishStatusReport(
-    const std::string & requester_identity,
-    const std::optional<std::string> & session_id,
-    const SubscriptionStatusReport & report);
+  void publishStatusReport(const std::string & requester_identity, const SubscriptionStatusReport & report);
 };
 
 }  // namespace livekit_ros2_bridge
