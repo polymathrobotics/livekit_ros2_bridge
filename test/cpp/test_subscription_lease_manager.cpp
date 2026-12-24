@@ -1177,13 +1177,6 @@ TEST(SubscriptionLeaseManagerTest, ConcurrentWaiterWakesAfterFailedSetupRollback
   auto entered = std::make_shared<std::promise<void>>();
   std::promise<void> release;
   auto released = release.get_future().share();
-  bool release_sent = false;
-  ScopeExit unblock([&]() {
-    if (!release_sent) {
-      release_sent = true;
-      release.set_value();
-    }
-  });
   leases->state.unpublish_data_track_hook = [blocked_once, entered, released](const std::string &) {
     if (!blocked_once->exchange(true)) {
       entered->set_value();
@@ -1211,7 +1204,6 @@ TEST(SubscriptionLeaseManagerTest, ConcurrentWaiterWakesAfterFailedSetupRollback
   ASSERT_TRUE(bob.waitForStart(kConcurrencyTimeout));
   EXPECT_FALSE(bob.waitFor(kBlockedObservationWindow));
 
-  release_sent = true;
   release.set_value();
   ASSERT_TRUE(alice.waitFor(kConcurrencyTimeout));
   ASSERT_TRUE(bob.waitFor(kConcurrencyTimeout));
