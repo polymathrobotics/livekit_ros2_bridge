@@ -765,6 +765,7 @@ private:
       LogEvent(kLogger, "room_connect_failed")
         .field("reason", "exception")
         .fieldOr("url", config.url)
+        .field("token_present", !config.access_token.empty())
         .fieldException("error", std::current_exception())
         .error();
     }
@@ -793,26 +794,12 @@ private:
     livekit::RoomOptions options;
     options.auto_subscribe = false;
 
-    bool connected = false;
-    try {
-      connected = room.connect(config.url, config.access_token, options);
-      if (!connected) {
-        LogEvent(kLogger, "room_connect_failed")
-          .field("reason", "connect_returned_false")
-          .fieldOr("url", config.url)
-          .field("token_present", !config.access_token.empty())
-          .error();
-      }
-    } catch (...) {
+    if (!room.connect(config.url, config.access_token, options)) {
       LogEvent(kLogger, "room_connect_failed")
-        .field("reason", "exception")
+        .field("reason", "connect_returned_false")
         .fieldOr("url", config.url)
         .field("token_present", !config.access_token.empty())
-        .fieldException("error", std::current_exception())
         .error();
-    }
-
-    if (!connected) {
       return {};
     }
 
