@@ -158,6 +158,9 @@ public:
   bool registerRpc(const std::string & method, livekit::LocalParticipant::RpcHandler handler) override
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (state->started && !state->stopped) {
+      return false;
+    }
     state->registered_rpc_methods.push_back(method);
     const bool registration_rejected =
       std::find(state->rejected_rpc_methods.begin(), state->rejected_rpc_methods.end(), method) !=

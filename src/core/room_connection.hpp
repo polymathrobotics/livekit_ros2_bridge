@@ -30,6 +30,8 @@ namespace livekit
 class LocalAudioTrack;
 class LocalDataTrack;
 class LocalVideoTrack;
+class Room;
+class RoomDelegate;
 struct LocalDataTrackTryPushError;
 template <typename T, typename E>
 class Result;
@@ -107,10 +109,12 @@ public:
   // Stops the active room and waits for the connection task to exit.
   virtual void stop() = 0;
 
-  // A false return means active SDK registration failed; the handler remains saved for the next connection.
+  // Saves a handler before start(). Returns false from start() until stop() returns.
+  // The connection task registers methods with the SDK, before reporting Connected.
   virtual bool registerRpc(const std::string & method, livekit::LocalParticipant::RpcHandler handler) = 0;
 
-  // Forgets the saved registration. The SDK may still invoke a retained handler until stop().
+  // Called after closing handler admission. Cancels unfinished activation and forgets the saved
+  // registration. The SDK may still invoke a retained handler until stop().
   virtual void unregisterRpc(const std::string & method) = 0;
 
   // Publish calls require an active local participant and may throw while disconnected.
@@ -183,5 +187,12 @@ public:
 };
 
 std::unique_ptr<RoomConnection> createRoomConnection();
+
+// A successful connect returns the local participant's registration function. An empty function
+// signals connection failure. Keeping the two blocking SDK operations here lets tests drive room
+// events and registration independently without a LiveKit server.
+using RegisterRpcMethod = std::function<void(const std::string &, livekit::LocalParticipant::RpcHandler)>;
+using ConnectRoom = std::function<RegisterRpcMethod(livekit::Room &, livekit::RoomDelegate &, const LiveKitConfig &)>;
+std::unique_ptr<RoomConnection> createRoomConnection(ConnectRoom connect_room);
 
 }  // namespace livekit_ros2_bridge
