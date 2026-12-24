@@ -50,7 +50,6 @@ namespace
 const auto kLogger = rclcpp::get_logger("livekit_ros2_bridge.subscription_lease_manager");
 constexpr const char * kLeaseExpiredReason = "lease_expired";
 constexpr const char * kLeaseSupersededError = "Subscription request was superseded after a failed setup.";
-constexpr const char * kShutdownError = "Subscription registry is shut down.";
 
 void logSubscriptionPruned(const std::string & resource, SubscriptionTargetKind kind)
 {
@@ -373,12 +372,11 @@ void SubscriptionLeaseManager::reportHeartbeat(AcceptedHeartbeat & accepted)
       continue;
     }
     auto & demand = std::get<ResolvedDemand>(entry);
-    try {
-      report.statuses.emplace_back(ensure(accepted.requester_identity, demand, accepted.expiry, accepted.admission_id));
-    } catch (const std::exception & exc) {
-      report.statuses.emplace_back(SubscriptionErrorStatus{
-        demand.kind, demand.requested_name, "", std::nullopt, SubscriptionErrorReason::NotFound, exc.what()});
+    auto status_entry = ensure(accepted, demand);
+    if (!status_entry) {
+      return;
     }
+    report.statuses.emplace_back(std::move(*status_entry));
   }
   for (const auto & unsupported : accepted.unsupported) {
     appendUnsupportedStatus(report, accepted.requester_identity, unsupported);
@@ -595,30 +593,32 @@ void SubscriptionLeaseManager::releaseTargetLocked(Subscriptions::iterator it)
   state_changed_.notify_all();
 }
 
-SubscriptionStatus SubscriptionLeaseManager::ensure(
-  const std::string & requester_identity, ResolvedDemand & demand, Clock::time_point expiry, std::uint64_t admission_id)
+std::optional<SubscriptionStatusEntry> SubscriptionLeaseManager::ensure(
+  const AcceptedHeartbeat & accepted, ResolvedDemand & demand)
 {
+  const auto makeNotFoundError = [&](std::string message) {
+    return SubscriptionErrorStatus{
+      demand.kind, demand.requested_name, "", std::nullopt, SubscriptionErrorReason::NotFound, std::move(message)};
+  };
+
   std::unique_lock<std::mutex> lock(mutex_);
   const auto ready = [&]() {
     const auto it = subscriptions_.find(demand.key);
-    return calls_.isClosed() || expiry <= expiryCutoff() || it == subscriptions_.end() || !it->second.busy ||
-           it->second.leases.count(requester_identity) == 0U;
+    return calls_.isClosed() || accepted.expiry <= expiryCutoff() || it == subscriptions_.end() || !it->second.busy ||
+           it->second.leases.count(accepted.requester_identity) == 0U;
   };
   if (heartbeat_lease_duration_ == Clock::duration::zero()) {
     state_changed_.wait(lock, ready);
   } else {
     // Newer renewals can prevent prune from ever waking this older report.
-    state_changed_.wait_until(lock, expiry, ready);
+    state_changed_.wait_until(lock, accepted.expiry, ready);
   }
-  if (calls_.isClosed()) {
-    throw std::runtime_error(kShutdownError);
-  }
-  if (expiry <= expiryCutoff()) {
-    throw std::runtime_error(kLeaseExpiredReason);
+  if (calls_.isClosed() || accepted.expiry <= expiryCutoff()) {
+    return std::nullopt;
   }
   const auto it = subscriptions_.find(demand.key);
-  if (it == subscriptions_.end() || it->second.leases.count(requester_identity) == 0U) {
-    throw std::runtime_error(kLeaseSupersededError);
+  if (it == subscriptions_.end() || it->second.leases.count(accepted.requester_identity) == 0U) {
+    return makeNotFoundError(kLeaseSupersededError);
   }
 
   auto & target = it->second;
@@ -641,8 +641,8 @@ SubscriptionStatus SubscriptionLeaseManager::ensure(
       std::lock_guard<std::mutex> guard(mutex_);
       if (const auto target_it = subscriptions_.find(demand.key); target_it != subscriptions_.end()) {
         // Roll back only this admission. A newer heartbeat may have renewed it during setup.
-        const auto lease = target_it->second.leases.find(requester_identity);
-        if (lease != target_it->second.leases.end() && lease->second.admission_id == admission_id) {
+        const auto lease = target_it->second.leases.find(accepted.requester_identity);
+        if (lease != target_it->second.leases.end() && lease->second.admission_id == accepted.admission_id) {
           target_it->second.leases.erase(lease);
         }
         releaseTargetLocked(target_it);
@@ -655,23 +655,27 @@ SubscriptionStatus SubscriptionLeaseManager::ensure(
   }
 
   // The original lease may have expired while a newer heartbeat renewed this same target.
-  const auto requireLiveTarget = [&]() {
+  const auto targetIsLive = [&]() {
     if (calls_.isClosed()) {
-      throw std::runtime_error(kShutdownError);
+      return false;
     }
     removeExpiredLeases(target.leases, expiryCutoff());
-    if (target.lease_epoch != epoch || target.leases.empty()) {
-      throw std::runtime_error(kLeaseExpiredReason);
-    }
+    return target.lease_epoch == epoch && !target.leases.empty();
   };
   const bool retry = pending != nullptr;
   if (!retry) {
-    resolveDemandDelivery(demand);
+    try {
+      resolveDemandDelivery(demand);
+    } catch (const std::exception & exc) {
+      return makeNotFoundError(exc.what());
+    }
   }
-  int interval_ms;
+  int interval_ms = 0;
   {
     std::lock_guard<std::mutex> guard(mutex_);
-    requireLiveTarget();
+    if (!targetIsLive()) {
+      return std::nullopt;
+    }
     interval_ms = minimumIntervalMs(target.leases);
   }
   try {
@@ -680,20 +684,22 @@ SubscriptionStatus SubscriptionLeaseManager::ensure(
     } else {
       pending = std::make_unique<Subscription>(createSubscription(demand, interval_ms));
     }
-  } catch (...) {
+  } catch (const std::exception & exc) {
     LogEvent(kLogger, retry ? "subscription_renew_failed" : "subscription_create_failed")
       .field("resource", demand.name)
       .fieldEnum("kind", demand.kind)
-      .field("requester_identity", requester_identity)
-      .fieldException("error", std::current_exception())
+      .field("requester_identity", accepted.requester_identity)
+      .fieldQuoted("error", exc.what())
       .warn();
-    throw;
+    return makeNotFoundError(exc.what());
   }
 
   SubscriptionStatus result;
   {
     std::lock_guard<std::mutex> guard(mutex_);
-    requireLiveTarget();
+    if (!targetIsLive()) {
+      return std::nullopt;
+    }
     target.subscription = std::move(pending);
     target.subscription->lease_epoch = epoch;
     target.busy = false;
@@ -707,7 +713,7 @@ SubscriptionStatus SubscriptionLeaseManager::ensure(
       .field("resource", demand.name)
       .fieldEnum("kind", demand.kind)
       .fieldEnum("delivery", result.delivery)
-      .field("requester_identity", requester_identity)
+      .field("requester_identity", accepted.requester_identity)
       .info();
   }
   return result;

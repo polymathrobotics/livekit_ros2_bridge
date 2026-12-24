@@ -219,11 +219,7 @@ private:
     SubscriptionTargetKind kind, const std::string & name, const std::string & requester_identity);
   void resolveDemandDelivery(ResolvedDemand & demand) const;
   Subscription createSubscription(const ResolvedDemand & demand, int interval_ms);
-  SubscriptionStatus ensure(
-    const std::string & requester_identity,
-    ResolvedDemand & demand,
-    Clock::time_point expiry,
-    std::uint64_t admission_id);
+  std::optional<SubscriptionStatusEntry> ensure(const AcceptedHeartbeat & accepted, ResolvedDemand & demand);
   void releaseTargetLocked(Subscriptions::iterator it);
   SubscriptionStatus status(const Subscription & subscription) const;
   void reportHeartbeat(AcceptedHeartbeat & accepted);
