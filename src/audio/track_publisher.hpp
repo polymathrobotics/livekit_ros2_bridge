@@ -40,14 +40,15 @@ public:
   // Backoff before a capture retries the publish after a LiveKit publish failure.
   static constexpr std::chrono::milliseconds kDefaultPublishRetryInterval{250};
 
-  static std::shared_ptr<TrackPublisher> create(RoomConnection & connection, StreamSpec spec, ForwardingLease lease);
+  static std::shared_ptr<TrackPublisher> create(
+    RoomConnection & connection, StreamSpec spec, const ForwardingLease & lease);
 
   // Does not start a GStreamer input stream.
   TrackPublisher(
     RoomConnection & connection,
     StreamSpec spec,
     std::chrono::milliseconds publish_retry_interval = kDefaultPublishRetryInterval,
-    ForwardingLease lease = {});
+    const ForwardingLease & lease = {});
 
   ~TrackPublisher();
 

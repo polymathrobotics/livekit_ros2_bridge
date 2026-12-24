@@ -231,7 +231,8 @@ std::optional<SubscriptionLeaseManager::AcceptedHeartbeat> SubscriptionLeaseMana
       removeExpiredLeases(target.leases, expiryCutoff(received_at));
       if (target.leases.empty()) {
         if (target.subscription || target.busy) {
-          // The old publisher can still be running. Only its replacement gets the new deadline.
+          // The old publisher can still be running. Expire it and give its replacement a new handle.
+          target.forwarding.setExpiry(Clock::time_point::min());
           target.forwarding = {};
         }
         ++target.lease_epoch;
@@ -537,7 +538,7 @@ EchoOnceResult SubscriptionLeaseManager::echoCachedMessage(
       return EchoOnceResult::None;
     }
     const auto it = subscriptions_.find(key);
-    if (it == subscriptions_.end() || !it->second.hasLiveSubscription()) {
+    if (it == subscriptions_.end() || !it->second.hasLiveSubscription() || it->second.forwarding.expired()) {
       return EchoOnceResult::None;
     }
 
@@ -926,6 +927,9 @@ void SubscriptionLeaseManager::beginShutdown()
 {
   std::lock_guard<std::mutex> lock(mutex_);
   if (calls_.close()) {
+    for (auto & [key, target] : subscriptions_) {
+      target.forwarding.setExpiry(Clock::time_point::min());
+    }
     state_changed_.notify_all();
   }
 }

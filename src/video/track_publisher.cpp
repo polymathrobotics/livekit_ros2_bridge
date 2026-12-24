@@ -148,9 +148,9 @@ std::shared_ptr<TrackPublisher> TrackPublisher::create(
   RoomConnection & connection,
   StreamSpec spec,
   const SubscriptionQosConfig * qos_config,
-  ForwardingLease lease)
+  const ForwardingLease & lease)
 {
-  auto publisher = std::make_shared<TrackPublisher>(connection, std::move(spec), nullptr, nullptr, std::move(lease));
+  auto publisher = std::make_shared<TrackPublisher>(connection, std::move(spec), nullptr, nullptr, lease);
   if (std::holds_alternative<OtherInput>(publisher->spec_.input)) {
     auto stream = std::make_unique<GStreamerStream>(publisher->spec_, *publisher);
     stream->start();
@@ -169,10 +169,10 @@ TrackPublisher::TrackPublisher(
   StreamSpec spec,
   EncodedFeedbackReader read_encoded_feedback,
   NowProvider now_provider,
-  ForwardingLease lease)
+  const ForwardingLease & lease)
 : connection_(connection)
 , spec_(std::move(spec))
-, lease_(std::move(lease))
+, lease_(lease)
 , read_encoded_feedback_(std::move(read_encoded_feedback))
 , now_provider_(std::move(now_provider))
 {
@@ -239,10 +239,10 @@ void TrackPublisher::capture(const livekit::VideoFrame & frame, std::int64_t tim
     tryUnpublish(connection_, track_);
     track_.reset();
     source_.reset();
-    auto source = std::make_shared<livekit::VideoSource>(width, height);
     if (lease_.expired()) {
       return;
     }
+    auto source = std::make_shared<livekit::VideoSource>(width, height);
     auto track =
       connection_.publishVideoTrack(spec_.track_name, source, publishOptionsWithFrameMetadata(spec_.publish_options));
     source_ = std::move(source);

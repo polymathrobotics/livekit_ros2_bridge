@@ -56,10 +56,9 @@ void tryUnpublish(RoomConnection & connection, const std::shared_ptr<livekit::Lo
 }  // namespace
 
 std::shared_ptr<TrackPublisher> TrackPublisher::create(
-  RoomConnection & connection, StreamSpec spec, ForwardingLease lease)
+  RoomConnection & connection, StreamSpec spec, const ForwardingLease & lease)
 {
-  auto publisher =
-    std::make_shared<TrackPublisher>(connection, std::move(spec), kDefaultPublishRetryInterval, std::move(lease));
+  auto publisher = std::make_shared<TrackPublisher>(connection, std::move(spec), kDefaultPublishRetryInterval, lease);
   auto stream = std::make_unique<GStreamerStream>(publisher->spec_, *publisher);
   stream->start();
   publisher->gstreamer_stream_ = std::move(stream);
@@ -67,10 +66,13 @@ std::shared_ptr<TrackPublisher> TrackPublisher::create(
 }
 
 TrackPublisher::TrackPublisher(
-  RoomConnection & connection, StreamSpec spec, std::chrono::milliseconds publish_retry_interval, ForwardingLease lease)
+  RoomConnection & connection,
+  StreamSpec spec,
+  std::chrono::milliseconds publish_retry_interval,
+  const ForwardingLease & lease)
 : connection_(connection)
 , spec_(std::move(spec))
-, lease_(std::move(lease))
+, lease_(lease)
 , publish_retry_interval_(publish_retry_interval)
 {}
 

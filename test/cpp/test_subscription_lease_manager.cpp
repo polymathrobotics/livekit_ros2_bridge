@@ -1537,12 +1537,14 @@ TEST(SubscriptionLeaseManagerTest, PruneRetiresOldPublicationBeforeNewLeaseCompl
   const std::string topic = "/battery/prune_after_gap";
   auto publisher = leases.advertise(topic, rclcpp::QoS(1).transient_local());
   const auto payload = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand(topic)}));
+  ASSERT_TRUE(publishUntil(leases.executor, publisher, makeBatteryState(), [&]() {
+    leases.manager.handleHeartbeatPayload("alice", payload);
+    return !leases.state.pushed_data_track_frames.empty();
+  }));
   auto alice = leases.manager.acceptHeartbeat("alice", payload);
   ASSERT_TRUE(alice);
   const auto expiry = alice->expiry;
   leases.manager.completeHeartbeat(std::move(*alice));
-  ASSERT_TRUE(publishUntil(
-    leases.executor, publisher, makeBatteryState(), [&]() { return !leases.state.pushed_data_track_frames.empty(); }));
 
   // Cleanup may be stuck on another track. Neither expiry nor a new admission can
   // leave the old publisher forwarding fresh samples.
@@ -1569,7 +1571,32 @@ TEST(SubscriptionLeaseManagerTest, PruneRetiresOldPublicationBeforeNewLeaseCompl
   EXPECT_TRUE(leases.state.sent_byte_streams.empty());
   EXPECT_EQ(leases.state.published_data_track_names.size(), 2U);
   EXPECT_EQ(leases.state.unpublished_data_track_names.size(), 1U);
-  EXPECT_TRUE(publishUntil(leases.executor, publisher, makeBatteryState(), forwarded));
+  EXPECT_TRUE(publishUntil(leases.executor, publisher, makeBatteryState(), [&]() {
+    leases.manager.handleHeartbeatPayload("bob", payload);
+    return forwarded();
+  }));
+  EXPECT_EQ(leases.state.published_data_track_names.size(), 2U);
+}
+
+TEST(SubscriptionLeaseManagerTest, BeginShutdownStopsForwardingBeforeTeardown)
+{
+  ConcurrentLeases leases;
+  const std::string topic = "/battery/shutdown_stops_forwarding";
+  auto publisher = leases.advertise(topic);
+  const auto payload = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand(topic)}));
+  leases.manager.handleHeartbeatPayload("alice", payload);
+  ASSERT_TRUE(publishUntil(
+    leases.executor, publisher, makeBatteryState(), [&]() { return !leases.state.pushed_data_track_frames.empty(); }));
+
+  const auto frame_count = leases.state.pushed_data_track_frames.size();
+  leases.manager.beginShutdown();
+  EXPECT_TRUE(leases.state.unpublished_data_track_names.empty());
+  EXPECT_FALSE(publishUntil(
+    leases.executor,
+    publisher,
+    makeBatteryState(),
+    [&]() { return leases.state.pushed_data_track_frames.size() > frame_count; },
+    std::chrono::milliseconds(80)));
 }
 
 TEST(SubscriptionLeaseManagerTest, NewHeartbeatReplacesExpiredPublicationInPlaceBeforePrune)
@@ -1578,13 +1605,15 @@ TEST(SubscriptionLeaseManagerTest, NewHeartbeatReplacesExpiredPublicationInPlace
   const std::string topic = "/battery/replace_in_place";
   const std::string track_name = "lkros.data.battery.replace_in_place";
   auto publisher = leases.advertise(topic, rclcpp::QoS(1).transient_local());
-  auto alice =
-    leases.manager.acceptHeartbeat("alice", heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand(topic, 50)})));
+  const auto alice_payload = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand(topic, 50)}));
+  ASSERT_TRUE(publishUntil(leases.executor, publisher, makeBatteryState(), [&]() {
+    leases.manager.handleHeartbeatPayload("alice", alice_payload);
+    return !leases.state.pushed_data_track_frames.empty();
+  }));
+  auto alice = leases.manager.acceptHeartbeat("alice", alice_payload);
   ASSERT_TRUE(alice);
   const auto expiry = alice->expiry;
   leases.manager.completeHeartbeat(std::move(*alice));
-  ASSERT_TRUE(publishUntil(
-    leases.executor, publisher, makeBatteryState(), [&]() { return !leases.state.pushed_data_track_frames.empty(); }));
 
   // Bob arrives after Alice expires while the ROS publisher is still alive and prune has not run.
   std::this_thread::sleep_until(expiry);

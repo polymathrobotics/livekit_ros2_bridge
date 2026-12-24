@@ -316,12 +316,12 @@ DataTrackPublisher::DataTrackPublisher(
   rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
   RoomConnection & room_connection,
   const SubscriptionQosConfig * qos_config,
-  ForwardingLease lease)
+  const ForwardingLease & lease)
 : topics_(std::move(topics))
 , graph_(std::move(graph))
 , room_connection_(room_connection)
 , qos_config_(qos_config)
-, lease_(std::move(lease))
+, lease_(lease)
 , ros_topic_(std::move(ros_topic))
 , interface_type_(std::move(interface_type))
 , track_name_(makeTrackName(ros_topic_))

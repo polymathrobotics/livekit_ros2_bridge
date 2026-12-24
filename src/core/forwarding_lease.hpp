@@ -22,10 +22,15 @@ namespace livekit_ros2_bridge
 {
 
 // Copies share the target's deadline so forwarding can stop even when teardown is blocked.
+// Copy-only so moving a lease never leaves a moved-from instance with a null handle.
 class ForwardingLease final
 {
 public:
   using Clock = std::chrono::steady_clock;
+
+  ForwardingLease() = default;
+  ForwardingLease(const ForwardingLease &) = default;
+  ForwardingLease & operator=(const ForwardingLease &) = default;
 
   void setExpiry(Clock::time_point expiry)
   {

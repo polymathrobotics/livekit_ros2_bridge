@@ -52,7 +52,7 @@ public:
     rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
     RoomConnection & room_connection,
     const SubscriptionQosConfig * qos_config,
-    ForwardingLease lease = {});
+    const ForwardingLease & lease = {});
 
   ~DataTrackPublisher();
 
