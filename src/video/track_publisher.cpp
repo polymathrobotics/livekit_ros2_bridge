@@ -147,9 +147,10 @@ std::shared_ptr<TrackPublisher> TrackPublisher::create(
     rclcpp::node_interfaces::NodeGraphInterface> node_interfaces,
   RoomConnection & connection,
   StreamSpec spec,
-  const SubscriptionQosConfig * qos_config)
+  const SubscriptionQosConfig * qos_config,
+  const ForwardingLease & lease)
 {
-  auto publisher = std::make_shared<TrackPublisher>(connection, std::move(spec));
+  auto publisher = std::make_shared<TrackPublisher>(connection, std::move(spec), nullptr, nullptr, lease);
   if (std::holds_alternative<OtherInput>(publisher->spec_.input)) {
     auto stream = std::make_unique<GStreamerStream>(publisher->spec_, *publisher);
     stream->start();
@@ -164,9 +165,14 @@ std::shared_ptr<TrackPublisher> TrackPublisher::create(
 }
 
 TrackPublisher::TrackPublisher(
-  RoomConnection & connection, StreamSpec spec, EncodedFeedbackReader read_encoded_feedback, NowProvider now_provider)
+  RoomConnection & connection,
+  StreamSpec spec,
+  EncodedFeedbackReader read_encoded_feedback,
+  NowProvider now_provider,
+  const ForwardingLease & lease)
 : connection_(connection)
 , spec_(std::move(spec))
+, lease_(lease)
 , read_encoded_feedback_(std::move(read_encoded_feedback))
 , now_provider_(std::move(now_provider))
 {
@@ -218,7 +224,7 @@ PipelineCallbacks TrackPublisher::makeEncodedPipelineCallbacks(
 void TrackPublisher::capture(const livekit::VideoFrame & frame, std::int64_t timestamp_us)
 {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (closed_) {
+  if (closed_ || lease_.expired()) {
     return;
   }
 
@@ -227,9 +233,14 @@ void TrackPublisher::capture(const livekit::VideoFrame & frame, std::int64_t tim
   if (source_ == nullptr || source_->width() != width || source_->height() != height) {
     const bool republish = published_once_;
 
-    tryUnpublish(connection_, track_);
-    track_.reset();
-    source_.reset();
+    if (track_ != nullptr) {
+      tryUnpublish(connection_, track_);
+      track_.reset();
+      source_.reset();
+      if (lease_.expired()) {
+        return;
+      }
+    }
     auto source = std::make_shared<livekit::VideoSource>(width, height);
     auto track =
       connection_.publishVideoTrack(spec_.track_name, source, publishOptionsWithFrameMetadata(spec_.publish_options));
@@ -244,6 +255,10 @@ void TrackPublisher::capture(const livekit::VideoFrame & frame, std::int64_t tim
         .field("width", width)
         .field("height", height)
         .info();
+    }
+    // Publishing the new track can block past the deadline.
+    if (lease_.expired()) {
+      return;
     }
   }
 
@@ -270,6 +285,11 @@ bool TrackPublisher::captureEncoded(
     if (closed_) {
       return false;
     }
+    if (lease_.expired()) {
+      // A dropped frame breaks the delta chain even if the lease is renewed before teardown.
+      awaitKeyFrameLocked();
+      return false;
+    }
     // A track keeps the codec it was published with, and LiveKit rejects every frame in another one.
     // Restarting the pipeline or asking the source for a keyframe can't help, so drop the frames
     // without either; if the source goes back to the original codec, it resumes at a keyframe.
@@ -280,7 +300,7 @@ bool TrackPublisher::captureEncoded(
     }
     sent = captureEncodedLocked(std::move(encoded), discontinuous);
     // A viewer's request shares the throttle with discarded frames.
-    key_frame_needed = (!sent || livekit_key_frame_request_pending_) && keyFrameRequestDueLocked();
+    key_frame_needed = (!sent || livekit_key_frame_request_pending_) && !lease_.expired() && keyFrameRequestDueLocked();
     if (key_frame_needed && livekit_key_frame_request_pending_) {
       logViewerKeyFrameRequestLocked();
     }
@@ -320,6 +340,9 @@ bool TrackPublisher::captureEncodedLocked(EncodedVideoFrame encoded, bool discon
 
   if (encoded_source_ == nullptr) {
     publishEncodedSourceLocked(encoded.codec, frame.width, frame.height);
+    if (lease_.expired()) {
+      return false;
+    }
   }
   if (encoded.lacks_parameter_sets && !parameter_sets_warning_logged_) {
     parameter_sets_warning_logged_ = true;

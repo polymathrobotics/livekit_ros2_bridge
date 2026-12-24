@@ -30,6 +30,7 @@
 
 #include "audio/stream_spec.hpp"
 #include "core/access_policy.hpp"
+#include "core/forwarding_lease.hpp"
 #include "protocol/echo_once.hpp"
 #include "protocol/subscriptions.hpp"
 #include "rclcpp/node_interfaces/node_graph_interface.hpp"
@@ -145,6 +146,7 @@ private:
   {
     // Admission can precede the first worker, so a missing subscription can also mean idle.
     std::map<std::string, Lease> leases;
+    ForwardingLease forwarding;
     std::unique_ptr<Subscription> subscription;
     bool busy = false;  // A worker owns this key for creation, retry, or teardown outside the lock.
 
@@ -163,7 +165,7 @@ private:
       return !busy && (leases.empty() || (subscription && subscription->lease_epoch != lease_epoch));
     }
 
-    void applyInterval() const;
+    void applyLeases(Clock::duration duration);
   };
 
   struct StatusSender
@@ -246,7 +248,7 @@ private:
   EchoOnceResult echoCachedMessage(
     SubscriptionTargetKind kind, const std::string & name, const std::string & requester_identity);
   void resolveDemandDelivery(ResolvedDemand & demand) const;
-  Subscription createSubscription(const ResolvedDemand & demand, int interval_ms);
+  Subscription createSubscription(const ResolvedDemand & demand, int interval_ms, const ForwardingLease & forwarding);
   std::optional<SubscriptionStatusEntry> ensure(const AcceptedHeartbeat & accepted, ResolvedDemand & demand);
   void releaseTargetLocked(Subscriptions::iterator it);
   SubscriptionStatus status(const Subscription & subscription) const;

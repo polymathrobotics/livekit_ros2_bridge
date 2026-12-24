@@ -14,6 +14,7 @@
 
 #include "core/data_track_publisher.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -68,8 +69,14 @@ public:
   class State final
   {
   public:
-    State(std::string ros_topic, std::string track_name, int interval_ms, RoomConnection & room_connection)
+    State(
+      std::string ros_topic,
+      std::string track_name,
+      int interval_ms,
+      RoomConnection & room_connection,
+      const ForwardingLease & lease)
     : room_connection_(room_connection)
+    , lease_(lease)
     , ros_topic_(std::move(ros_topic))
     , track_name_(std::move(track_name))
     , track_(room_connection_.publishDataTrack(track_name_))
@@ -89,8 +96,7 @@ public:
 
     void setTransientLocal(bool transient_local)
     {
-      std::lock_guard<std::mutex> lock(state_mutex_);
-      is_transient_local_ = transient_local;
+      is_transient_local_.store(transient_local, std::memory_order_release);
     }
 
     void setIntervalMs(int interval_ms)
@@ -101,8 +107,7 @@ public:
 
     bool isTransientLocal() const
     {
-      std::lock_guard<std::mutex> lock(state_mutex_);
-      return is_transient_local_;
+      return is_transient_local_.load(std::memory_order_acquire);
     }
 
     std::shared_ptr<const std::vector<std::uint8_t>> cachedCdr() const
@@ -114,16 +119,25 @@ public:
     void push(const rclcpp::SerializedMessage & message)
     {
       const auto & cdr = message.get_rcl_serialized_message();
+      std::shared_ptr<const std::vector<std::uint8_t>> cached;
+      if (is_transient_local_.load(std::memory_order_acquire)) {
+        // Build the buffer once outside state_mutex_ and share it immutably; echo-once reads and
+        // the byte-stream send then alias this buffer instead of deep-copying the CDR.
+        cached = std::make_shared<const std::vector<std::uint8_t>>(cdr.buffer, cdr.buffer + message.size());
+      }
 
       {
         std::lock_guard<std::mutex> lock(state_mutex_);
 
-        if (is_transient_local_) {
-          // Build the buffer once and share it immutably; echo-once reads and the byte-stream
-          // send then alias this buffer instead of deep-copying the (possibly large) CDR.
-          cached_cdr_ = std::make_shared<const std::vector<std::uint8_t>>(cdr.buffer, cdr.buffer + message.size());
+        if (cached != nullptr) {
+          cached_cdr_ = std::move(cached);
         }
 
+        // A renewal received on time may still be resolving this topic. Keep its latest
+        // transient sample, but do not forward or advance the throttle until renewed.
+        if (lease_.expired()) {
+          return;
+        }
         if (interval_ms_ != 0) {
           const auto now = std::chrono::steady_clock::now();
           if (!last_push_at_) {
@@ -173,17 +187,18 @@ public:
 
   private:
     RoomConnection & room_connection_;
+    ForwardingLease lease_;
     std::string ros_topic_;
     std::string track_name_;
     std::shared_ptr<livekit::LocalDataTrack> track_;
 
     // Per publication, so a failing topic is counted on its own.
     EventThrottle push_failed_throttle_{kLogThrottle};
+    std::atomic<bool> is_transient_local_{false};
 
     mutable std::mutex state_mutex_;
     int interval_ms_ = 0;
     std::optional<std::chrono::steady_clock::time_point> last_push_at_;
-    bool is_transient_local_ = false;
     std::shared_ptr<const std::vector<std::uint8_t>> cached_cdr_;
   };
 
@@ -195,14 +210,15 @@ public:
     rclcpp::node_interfaces::NodeTopicsInterface::SharedPtr topics,
     rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
     RoomConnection & room_connection,
-    const SubscriptionQosConfig * qos_config)
+    const SubscriptionQosConfig * qos_config,
+    const ForwardingLease & lease)
   : topics_(std::move(topics))
   , graph_(std::move(graph))
   , qos_config_(qos_config)
   , ros_topic_(std::move(ros_topic))
   , interface_type_(std::move(interface_type))
   , track_name_(std::move(track_name))
-  , state_(std::make_shared<State>(ros_topic_, track_name_, interval_ms, room_connection))
+  , state_(std::make_shared<State>(ros_topic_, track_name_, interval_ms, room_connection, lease))
   {
     try {
       subscribe();
@@ -299,11 +315,13 @@ DataTrackPublisher::DataTrackPublisher(
   rclcpp::node_interfaces::NodeTopicsInterface::SharedPtr topics,
   rclcpp::node_interfaces::NodeGraphInterface::SharedPtr graph,
   RoomConnection & room_connection,
-  const SubscriptionQosConfig * qos_config)
+  const SubscriptionQosConfig * qos_config,
+  const ForwardingLease & lease)
 : topics_(std::move(topics))
 , graph_(std::move(graph))
 , room_connection_(room_connection)
 , qos_config_(qos_config)
+, lease_(lease)
 , ros_topic_(std::move(ros_topic))
 , interface_type_(std::move(interface_type))
 , track_name_(makeTrackName(ros_topic_))
@@ -319,7 +337,7 @@ void DataTrackPublisher::publish()
 
   try {
     publication_ = std::make_unique<Publication>(
-      ros_topic_, interface_type_, track_name_, interval_ms_, topics_, graph_, room_connection_, qos_config_);
+      ros_topic_, interface_type_, track_name_, interval_ms_, topics_, graph_, room_connection_, qos_config_, lease_);
   } catch (...) {
     // Publish failures are logged at their owning boundary; later publish() calls retry.
   }
