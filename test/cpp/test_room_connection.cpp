@@ -161,6 +161,7 @@ TEST(RoomConnectionRpcTest, SynchronousDisconnectOnRegisteringThreadCancelsWitho
     int registrations = 0;
     const auto connection =
       createRoomConnection([&](livekit::Room & room, livekit::RoomDelegate & delegate, const LiveKitConfig &) {
+        delegate.onConnectionStateChanged(room, {livekit::ConnectionState::Connected});
         return [&](const std::string &, livekit::LocalParticipant::RpcHandler) {
           if (++registrations != 1) {
             return;
@@ -335,6 +336,7 @@ TEST(RoomConnectionRpcTest, ThrowingRegistrationWakesConcurrentDisconnectWithout
       createRoomConnection([&](livekit::Room & sdk_room, livekit::RoomDelegate & listener, const LiveKitConfig &) {
         room = &sdk_room;
         delegate = &listener;
+        listener.onConnectionStateChanged(sdk_room, {livekit::ConnectionState::Connected});
         return [&](const std::string &, livekit::LocalParticipant::RpcHandler) {
           if (++registrations != 1) {
             return;
@@ -374,9 +376,10 @@ TEST(RoomConnectionTest, ThrowingConnectCallbackLeavesTheBridgeDisconnectedAndRe
   std::promise<std::weak_ptr<void>> room_lifetime;
   std::promise<void> finished;
   const auto connection = createRoomConnection(
-    [&](livekit::Room & sdk_room, livekit::RoomDelegate &, const LiveKitConfig &) -> RegisterRpcMethod {
+    [&](livekit::Room & sdk_room, livekit::RoomDelegate & delegate, const LiveKitConfig &) -> RegisterRpcMethod {
       auto marker = std::make_shared<int>();
       sdk_room.registerByteStreamHandler("lifetime", [marker](auto, const auto &) {});
+      delegate.onConnectionStateChanged(sdk_room, {livekit::ConnectionState::Connected});
       room_lifetime.set_value(marker);
       finished.set_value_at_thread_exit();
       throw std::runtime_error("connect failed");
