@@ -418,18 +418,12 @@ void SubscriptionLeaseManager::reportHeartbeat(AcceptedHeartbeat & accepted)
     }
   });
 
-  const auto ready = [&]() { return calls_.isClosed() || accepted.expiry <= expiryCutoff() || !sender.sending; };
-  if (heartbeat_lease_duration_ == Clock::duration::zero()) {
-    state_changed_.wait(lock, ready);
-  } else {
-    state_changed_.wait_until(lock, accepted.expiry, ready);
-  }
-  if (calls_.isClosed() || accepted.expiry <= expiryCutoff() || sender.sending) {
+  if (!waitWhileLive(lock, accepted.expiry, [&]() { return !sender.sending; }) || sender.sending) {
     return;
   }
   sender.sending = true;
   owns_send = true;
-  refreshStatusReport(accepted.requester_identity, accepted.admission_id, report);
+  refreshStatusReport(accepted, report);
   do {
     sender.skipped = false;
     lock.unlock();
@@ -439,39 +433,48 @@ void SubscriptionLeaseManager::reportHeartbeat(AcceptedHeartbeat & accepted)
     // Each correction turns at least one error into an active entry, so this is bounded.
     // If publishData stalled past this heartbeat's own lease, leave recovery to the next heartbeat.
   } while (sender.skipped && !calls_.isClosed() && accepted.expiry > expiryCutoff() &&
-           refreshStatusReport(accepted.requester_identity, accepted.admission_id, report));
+           refreshStatusReport(accepted, report));
 }
 
 bool SubscriptionLeaseManager::refreshStatusReport(
-  const std::string & requester_identity, std::uint64_t admission_id, SubscriptionStatusReport & report) const
+  const AcceptedHeartbeat & accepted, SubscriptionStatusReport & report) const
 {
   bool recovered = false;
   rclcpp::node_interfaces::NodeTopicsInterface::ConstSharedPtr topics;
-  for (auto & entry : report.statuses) {
-    std::string key;
-    if (const auto * active = std::get_if<SubscriptionStatus>(&entry)) {
-      key = makeKey(active->kind, active->name);
+  for (std::size_t i = 0; i < accepted.demands.size(); ++i) {
+    auto & entry = report.statuses[i];
+    const auto * error = std::get_if<SubscriptionErrorStatus>(&entry);
+    if (error != nullptr && error->reason != SubscriptionErrorReason::NotFound) {
+      continue;
+    }
+
+    std::string resolved_key;
+    const std::string * key = nullptr;
+    if (const auto * demand = std::get_if<ResolvedDemand>(&accepted.demands[i])) {
+      key = &demand->key;
+    } else if (const auto * active = std::get_if<SubscriptionStatus>(&entry)) {
+      resolved_key = makeKey(active->kind, active->name);
+      key = &resolved_key;
     } else {
-      const auto & error = std::get<SubscriptionErrorStatus>(entry);
-      if (error.reason != SubscriptionErrorReason::NotFound) {
-        continue;
-      }
-      // Errors carry the requested name. Resolution may now succeed, including ROS remapping.
+      // Admission-time resolution errors carry the requested name. Resolution may now succeed, including ROS remapping.
       try {
         if (!topics) {
           topics = node_interfaces_.get_node_topics_interface();
         }
-        key = makeKey(error.kind, resolveName(*topics, error.kind, error.name));
+        resolved_key = makeKey(error->kind, resolveName(*topics, error->kind, error->name));
+        key = &resolved_key;
       } catch (const std::exception &) {
         continue;
       }
     }
-    const auto it = subscriptions_.find(key);
+
+    const auto it = subscriptions_.find(*key);
     if (it != subscriptions_.end() && it->second.hasLiveSubscription()) {
-      const auto lease = it->second.leases.find(requester_identity);
-      const bool is_error = std::holds_alternative<SubscriptionErrorStatus>(entry);
-      const bool eligible = lease != it->second.leases.end() && (is_error ? lease->second.admission_id > admission_id
-                                                                          : lease->second.admission_id >= admission_id);
+      const auto lease = it->second.leases.find(accepted.requester_identity);
+      const bool is_error = error != nullptr;
+      const bool eligible =
+        lease != it->second.leases.end() && (is_error ? lease->second.admission_id > accepted.admission_id
+                                                      : lease->second.admission_id >= accepted.admission_id);
       if (eligible) {
         recovered |= is_error;
         entry = status(*it->second.subscription);
@@ -583,21 +586,10 @@ EchoOnceResult SubscriptionLeaseManager::echoCachedMessage(
 void SubscriptionLeaseManager::publishStatusReport(
   const std::string & requester_identity, const SubscriptionStatusReport & report)
 {
-  // Session-only heartbeats skip status envelopes.
-  if (report.statuses.empty()) {
-    return;
-  }
-
   const std::string body = protocol::subscriptions::serialize(report);
   const std::vector<std::uint8_t> payload(body.begin(), body.end());
   const std::vector<std::string> destinations{requester_identity};
 
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (report.lease_expiry <= expiryCutoff() || calls_.isClosed()) {
-      return;
-    }
-  }
   try {
     room_connection_.publishData(payload, true, destinations, protocol::kStatusTopic);
   } catch (const std::exception & exc) {
@@ -680,16 +672,9 @@ std::optional<SubscriptionStatusEntry> SubscriptionLeaseManager::ensure(
   std::unique_lock<std::mutex> lock(mutex_);
   const auto ready = [&]() {
     const auto it = subscriptions_.find(demand.key);
-    return calls_.isClosed() || accepted.expiry <= expiryCutoff() || it == subscriptions_.end() || !it->second.busy ||
-           it->second.leases.count(accepted.requester_identity) == 0U;
+    return it == subscriptions_.end() || !it->second.busy || it->second.leases.count(accepted.requester_identity) == 0U;
   };
-  if (heartbeat_lease_duration_ == Clock::duration::zero()) {
-    state_changed_.wait(lock, ready);
-  } else {
-    // Newer renewals can prevent prune from ever waking this older report.
-    state_changed_.wait_until(lock, accepted.expiry, ready);
-  }
-  if (calls_.isClosed() || accepted.expiry <= expiryCutoff()) {
+  if (!waitWhileLive(lock, accepted.expiry, ready)) {
     return std::nullopt;
   }
   const auto it = subscriptions_.find(demand.key);

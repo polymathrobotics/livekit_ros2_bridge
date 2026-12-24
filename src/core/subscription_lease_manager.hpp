@@ -217,6 +217,20 @@ private:
   EventThrottle status_publish_failed_throttle_{kLogThrottle};
 
   Clock::time_point expiryCutoff(Clock::time_point now = Clock::now()) const;
+
+  template <typename Predicate>
+  bool waitWhileLive(std::unique_lock<std::mutex> & lock, Clock::time_point expiry, Predicate ready)
+  {
+    const auto wake = [&]() { return calls_.isClosed() || expiry <= expiryCutoff() || ready(); };
+    if (heartbeat_lease_duration_ == Clock::duration::zero()) {
+      state_changed_.wait(lock, wake);
+    } else {
+      // Newer renewals can prevent prune from ever waking this older report.
+      state_changed_.wait_until(lock, expiry, wake);
+    }
+    return !calls_.isClosed() && expiry > expiryCutoff();
+  }
+
   std::optional<SubscriptionHeartbeat> parseHeartbeat(
     const std::string & requester_identity, const std::vector<std::uint8_t> & payload);
   std::optional<std::string> resolveIdentity(
@@ -237,8 +251,7 @@ private:
   void releaseTargetLocked(Subscriptions::iterator it);
   SubscriptionStatus status(const Subscription & subscription) const;
   void reportHeartbeat(AcceptedHeartbeat & accepted);
-  bool refreshStatusReport(
-    const std::string & requester_identity, std::uint64_t admission_id, SubscriptionStatusReport & report) const;
+  bool refreshStatusReport(const AcceptedHeartbeat & accepted, SubscriptionStatusReport & report) const;
   void appendUnsupportedStatus(
     SubscriptionStatusReport & report,
     const std::string & requester_identity,
