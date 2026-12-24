@@ -548,10 +548,6 @@ EchoOnceResult SubscriptionLeaseManager::echoCachedMessage(
       return EchoOnceResult::None;
     }
     snapshot = (*data_publisher_ptr)->cachedMessage();
-    // Reading the cache can wait for a large ROS sample to finish copying.
-    if (it->second.forwarding.expired()) {
-      return EchoOnceResult::None;
-    }
   }
   if (!snapshot.has_value()) {
     return EchoOnceResult::None;
@@ -648,10 +644,14 @@ void SubscriptionLeaseManager::Target::applyLeases(Clock::duration duration)
     forwarding.setExpiry(Clock::time_point::min());
     return;
   }
-  // A zero-duration lease remains valid until explicit pruning.
-  const auto latest = std::max_element(
-    leases.begin(), leases.end(), [](const auto & a, const auto & b) { return a.second.expiry < b.second.expiry; });
-  forwarding.setExpiry(duration == Clock::duration::zero() ? Clock::time_point::max() : latest->second.expiry);
+  if (duration == Clock::duration::zero()) {
+    // A zero-duration lease remains valid until explicit pruning.
+    forwarding.setExpiry(Clock::time_point::max());
+  } else {
+    const auto latest = std::max_element(
+      leases.begin(), leases.end(), [](const auto & a, const auto & b) { return a.second.expiry < b.second.expiry; });
+    forwarding.setExpiry(latest->second.expiry);
+  }
   if (!hasLiveSubscription()) {
     return;
   }

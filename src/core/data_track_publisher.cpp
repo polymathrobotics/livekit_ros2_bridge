@@ -14,6 +14,7 @@
 
 #include "core/data_track_publisher.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -95,8 +96,7 @@ public:
 
     void setTransientLocal(bool transient_local)
     {
-      std::lock_guard<std::mutex> lock(state_mutex_);
-      is_transient_local_ = transient_local;
+      is_transient_local_.store(transient_local, std::memory_order_release);
     }
 
     void setIntervalMs(int interval_ms)
@@ -107,8 +107,7 @@ public:
 
     bool isTransientLocal() const
     {
-      std::lock_guard<std::mutex> lock(state_mutex_);
-      return is_transient_local_;
+      return is_transient_local_.load(std::memory_order_acquire);
     }
 
     std::shared_ptr<const std::vector<std::uint8_t>> cachedCdr() const
@@ -120,14 +119,18 @@ public:
     void push(const rclcpp::SerializedMessage & message)
     {
       const auto & cdr = message.get_rcl_serialized_message();
+      std::shared_ptr<const std::vector<std::uint8_t>> cached;
+      if (is_transient_local_.load(std::memory_order_acquire)) {
+        // Build the buffer once outside state_mutex_ and share it immutably; echo-once reads and
+        // the byte-stream send then alias this buffer instead of deep-copying the CDR.
+        cached = std::make_shared<const std::vector<std::uint8_t>>(cdr.buffer, cdr.buffer + message.size());
+      }
 
       {
         std::lock_guard<std::mutex> lock(state_mutex_);
 
-        if (is_transient_local_) {
-          // Build the buffer once and share it immutably; echo-once reads and the byte-stream
-          // send then alias this buffer instead of deep-copying the (possibly large) CDR.
-          cached_cdr_ = std::make_shared<const std::vector<std::uint8_t>>(cdr.buffer, cdr.buffer + message.size());
+        if (cached != nullptr) {
+          cached_cdr_ = std::move(cached);
         }
 
         // A renewal received on time may still be resolving this topic. Keep its latest
@@ -147,11 +150,8 @@ public:
         }
       }
 
-      livekit::DataTrackFrame frame{std::vector<std::uint8_t>(cdr.buffer, cdr.buffer + message.size())};
-      if (lease_.expired()) {
-        return;
-      }
-      const auto result = room_connection_.tryPushDataTrack(track_, frame);
+      const auto result = room_connection_.tryPushDataTrack(
+        track_, livekit::DataTrackFrame{std::vector<std::uint8_t>(cdr.buffer, cdr.buffer + message.size())});
       if (result) {
         return;
       }
@@ -194,11 +194,11 @@ public:
 
     // Per publication, so a failing topic is counted on its own.
     EventThrottle push_failed_throttle_{kLogThrottle};
+    std::atomic<bool> is_transient_local_{false};
 
     mutable std::mutex state_mutex_;
     int interval_ms_ = 0;
     std::optional<std::chrono::steady_clock::time_point> last_push_at_;
-    bool is_transient_local_ = false;
     std::shared_ptr<const std::vector<std::uint8_t>> cached_cdr_;
   };
 
