@@ -96,7 +96,7 @@ PipelineCallbacks TrackPublisher::makePipelineCallbacks(
 void TrackPublisher::capture(const livekit::AudioFrame & frame)
 {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (closed_) {
+  if (closed_ || lease_.expired()) {
     return;
   }
 
@@ -114,16 +114,13 @@ void TrackPublisher::capture(const livekit::AudioFrame & frame)
     // risk is an SDK republish failure, which surfaces as a silent track gap
     // rather than being handled here.
     const auto now = std::chrono::steady_clock::now();
-    if (now < next_publish_attempt_ || lease_.expired()) {
+    if (now < next_publish_attempt_) {
       return;
     }
 
     try {
       auto source =
         std::make_shared<livekit::AudioSource>(frame.sampleRate(), frame.numChannels(), kAudioSourceQueueSizeMs);
-      if (lease_.expired()) {
-        return;
-      }
       auto track = connection_.publishAudioTrack(spec_.track_name, source, spec_.publish_options);
       source_ = std::move(source);
       track_ = std::move(track);
@@ -133,12 +130,13 @@ void TrackPublisher::capture(const livekit::AudioFrame & frame)
       logTransientFailure("audio_stream_publish_failed_retry", exc.what());
       return;
     }
+
+    // Publishing can block past the deadline.
+    if (lease_.expired()) {
+      return;
+    }
   }
 
-  // Publishing can block past the deadline.
-  if (lease_.expired()) {
-    return;
-  }
   try {
     source_->captureFrame(frame);
   } catch (const std::exception & exc) {
