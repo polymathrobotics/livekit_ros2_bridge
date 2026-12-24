@@ -769,6 +769,14 @@ TEST(SubscriptionLeaseManagerTest, PruneDiscardsInFlightPublicationAndSkipsRemai
   ASSERT_TRUE(blocked.waitForEntry());
   ASSERT_TRUE(test_support::finishesWithin(kConcurrencyTimeout, [leases]() { leases->manager.pruneExpiredLeases(); }))
     << "Prune blocked on the in-flight publication";
+  auto next = std::make_shared<std::optional<SubscriptionLeaseManager::AcceptedHeartbeat>>();
+  ASSERT_TRUE(test_support::finishesWithin(
+    kConcurrencyTimeout,
+    [leases, next]() {
+      *next = leases->manager.acceptHeartbeat("bob", heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand("/slow")})));
+    }))
+    << "Admission blocked on the in-flight publication";
+  ASSERT_TRUE(next->has_value());
   blocked.release();
   ASSERT_TRUE(delayed.waitFor(kConcurrencyTimeout));
   delayed.get();
@@ -776,6 +784,51 @@ TEST(SubscriptionLeaseManagerTest, PruneDiscardsInFlightPublicationAndSkipsRemai
   EXPECT_EQ(leases->state.published_data_track_names, std::vector<std::string>{"lkros.data.slow"});
   EXPECT_EQ(leases->state.unpublished_data_track_names, std::vector<std::string>{"lkros.data.slow"});
   EXPECT_TRUE(leases->state.published_data_calls.empty());
+
+  ASSERT_TRUE(test_support::finishesWithin(
+    kConcurrencyTimeout, [leases, next]() { leases->manager.completeHeartbeat(std::move(next->value())); }))
+    << "Completion blocked after the expired publication was discarded";
+  const auto bob_status = extractPublishedStatusEntry(leases->state, "bob");
+  EXPECT_EQ(bob_status["status"], "active");
+  EXPECT_EQ(bob_status["delivery"]["track_name"], "lkros.data.slow");
+  EXPECT_EQ(leases->state.published_data_track_names.size(), 2U);
+}
+
+TEST(SubscriptionLeaseManagerTest, InFlightPublicationExpiresAcrossLeaseGapWithoutExplicitPrune)
+{
+  auto leases = std::make_shared<ConcurrentLeases>(std::chrono::milliseconds(500));
+  leases->advertise("/slow");
+  BlockFirstPublication blocked(leases->session);
+  const auto payload = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand("/slow")}));
+  auto alice = leases->manager.acceptHeartbeat("alice", payload);
+  ASSERT_TRUE(alice);
+  const auto alice_expiry = alice->expiry;
+  DetachedTask delayed(
+    [leases, accepted = std::move(*alice)]() mutable { leases->manager.completeHeartbeat(std::move(accepted)); });
+  ASSERT_TRUE(blocked.waitForEntry());
+
+  std::this_thread::sleep_until(alice_expiry);
+  auto next = std::make_shared<std::optional<SubscriptionLeaseManager::AcceptedHeartbeat>>();
+  ASSERT_TRUE(test_support::finishesWithin(
+    kConcurrencyTimeout, [leases, next, payload]() { *next = leases->manager.acceptHeartbeat("bob", payload); }))
+    << "Admission blocked on the in-flight publication";
+  ASSERT_TRUE(next->has_value());
+
+  blocked.release();
+  ASSERT_TRUE(delayed.waitFor(kConcurrencyTimeout));
+  delayed.get();
+
+  EXPECT_EQ(leases->state.published_data_track_names, std::vector<std::string>{"lkros.data.slow"});
+  EXPECT_EQ(leases->state.unpublished_data_track_names, std::vector<std::string>{"lkros.data.slow"});
+  EXPECT_TRUE(leases->state.published_data_calls.empty());
+
+  ASSERT_TRUE(test_support::finishesWithin(
+    kConcurrencyTimeout, [leases, next]() { leases->manager.completeHeartbeat(std::move(next->value())); }))
+    << "Completion blocked after the expired publication was discarded";
+  const auto bob_status = extractPublishedStatusEntry(leases->state, "bob");
+  EXPECT_EQ(bob_status["status"], "active");
+  EXPECT_EQ(bob_status["delivery"]["track_name"], "lkros.data.slow");
+  EXPECT_EQ(leases->state.published_data_track_names.size(), 2U);
 }
 
 TEST(SubscriptionLeaseManagerTest, DelayedHeartbeatCannotOverwriteANewerLeaseForTheSameRequester)
@@ -1003,34 +1056,113 @@ TEST(SubscriptionLeaseManagerTest, HeartbeatStatusOmitsTrackNameUntilFailedPubli
 
 TEST(SubscriptionLeaseManagerTest, PruneExpiredLeasesKeepsSubscriptionAndRecomputesInterval)
 {
-  ScopedRclcppInit init;
-  auto node = std::make_shared<rclcpp::Node>("subscription_registry_prune_shared_interval_test");
-  FakeRoomConnection session;
+  constexpr auto lease = std::chrono::milliseconds(500);
+  ConcurrentLeases leases(lease);
   const std::string topic = "/battery/prune_shared_interval";
-  auto publisher = node->create_publisher<sensor_msgs::msg::BatteryState>(topic, rclcpp::QoS(10));
-  (void)publisher;
+  leases.advertise(topic);
+  auto alice =
+    leases.manager.acceptHeartbeat("alice", heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand(topic, 50)})));
+  ASSERT_TRUE(alice);
+  const auto expiry = alice->expiry;
+  leases.manager.completeHeartbeat(std::move(*alice));
 
-  rclcpp::executors::SingleThreadedExecutor executor;
-  executor.add_node(node);
-  ASSERT_TRUE(waitForTopic<sensor_msgs::msg::BatteryState>(executor, node, topic));
-
-  auto registry = makeLeaseManager(*node, session, nullptr, nullptr, kShortHeartbeatLeaseDuration);
-
-  sendHeartbeat(registry, *session.state, "alice", makeHeartbeat({makeTopicDemand(topic, 50)}));
-  std::this_thread::sleep_for(kShortHeartbeatLeaseDuration + kLeaseWaitBuffer);
-
-  const auto shared =
-    sendHeartbeatAndExtractStatus(registry, *session.state, "bob", makeHeartbeat({makeTopicDemand(topic, 300)}));
+  std::this_thread::sleep_until(expiry - lease / 2);
+  const auto bob = makeHeartbeat({makeTopicDemand(topic, 300)});
+  const auto shared = sendHeartbeatAndExtractStatus(leases.manager, leases.state, "bob", bob);
   ASSERT_EQ(shared["delivery"]["interval_ms"], 50);
-  const auto unpublished_before_prune = session.state->unpublished_data_track_names;
 
-  registry.pruneExpiredLeases();
+  // Admit before expiry so a new heartbeat cannot recompute the interval on behalf of prune.
+  auto renewal = leases.manager.acceptHeartbeat("bob", heartbeatPayloadBytes(bob));
+  ASSERT_TRUE(renewal);
+  ASSERT_LT(renewal->expiry - lease, expiry);
+  leases.state.published_data_calls.clear();
+  std::this_thread::sleep_until(expiry);
+  leases.manager.pruneExpiredLeases();
+  leases.manager.completeHeartbeat(std::move(*renewal));
 
-  EXPECT_EQ(session.state->unpublished_data_track_names, unpublished_before_prune);
+  EXPECT_TRUE(leases.state.unpublished_data_track_names.empty());
+  EXPECT_EQ(extractPublishedStatusEntry(leases.state, "bob")["delivery"]["interval_ms"], 300);
+}
 
-  const auto renewed =
-    sendHeartbeatAndExtractStatus(registry, *session.state, "bob", makeHeartbeat({makeTopicDemand(topic, 300)}));
-  EXPECT_EQ(renewed["delivery"]["interval_ms"], 300);
+TEST(SubscriptionLeaseManagerTest, PruneRetiresOldPublicationBeforeNewLeaseCompletes)
+{
+  ConcurrentLeases leases(std::chrono::milliseconds(500));
+  const std::string topic = "/battery/prune_after_gap";
+  auto publisher = leases.advertise(topic, rclcpp::QoS(1).transient_local());
+  const auto payload = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand(topic)}));
+  auto alice = leases.manager.acceptHeartbeat("alice", payload);
+  ASSERT_TRUE(alice);
+  const auto expiry = alice->expiry;
+  leases.manager.completeHeartbeat(std::move(*alice));
+  ASSERT_TRUE(publishUntil(
+    leases.executor, publisher, makeBatteryState(), [&]() { return !leases.state.pushed_data_track_frames.empty(); }));
+
+  // A new lease arrived after a gap, but its worker might never run.
+  std::this_thread::sleep_until(expiry);
+  auto bob = leases.manager.acceptHeartbeat("bob", payload);
+  ASSERT_TRUE(bob);
+  EXPECT_TRUE(leases.manager.needsPrune());
+  leases.manager.pruneExpiredLeases();
+  EXPECT_FALSE(leases.manager.needsPrune());
+  EXPECT_EQ(leases.state.unpublished_data_track_names, std::vector<std::string>{"lkros.data.battery.prune_after_gap"});
+  EXPECT_EQ(leases.manager.dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "bob"), EchoOnceResult::None);
+
+  // Further prunes must leave the new lease available for a delayed worker.
+  leases.manager.pruneExpiredLeases();
+  leases.state.published_data_calls.clear();
+  leases.manager.completeHeartbeat(std::move(*bob));
+  EXPECT_EQ(extractPublishedStatusEntry(leases.state, "bob")["status"], "active");
+  // The executor has not yet delivered a sample to the new subscription.
+  EXPECT_EQ(leases.manager.dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "bob"), EchoOnceResult::None);
+  EXPECT_TRUE(leases.state.sent_byte_streams.empty());
+  EXPECT_EQ(leases.state.published_data_track_names.size(), 2U);
+  EXPECT_EQ(leases.state.unpublished_data_track_names.size(), 1U);
+}
+
+TEST(SubscriptionLeaseManagerTest, NewHeartbeatReplacesExpiredPublicationInPlaceBeforePrune)
+{
+  ConcurrentLeases leases(std::chrono::milliseconds(500));
+  const std::string topic = "/battery/replace_in_place";
+  const std::string track_name = "lkros.data.battery.replace_in_place";
+  auto publisher = leases.advertise(topic, rclcpp::QoS(1).transient_local());
+  auto alice =
+    leases.manager.acceptHeartbeat("alice", heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand(topic, 50)})));
+  ASSERT_TRUE(alice);
+  const auto expiry = alice->expiry;
+  leases.manager.completeHeartbeat(std::move(*alice));
+  ASSERT_TRUE(publishUntil(
+    leases.executor, publisher, makeBatteryState(), [&]() { return !leases.state.pushed_data_track_frames.empty(); }));
+
+  // Bob arrives after Alice expires while the ROS publisher is still alive and prune has not run.
+  std::this_thread::sleep_until(expiry);
+  auto bob = leases.manager.acceptHeartbeat("bob", heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand(topic, 300)})));
+  ASSERT_TRUE(bob);
+  EXPECT_EQ(leases.manager.dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "bob"), EchoOnceResult::None);
+
+  leases.state.published_data_calls.clear();
+  leases.state.event_log.clear();
+  test_support::ScopedLogCapture logs;
+  leases.manager.completeHeartbeat(std::move(*bob));
+
+  std::vector<std::string> track_events;
+  for (const auto & event : leases.state.event_log) {
+    if (event == "publish_data_track:" + track_name || event == "unpublish_data_track") {
+      track_events.push_back(event);
+    }
+  }
+  EXPECT_EQ(track_events, (std::vector<std::string>{"unpublish_data_track", "publish_data_track:" + track_name}));
+  EXPECT_EQ(logs.fieldValues({"subscription_pruned"}, "resource"), std::vector<std::string>{topic});
+  EXPECT_EQ(logs.fieldValues({"subscription_pruned"}, "reason"), std::vector<std::string>{"lease_expired"});
+  EXPECT_EQ(logs.fieldValues({"subscription_created"}, "resource"), std::vector<std::string>{topic});
+
+  const auto bob_status = extractPublishedStatusEntry(leases.state, "bob");
+  EXPECT_EQ(bob_status["status"], "active");
+  EXPECT_EQ(bob_status["delivery"]["track_name"], track_name);
+  EXPECT_EQ(bob_status["delivery"]["interval_ms"], 300);
+  EXPECT_EQ(leases.manager.dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "bob"), EchoOnceResult::None);
+  EXPECT_TRUE(leases.state.sent_byte_streams.empty());
+  EXPECT_EQ(leases.state.published_data_track_names.size(), 2U);
+  EXPECT_EQ(leases.state.unpublished_data_track_names.size(), 1U);
 }
 
 TEST(SubscriptionLeaseManagerTest, OmittedHeartbeatTargetExpiresWhileRenewedSiblingTargetStaysActive)
@@ -2179,33 +2311,45 @@ TEST_F(SubscriptionLeaseManagerEchoOnceTest, DispatchStopsAtLeaseExpiryEvenBefor
   auto publisher = node_->create_publisher<sensor_msgs::msg::BatteryState>(topic, transient_local_qos);
   ASSERT_TRUE(waitForTopic<sensor_msgs::msg::BatteryState>(executor_, node_, topic));
 
-  auto manager = makeManager(makeSubscribePolicy({"*"}), kShortHeartbeatLeaseDuration);
-  const auto heartbeat = makeHeartbeat({makeTopicDemand(topic)});
-  sendHeartbeatAndClear(manager, "requester-1", heartbeat);
-  ASSERT_TRUE(spinUntil(executor_, [&]() { return publisher->get_subscription_count() == 1U; }));
-
-  // Discovery can take longer than the lease. Renew before filling the cache.
-  sendHeartbeatAndClear(manager, "requester-1", heartbeat);
-  const auto message = makeBatteryState();
-  ASSERT_TRUE(publishUntil(executor_, publisher, message, [&]() { return !state_->pushed_data_track_frames.empty(); }));
-
-  auto renewal = manager.acceptHeartbeat("requester-1", heartbeatPayloadBytes(heartbeat));
-  ASSERT_TRUE(renewal);
-  EXPECT_EQ(manager.dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "requester-1"), EchoOnceResult::Sent);
+  auto manager = makeManager(makeSubscribePolicy({"*"}), std::chrono::milliseconds(500));
+  const auto payload = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand(topic)}));
+  // Renew through discovery until the current lease has a cached sample.
+  SubscriptionLeaseManager::Clock::time_point expiry;
+  ASSERT_TRUE(publishUntil(executor_, publisher, makeBatteryState(), [&]() {
+    auto renewal = manager.acceptHeartbeat("requester-1", payload);
+    if (!renewal) {
+      return false;
+    }
+    expiry = renewal->expiry;
+    manager.completeHeartbeat(std::move(*renewal));
+    return manager.dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "requester-1") == EchoOnceResult::Sent;
+  }));
   state_->sent_byte_streams.clear();
 
   // Direct RPCs can arrive while the executor has yet to run the prune timer.
-  std::this_thread::sleep_until(renewal->expiry);
-  EXPECT_TRUE(state_->unpublished_data_track_names.empty());
+  const auto retired = state_->unpublished_data_track_names.size();
+  std::this_thread::sleep_until(expiry);
+  EXPECT_EQ(state_->unpublished_data_track_names.size(), retired);
   EXPECT_EQ(manager.dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "requester-1"), EchoOnceResult::None);
   EXPECT_TRUE(state_->sent_byte_streams.empty());
 
-  manager.pruneExpiredLeases();
-  ASSERT_FALSE(state_->unpublished_data_track_names.empty());
+  // A new lease in the gap before prune must not revive the old publisher's cache.
+  publisher.reset();
+  ASSERT_TRUE(spinUntil(executor_, [&]() { return node_->count_publishers(topic) == 0U; }));
+  auto next = manager.acceptHeartbeat("requester-2", payload);
+  ASSERT_TRUE(next);
+  EXPECT_EQ(manager.dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "requester-2"), EchoOnceResult::None);
 
-  // With the subscription gone, the request finds nothing.
-  const auto result = manager.dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "requester-1");
-  EXPECT_EQ(result, EchoOnceResult::None);
+  state_->published_data_calls.clear();
+  test_support::ScopedLogCapture logs;
+  manager.completeHeartbeat(std::move(*next));
+  EXPECT_EQ(state_->unpublished_data_track_names.size(), retired + 1U);
+  EXPECT_EQ(logs.fieldValues({"subscription_pruned"}, "resource"), std::vector<std::string>{topic});
+  EXPECT_EQ(logs.fieldValues({"subscription_pruned"}, "reason"), std::vector<std::string>{"lease_expired"});
+  const auto status = extractPublishedStatusEntry(*state_, "requester-2");
+  expectStatusEntry(status, "topic", topic.c_str(), "error");
+  EXPECT_EQ(status["error"]["reason"], "not_found");
+  EXPECT_EQ(manager.dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "requester-2"), EchoOnceResult::None);
   EXPECT_TRUE(state_->sent_byte_streams.empty());
 }
 
