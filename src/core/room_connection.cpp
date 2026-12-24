@@ -37,11 +37,13 @@
 #include "livekit/remote_participant.h"
 #include "livekit/remote_track_publication.h"
 #include "livekit/room_delegate.h"
+#include "livekit/room_event_types.h"
 #include "livekit/rpc_error.h"
 #include "livekit/video_source.h"
 #include "protocol/constants.hpp"
 #include "rclcpp/logging.hpp"
 #include "utils/log_event.hpp"
+#include "utils/scope_exit.hpp"
 
 namespace livekit_ros2_bridge
 {
@@ -141,7 +143,11 @@ class SdkRoomConnection final : public RoomConnection, private livekit::RoomDele
 public:
   explicit SdkRoomConnection(ConnectRoom connect_room = connectSdkRoom)
   : connect_room_(std::move(connect_room))
-  {}
+  {
+    if (!connect_room_) {
+      throw std::invalid_argument("Room connection callback must not be empty.");
+    }
+  }
 
   ~SdkRoomConnection() override
   {
@@ -150,6 +156,7 @@ public:
 
   void start(LiveKitConfig config, RoomEventCallbacks callbacks) override
   {
+    RoomEventCallbacks abandoned_callbacks;
     std::lock_guard<std::mutex> lock(mutex_);
     if (connect_task_.joinable() || stopping_) {
       return;
@@ -159,7 +166,12 @@ public:
     callbacks_ = std::move(callbacks);
     cancel_connect_ = false;
     state_ = livekit::ConnectionState::Disconnected;
-    connect_task_ = std::thread([this]() { run(); });
+    try {
+      connect_task_ = std::thread([this]() { run(); });
+    } catch (...) {
+      abandoned_callbacks = std::move(callbacks_);
+      throw;
+    }
   }
 
   void stop() override
@@ -175,6 +187,12 @@ public:
     auto task = std::move(connect_task_);
     lock.unlock();
 
+    ScopeExit finish_stop([&]() {
+      std::lock_guard<std::mutex> finish_lock(mutex_);
+      stopping_ = false;
+      stopped_.notify_all();
+    });
+
     // Join outside mutex_; the connection task may reacquire it before exit.
     task.join();
 
@@ -189,12 +207,13 @@ public:
       sdk_initialized_ = false;
     }
     if (shutdown_sdk) {
-      livekit::shutdown();
+      try {
+        livekit::shutdown();
+      } catch (...) {
+        LogEvent(kLogger, "sdk_shutdown_failed").fieldException("error", std::current_exception()).error();
+      }
     }
     detached_room_.reset();
-    lock.lock();
-    stopping_ = false;
-    stopped_.notify_all();
   }
 
   bool registerRpc(const std::string & method, livekit::LocalParticipant::RpcHandler handler) override
@@ -689,7 +708,14 @@ private:
 
   void run()
   {
-    if (!livekit::initialize()) {
+    bool initialized = false;
+    try {
+      initialized = livekit::initialize();
+    } catch (...) {
+      LogEvent(kLogger, "livekit_initialize_failed").fieldException("error", std::current_exception()).error();
+      return;
+    }
+    if (!initialized) {
       LogEvent(kLogger, "livekit_initialize_failed").error();
       return;
     }
@@ -701,36 +727,59 @@ private:
       should_connect = !cancel_connect_;
     }
     if (should_connect) {
-      (void)connect();
+      try {
+        connect();
+      } catch (...) {
+        LogEvent(kLogger, "room_connect_failed")
+          .field("reason", "exception")
+          .fieldException("error", std::current_exception())
+          .error();
+      }
     }
   }
 
-  bool connect()
+  void connect()
   {
     auto room = std::make_shared<livekit::Room>();
     LiveKitConfig config;
     {
       std::lock_guard<std::mutex> lock(mutex_);
+      if (cancel_connect_) {
+        return;
+      }
       config = config_;
       // SDK events may arrive before registration finishes.
       event_room_ = room.get();
       sdk_state_ = livekit::ConnectionState::Disconnected;
     }
 
-    const auto register_method = connect_room_(*room, *this, config);
-    if (!register_method || !activateRoom(room, register_method)) {
+    bool activated = false;
+    livekit::RoomInfoData room_info;
+    try {
+      const auto register_method = connect_room_(*room, *this, config);
+      if (register_method) {
+        room_info = room->roomInfo();
+        activated = activateRoom(room, register_method);
+      }
+    } catch (...) {
+      LogEvent(kLogger, "room_connect_failed")
+        .field("reason", "exception")
+        .fieldOr("url", config.url)
+        .fieldException("error", std::current_exception())
+        .error();
+    }
+    if (!activated) {
       detachRoom(std::move(room));
-      return false;
+      return;
     }
 
     LogEvent(kLogger, "room_connected")
       .fieldOr("url", config.url)
-      .fieldOr("room_sid", room->roomInfo().sid)
-      .fieldOr("room_name", room->roomInfo().name)
+      .fieldOr("room_sid", room_info.sid)
+      .fieldOr("room_name", room_info.name)
       .info();
     // Reports Connected now if the SDK's Connected already arrived; otherwise that event will.
     reportBridgeState();
-    return true;
   }
 
   static RegisterRpcMethod connectSdkRoom(
@@ -789,7 +838,7 @@ private:
   bool activateRoom(const std::shared_ptr<livekit::Room> & room, const RegisterRpcMethod & register_method)
   {
     // Keep completed copies alive until after unlocking, even if a later handler throws.
-    std::vector<decltype(rpc_handlers_)::value_type> handlers;
+    std::vector<std::pair<std::string, livekit::LocalParticipant::RpcHandler>> handlers;
     std::unique_lock<std::mutex> lock(mutex_);
     if (cancel_connect_) {
       return false;
@@ -798,21 +847,26 @@ private:
     // writes the SDK method table, and stop() joins it before tearing down the room.
     try {
       handlers.reserve(rpc_handlers_.size());
-      for (const auto & entry : rpc_handlers_) {
-        handlers.push_back(entry);
+      for (const auto & [method, handler] : rpc_handlers_) {
+        handlers.emplace_back(method, handler);
       }
     } catch (...) {
       lock.unlock();
       LogEvent(kLogger, "rpc_handler_snapshot_failed").fieldException("error", std::current_exception()).error();
       return false;
     }
-    for (const auto & [method, handler] : handlers) {
+    for (auto & [method, handler] : handlers) {
       registering_thread_ = std::this_thread::get_id();
       lock.unlock();
-      const bool registered = registerRpcWithSdk(register_method, method, handler);
-      lock.lock();
-      registering_thread_ = {};
-      registration_done_.notify_all();
+      bool registered = false;
+      {
+        ScopeExit finish_registration([&]() {
+          lock.lock();
+          registering_thread_ = {};
+          registration_done_.notify_all();
+        });
+        registered = registerRpcWithSdk(register_method, method, std::move(handler));
+      }
       if (!registered || cancel_connect_) {
         return false;
       }
@@ -833,17 +887,22 @@ private:
       }
       // Old-room tracks must not unpublish from the replacement room.
       track_room_generations_.clear();
+      audio_track_room_generations_.clear();
       event_room_ = nullptr;
       sdk_state_ = livekit::ConnectionState::Disconnected;
       state_ = livekit::ConnectionState::Disconnected;
     }
 
     if (room != nullptr) {
-      room->setDelegate(nullptr);
       // If end-of-stream cleanup already claimed the room, disconnect() is a no-op even while
       // the SDK listener is still using it. Keep the room until SDK shutdown drains listeners.
-      (void)room->disconnect();
       detached_room_ = std::move(room);
+      detached_room_->setDelegate(nullptr);
+      try {
+        (void)detached_room_->disconnect();
+      } catch (...) {
+        LogEvent(kLogger, "room_disconnect_failed").fieldException("error", std::current_exception()).warn();
+      }
     }
   }
 
@@ -859,8 +918,8 @@ private:
       if (&room != event_room_) {
         return;
       }
-      // A terminal event can precede even the first Connected event.
-      if (sdk_state == livekit::ConnectionState::Disconnected && room_ == nullptr) {
+      // Disconnected and RoomEos are terminal for a Room instance, including before activation.
+      if (sdk_state == livekit::ConnectionState::Disconnected) {
         cancel_connect_ = true;
         event_room_ = nullptr;
       }
@@ -1097,12 +1156,14 @@ private:
   static bool registerRpcWithSdk(
     const RegisterRpcMethod & register_method,
     const std::string & method,
-    const livekit::LocalParticipant::RpcHandler & handler)
+    livekit::LocalParticipant::RpcHandler handler)
   {
     try {
       // LiveKit retains this callback independently of rpc_handlers_.
       register_method(
-        method, [method, handler](const livekit::RpcInvocationData & invocation) -> std::optional<std::string> {
+        method,
+        [method,
+         handler = std::move(handler)](const livekit::RpcInvocationData & invocation) -> std::optional<std::string> {
           try {
             return handler(invocation);
           } catch (const livekit::RpcError &) {
@@ -1117,10 +1178,10 @@ private:
             throw livekit::RpcError(protocol::kInternalRpcCode, "Internal error handling RPC method");
           }
         });
-    } catch (const std::exception & exc) {
+    } catch (...) {
       LogEvent(kLogger, "rpc_method_registration_failed")
         .field("method", method)
-        .fieldQuoted("error", exc.what())
+        .fieldException("error", std::current_exception())
         .error();
       return false;
     }

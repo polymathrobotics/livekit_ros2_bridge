@@ -101,6 +101,7 @@ void disconnectDuringRegistration()
   std::weak_ptr<void> room_lifetime;
   livekit::Room * room = nullptr;
   livekit::RoomDelegate * delegate = nullptr;
+  int registrations = 0;
   const auto connection =
     createRoomConnection([&](livekit::Room & sdk_room, livekit::RoomDelegate & listener, const LiveKitConfig &) {
       room = &sdk_room;
@@ -108,14 +109,18 @@ void disconnectDuringRegistration()
       // Only the room owns this handler. Observe its destruction without keeping the room alive.
       auto marker = std::make_shared<int>();
       room_lifetime = marker;
-      room->registerByteStreamHandler("lifetime", [marker](auto, const auto &) {});
+      sdk_room.registerByteStreamHandler("lifetime", [marker](auto, const auto &) {});
       return [&](const std::string &, livekit::LocalParticipant::RpcHandler) {
+        if (++registrations != 1) {
+          return;
+        }
         finished.set_value_at_thread_exit();
         registering.set_value();
         EXPECT_EQ(resume.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
       };
     });
-  ASSERT_TRUE(connection->registerRpc("method", [](const auto &) { return "response"; }));
+  ASSERT_TRUE(connection->registerRpc("first", [](const auto &) { return "first"; }));
+  ASSERT_TRUE(connection->registerRpc("second", [](const auto &) { return "second"; }));
   RoomEventCallbacks callbacks;
   callbacks.on_state_changed = [](livekit::ConnectionState) { ADD_FAILURE() << "Disconnected room was activated"; };
   callbacks.on_remote_tracks_ready = []() { ADD_FAILURE() << "Late Connected event reached the ended room"; };
@@ -140,12 +145,45 @@ void disconnectDuringRegistration()
   delegate->onRoomEos(*room, {});
   connection->stop();
   EXPECT_TRUE(room_lifetime.expired());
+  EXPECT_EQ(registrations, 1);
 }
 
 TEST(RoomConnectionRpcTest, DisconnectCancelsActivationButDelaysSdkCleanupUntilRegistrationReturns)
 {
   // A lost wakeup would also block the async future's destructor.
   ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(6), disconnectDuringRegistration));
+}
+
+TEST(RoomConnectionRpcTest, SynchronousDisconnectOnRegisteringThreadCancelsWithoutDeadlock)
+{
+  const auto run_sync_disconnect = []() {
+    std::promise<void> finished;
+    int registrations = 0;
+    const auto connection =
+      createRoomConnection([&](livekit::Room & room, livekit::RoomDelegate & delegate, const LiveKitConfig &) {
+        return [&](const std::string &, livekit::LocalParticipant::RpcHandler) {
+          if (++registrations != 1) {
+            return;
+          }
+          finished.set_value_at_thread_exit();
+          delegate.onDisconnected(room, {});
+        };
+      });
+    ASSERT_TRUE(connection->registerRpc("first", [](const auto &) { return "first"; }));
+    ASSERT_TRUE(connection->registerRpc("second", [](const auto &) { return "second"; }));
+    RoomEventCallbacks callbacks;
+    callbacks.on_state_changed = [](livekit::ConnectionState) { ADD_FAILURE() << "Disconnected room was activated"; };
+    connection->start({}, std::move(callbacks));
+    EXPECT_EQ(finished.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    connection->stop();
+    EXPECT_EQ(registrations, 1);
+  };
+  ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(3), run_sync_disconnect));
+}
+
+TEST(RoomConnectionTest, EmptyConnectCallbackThrowsInvalidArgument)
+{
+  EXPECT_THROW(createRoomConnection(ConnectRoom{}), std::invalid_argument);
 }
 
 TEST(RoomConnectionTest, ConcurrentStopsWaitForTheConnectionTaskAndAllowRestart)
@@ -175,6 +213,7 @@ TEST(RoomConnectionTest, ConcurrentStopsWaitForTheConnectionTaskAndAllowRestart)
   ASSERT_TRUE(second.waitForStart(std::chrono::seconds(2)));
   EXPECT_FALSE(first.waitFor(std::chrono::milliseconds(50)));
   EXPECT_FALSE(second.waitFor(std::chrono::milliseconds(50)));
+  EXPECT_FALSE(connection->registerRpc("during-stop", [](const auto &) { return "during-stop"; }));
   release.set_value();
   ASSERT_TRUE(first.waitFor(std::chrono::seconds(2)));
   ASSERT_TRUE(second.waitFor(std::chrono::seconds(2)));
@@ -188,14 +227,45 @@ TEST(RoomConnectionTest, ConcurrentStopsWaitForTheConnectionTaskAndAllowRestart)
 
 TEST(RoomConnectionRpcTest, FailedHandlerCopyLeavesTheBridgeDisconnected)
 {
+  struct CopyState
+  {
+    int snapshot_copies = 0;
+    bool first_copy_destroyed_unlocked = false;
+    RoomConnection * connection = nullptr;
+  };
+
   struct Handler
   {
-    Handler() = default;
-    Handler(Handler &&) = default;
+    std::shared_ptr<CopyState> state;
+    bool is_snapshot_copy = false;
 
-    Handler(const Handler &)
+    explicit Handler(std::shared_ptr<CopyState> shared_state)
+    : state(std::move(shared_state))
+    {}
+
+    Handler(Handler && other) noexcept
+    : state(std::move(other.state))
+    , is_snapshot_copy(other.is_snapshot_copy)
     {
-      throw std::runtime_error("handler copy failed");
+      other.is_snapshot_copy = false;
+    }
+
+    Handler(const Handler & other)
+    : state(other.state)
+    {
+      if (++state->snapshot_copies == 2) {
+        throw std::runtime_error("handler copy failed");
+      }
+      is_snapshot_copy = true;
+    }
+
+    ~Handler()
+    {
+      if (is_snapshot_copy && state && state->connection != nullptr) {
+        // Reentering the connection proves completed copies are destroyed after unlocking mutex_.
+        EXPECT_FALSE(state->connection->registerRpc("probe", [](const auto &) { return "probe"; }));
+        state->first_copy_destroyed_unlocked = true;
+      }
     }
 
     std::string operator()(const livekit::RpcInvocationData &) const
@@ -204,40 +274,160 @@ TEST(RoomConnectionRpcTest, FailedHandlerCopyLeavesTheBridgeDisconnected)
     }
   };
 
-  std::promise<void> finished;
-  const auto connection =
-    createRoomConnection([&](livekit::Room & room, livekit::RoomDelegate & delegate, const LiveKitConfig &) {
-      finished.set_value_at_thread_exit();
-      delegate.onConnectionStateChanged(room, {livekit::ConnectionState::Connected});
-      return [](const std::string &, livekit::LocalParticipant::RpcHandler) {
-        ADD_FAILURE() << "Failed handler reached the SDK";
-      };
-    });
-  ASSERT_TRUE(connection->registerRpc("method", Handler{}));
-  RoomEventCallbacks callbacks;
-  callbacks.on_state_changed = [](livekit::ConnectionState) { ADD_FAILURE() << "Failed room was activated"; };
-  connection->start({}, std::move(callbacks));
-  EXPECT_EQ(finished.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
-  connection->stop();
+  const auto copy_failure = []() {
+    const auto state = std::make_shared<CopyState>();
+    std::promise<void> finished;
+    const auto connection =
+      createRoomConnection([&](livekit::Room & room, livekit::RoomDelegate & delegate, const LiveKitConfig &) {
+        finished.set_value_at_thread_exit();
+        delegate.onConnectionStateChanged(room, {livekit::ConnectionState::Connected});
+        return [](const std::string &, livekit::LocalParticipant::RpcHandler) {
+          ADD_FAILURE() << "Failed handler reached the SDK";
+        };
+      });
+    state->connection = connection.get();
+    ASSERT_TRUE(connection->registerRpc("first", Handler{state}));
+    ASSERT_TRUE(connection->registerRpc("second", Handler{state}));
+    RoomEventCallbacks callbacks;
+    callbacks.on_state_changed = [](livekit::ConnectionState) { ADD_FAILURE() << "Failed room was activated"; };
+    connection->start({}, std::move(callbacks));
+    EXPECT_EQ(finished.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    connection->stop();
+    EXPECT_TRUE(state->first_copy_destroyed_unlocked);
+  };
+  ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(3), copy_failure));
 }
 
 TEST(RoomConnectionRpcTest, FailedRegistrationLeavesTheBridgeDisconnected)
 {
   std::promise<void> finished;
+  int registrations = 0;
   const auto connection =
     createRoomConnection([&](livekit::Room & room, livekit::RoomDelegate & delegate, const LiveKitConfig &) {
       delegate.onConnectionStateChanged(room, {livekit::ConnectionState::Connected});
       return [&](const std::string &, livekit::LocalParticipant::RpcHandler) {
-        finished.set_value_at_thread_exit();
-        throw std::runtime_error("registration failed");
+        if (++registrations == 1) {
+          finished.set_value_at_thread_exit();
+          throw std::runtime_error("registration failed");
+        }
       };
     });
-  ASSERT_TRUE(connection->registerRpc("method", [](const auto &) { return "response"; }));
+  ASSERT_TRUE(connection->registerRpc("first", [](const auto &) { return "first"; }));
+  ASSERT_TRUE(connection->registerRpc("second", [](const auto &) { return "second"; }));
   RoomEventCallbacks callbacks;
   callbacks.on_state_changed = [](livekit::ConnectionState) { ADD_FAILURE() << "Failed room was activated"; };
   connection->start({}, std::move(callbacks));
   EXPECT_EQ(finished.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
   connection->stop();
+  EXPECT_EQ(registrations, 1);
+}
+
+TEST(RoomConnectionRpcTest, ThrowingRegistrationWakesConcurrentDisconnectWithoutDeadlock)
+{
+  const auto run_throwing_registration = []() {
+    std::promise<void> registering;
+    std::promise<void> resume;
+    std::promise<void> finished;
+    livekit::Room * room = nullptr;
+    livekit::RoomDelegate * delegate = nullptr;
+    int registrations = 0;
+    const auto connection =
+      createRoomConnection([&](livekit::Room & sdk_room, livekit::RoomDelegate & listener, const LiveKitConfig &) {
+        room = &sdk_room;
+        delegate = &listener;
+        return [&](const std::string &, livekit::LocalParticipant::RpcHandler) {
+          if (++registrations != 1) {
+            return;
+          }
+          finished.set_value_at_thread_exit();
+          registering.set_value();
+          EXPECT_EQ(resume.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+          throw 42;
+        };
+      });
+    ASSERT_TRUE(connection->registerRpc("first", [](const auto &) { return "first"; }));
+    ASSERT_TRUE(connection->registerRpc("second", [](const auto &) { return "second"; }));
+    RoomEventCallbacks callbacks;
+    callbacks.on_state_changed = [](livekit::ConnectionState) { ADD_FAILURE() << "Failed room was activated"; };
+    connection->start({}, std::move(callbacks));
+    ASSERT_EQ(registering.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+
+    std::promise<void> disconnecting;
+    auto disconnected = std::async(std::launch::async, [&]() {
+      disconnecting.set_value();
+      delegate->onDisconnected(*room, {});
+    });
+    ASSERT_EQ(disconnecting.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    EXPECT_EQ(disconnected.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+    resume.set_value();
+    ASSERT_EQ(disconnected.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    disconnected.get();
+    ASSERT_EQ(finished.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    connection->stop();
+    EXPECT_EQ(registrations, 1);
+  };
+  ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(6), run_throwing_registration));
+}
+
+TEST(RoomConnectionTest, ThrowingConnectCallbackLeavesTheBridgeDisconnectedAndRetainsRoomUntilStop)
+{
+  std::promise<std::weak_ptr<void>> room_lifetime;
+  std::promise<void> finished;
+  const auto connection = createRoomConnection(
+    [&](livekit::Room & sdk_room, livekit::RoomDelegate &, const LiveKitConfig &) -> RegisterRpcMethod {
+      auto marker = std::make_shared<int>();
+      sdk_room.registerByteStreamHandler("lifetime", [marker](auto, const auto &) {});
+      room_lifetime.set_value(marker);
+      finished.set_value_at_thread_exit();
+      throw std::runtime_error("connect failed");
+    });
+  RoomEventCallbacks callbacks;
+  callbacks.on_state_changed = [](livekit::ConnectionState) { ADD_FAILURE() << "Failed room was activated"; };
+  connection->start({}, std::move(callbacks));
+  auto lifetime_future = room_lifetime.get_future();
+  ASSERT_EQ(lifetime_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  const auto lifetime = lifetime_future.get();
+  ASSERT_EQ(finished.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  EXPECT_FALSE(lifetime.expired());
+  connection->stop();
+  EXPECT_TRUE(lifetime.expired());
+}
+
+TEST(RoomConnectionTest, TerminalRoomEosAfterActivationBlocksLateConnectedEvents)
+{
+  std::promise<void> connected;
+  livekit::Room * room = nullptr;
+  livekit::RoomDelegate * delegate = nullptr;
+  std::vector<livekit::ConnectionState> states;
+  int ready_count = 0;
+  const auto connection =
+    createRoomConnection([&](livekit::Room & sdk_room, livekit::RoomDelegate & listener, const LiveKitConfig &) {
+      room = &sdk_room;
+      delegate = &listener;
+      listener.onConnectionStateChanged(sdk_room, {livekit::ConnectionState::Connected});
+      return [](const std::string &, livekit::LocalParticipant::RpcHandler) {};
+    });
+  RoomEventCallbacks callbacks;
+  callbacks.on_state_changed = [&](livekit::ConnectionState state) {
+    states.push_back(state);
+    if (state == livekit::ConnectionState::Connected) {
+      connected.set_value();
+    }
+  };
+  callbacks.on_remote_tracks_ready = [&]() { ++ready_count; };
+  connection->start({}, std::move(callbacks));
+  ASSERT_EQ(connected.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+
+  delegate->onRoomEos(*room, {});
+  delegate->onConnectionStateChanged(*room, {livekit::ConnectionState::Connected});
+  delegate->onReconnected(*room, {});
+  connection->stop();
+
+  EXPECT_EQ(
+    states,
+    (std::vector<livekit::ConnectionState>{
+      livekit::ConnectionState::Connected, livekit::ConnectionState::Disconnected}));
+  EXPECT_EQ(ready_count, 1);
 }
 
 // The detached-thread body of sendByteStream (construct/write/close against the LiveKit SDK) needs a

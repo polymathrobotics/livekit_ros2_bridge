@@ -110,7 +110,7 @@ public:
   virtual void stop() = 0;
 
   // Saves a handler before start(). Returns false from start() until stop() returns.
-  // Only that task registers methods with the SDK, before reporting Connected.
+  // The connection task registers methods with the SDK, before reporting Connected.
   virtual bool registerRpc(const std::string & method, livekit::LocalParticipant::RpcHandler handler) = 0;
 
   // Called after closing handler admission. Cancels unfinished activation and forgets the saved
