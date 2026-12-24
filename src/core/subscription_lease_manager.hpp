@@ -134,6 +134,7 @@ private:
     std::string name;
     std::string interface_type;
     Runtime runtime;
+    std::uint64_t lease_epoch = 0;
   };
 
   struct Target
@@ -143,18 +144,19 @@ private:
     std::unique_ptr<Subscription> subscription;
     bool busy = false;  // A worker owns this key for creation, retry, or teardown outside the lock.
 
-    // A new lease after a gap must not reuse an installed or in-flight publication.
-    bool replace_subscription = false;
+    // Increments whenever a lease is admitted after a gap so installed or in-flight publications
+    // from an older epoch are not reused.
+    std::uint64_t lease_epoch = 0;
 
     bool hasLiveSubscription() const
     {
-      return subscription && !replace_subscription;
+      return subscription && subscription->lease_epoch == lease_epoch;
     }
 
     bool needsRetirement() const
     {
       // A heartbeat admitted after a gap may never reach a worker to retire the old publication.
-      return !busy && (leases.empty() || (subscription && replace_subscription));
+      return !busy && (leases.empty() || (subscription && subscription->lease_epoch != lease_epoch));
     }
 
     void applyInterval() const;
