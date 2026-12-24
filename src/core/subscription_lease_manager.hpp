@@ -89,6 +89,7 @@ public:
   {
     std::string requester_identity;
     Clock::time_point expiry;
+    std::uint64_t admission_id = 0;
     std::optional<std::string> session_id;
     std::vector<std::variant<ResolvedDemand, SubscriptionErrorStatus>> demands;
     std::vector<UnsupportedSubscription> unsupported;
@@ -121,6 +122,7 @@ private:
   {
     int preferred_interval_ms = 0;
     Clock::time_point expiry;
+    std::uint64_t admission_id = 0;
   };
 
   using DataPublisher = std::shared_ptr<DataTrackPublisher>;
@@ -189,6 +191,7 @@ private:
 
   // Completions older than the last prune cannot recreate an expired lease.
   Clock::time_point last_prune_ = Clock::time_point::min();
+  std::uint64_t next_admission_id_ = 0;
   Subscriptions subscriptions_;
 
   // One throttle per log site, so a flood of one failure never hides another.
@@ -216,8 +219,8 @@ private:
     SubscriptionTargetKind kind, const std::string & name, const std::string & requester_identity);
   void resolveDemandDelivery(ResolvedDemand & demand) const;
   Subscription createSubscription(const ResolvedDemand & demand, int interval_ms);
-  SubscriptionStatus ensure(const std::string & requester_identity, ResolvedDemand & demand, Clock::time_point expiry);
-  void releaseTarget(const std::string & key);
+  std::optional<SubscriptionStatusEntry> ensure(const AcceptedHeartbeat & accepted, ResolvedDemand & demand);
+  void releaseTargetLocked(Subscriptions::iterator it);
   SubscriptionStatus status(const Subscription & subscription) const;
   void reportHeartbeat(AcceptedHeartbeat & accepted);
   void appendUnsupportedStatus(

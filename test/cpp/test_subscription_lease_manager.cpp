@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <functional>
 #include <future>
+#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -863,7 +864,9 @@ TEST(SubscriptionLeaseManagerTest, DelayedReportReflectsNewIntervalAndRecoveredT
 
   BlockFirstPublication blocked(leases->session);
   DetachedTask delayed(heartbeatTask(
-    leases, "alice", {makeTopicDemand("/battery", 500), makeTopicDemand("/late"), makeTopicDemand("/slow")}));
+    leases,
+    "alice",
+    {makeTopicDemand("/battery", 500), makeTopicDemand("/late"), makeTopicDemand("/other"), makeTopicDemand("/slow")}));
   ASSERT_TRUE(blocked.waitForEntry());
 
   // The first report has already seen /battery at 500 ms and failed to find /late.
@@ -873,16 +876,24 @@ TEST(SubscriptionLeaseManagerTest, DelayedReportReflectsNewIntervalAndRecoveredT
   const auto current = extractPublishedStatusEnvelope(leases->state, "alice").at("subscriptions");
   ASSERT_EQ(current.at(0).at("delivery").at("interval_ms"), 100);
   ASSERT_EQ(current.at(1).at("status"), "active");
+
+  // Only Bob recovered /other. Alice's report must keep her original error.
+  leases->advertise("/other");
+  leases->state.published_data_calls.clear();
+  ASSERT_TRUE(
+    test_support::finishesWithin(kConcurrencyTimeout, heartbeatTask(leases, "bob", {makeTopicDemand("/other")})));
+  ASSERT_EQ(extractPublishedStatusEntry(leases->state, "bob")["status"], "active");
   leases->state.published_data_calls.clear();
 
   blocked.release();
   ASSERT_TRUE(delayed.waitFor(kConcurrencyTimeout));
   delayed.get();
   const auto statuses = extractPublishedStatusEnvelope(leases->state, "alice").at("subscriptions");
-  ASSERT_EQ(statuses.size(), 3U);
+  ASSERT_EQ(statuses.size(), 4U);
   EXPECT_EQ(statuses[0], current[0]);
   EXPECT_EQ(statuses[1], current[1]);
-  expectStatusEntry(statuses[2], "topic", "/slow", "active");
+  expectStatusEntry(statuses[2], "topic", "/other", "error");
+  expectStatusEntry(statuses[3], "topic", "/slow", "active");
 }
 
 TEST(SubscriptionLeaseManagerTest, PruneDestroysOutsideLockAndBlocksOnlySameKeyRecreation)
@@ -1052,6 +1063,196 @@ TEST(SubscriptionLeaseManagerTest, HeartbeatStatusOmitsTrackNameUntilFailedPubli
   EXPECT_EQ(recovered["delivery"]["interval_ms"], 500);
   EXPECT_EQ(recovered["delivery"]["track_name"], "lkros.data.battery.failed_publish_response");
   EXPECT_EQ(publish_attempt_count, 2);
+}
+
+TEST(SubscriptionLeaseManagerTest, FailedLookupDoesNotContributeToSharedInterval)
+{
+  ConcurrentLeases leases;
+  const auto request = makeHeartbeat({makeTopicDemand("/late", 1)});
+  auto older = leases.manager.acceptHeartbeat("alice", heartbeatPayloadBytes(request));
+  ASSERT_TRUE(older);
+  const auto failed = sendHeartbeatAndExtractStatus(leases.manager, leases.state, "alice", request);
+  ASSERT_EQ(failed["error"]["reason"], "not_found");
+
+  leases.advertise("/late");
+  const auto active =
+    sendHeartbeatAndExtractStatus(leases.manager, leases.state, "bob", makeHeartbeat({makeTopicDemand("/late", 1000)}));
+  EXPECT_EQ(active["delivery"]["interval_ms"], 1000);
+
+  // An older worker cannot report Bob's subscription as Alice's after her lease was removed.
+  leases.state.published_data_calls.clear();
+  leases.manager.completeHeartbeat(std::move(*older));
+  expectPublishedError(
+    leases.state, "alice", "topic", "/late", "not_found", "Subscription request was superseded after a failed setup.");
+}
+
+TEST(SubscriptionLeaseManagerTest, RolledBackLeaseDoesNotWaitForAnotherRequestersPublication)
+{
+  auto leases = std::make_shared<ConcurrentLeases>();
+  leases->advertise("/independent");
+  const auto late = makeTopicDemand("/late");
+  auto older = leases->manager.acceptHeartbeat(
+    "alice", heartbeatPayloadBytes(makeHeartbeat({late, makeTopicDemand("/independent")})));
+  ASSERT_TRUE(older);
+  const auto failed = sendHeartbeatAndExtractStatus(leases->manager, leases->state, "alice", makeHeartbeat({late}));
+  ASSERT_EQ(failed["error"]["reason"], "not_found");
+  leases->state.published_data_calls.clear();
+
+  leases->advertise("/late");
+  BlockFirstPublication blocked(leases->session);
+  DetachedTask bob(heartbeatTask(leases, "bob", {late}));
+  ASSERT_TRUE(blocked.waitForEntry());
+
+  ASSERT_TRUE(test_support::finishesWithin(
+    kConcurrencyTimeout,
+    [leases, heartbeat = std::move(*older)]() mutable { leases->manager.completeHeartbeat(std::move(heartbeat)); }))
+    << "Alice waited for Bob's publication after losing her /late lease";
+  const auto statuses = extractPublishedStatusEnvelope(leases->state, "alice").at("subscriptions");
+  ASSERT_EQ(statuses.size(), 2U);
+  expectStatusEntry(statuses[0], "topic", "/late", "error");
+  EXPECT_EQ(statuses[0]["error"]["reason"], "not_found");
+  EXPECT_EQ(statuses[0]["error"]["message"], "Subscription request was superseded after a failed setup.");
+  expectStatusEntry(statuses[1], "topic", "/independent", "active");
+
+  blocked.release();
+  ASSERT_TRUE(bob.waitFor(kConcurrencyTimeout));
+  bob.get();
+}
+
+TEST(SubscriptionLeaseManagerTest, FailedLookupKeepsNewerLeaseForSameRequester)
+{
+  ConcurrentLeases leases;
+  const auto admit = [&](const std::string & topic, int interval) {
+    return leases.manager.acceptHeartbeat(
+      "alice", heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand(topic, interval)})));
+  };
+  auto first = admit("/late", 1);
+  ASSERT_TRUE(first);
+  auto second = admit("/late", 200);
+  ASSERT_TRUE(second);
+  leases.manager.completeHeartbeat(std::move(*first));
+  expectPublishedError(leases.state, "alice", "topic", "/late", "not_found", "No ROS types found for topic '/late'.");
+
+  leases.advertise("/late");
+  const auto shared =
+    sendHeartbeatAndExtractStatus(leases.manager, leases.state, "bob", makeHeartbeat({makeTopicDemand("/late", 1000)}));
+  EXPECT_EQ(shared["delivery"]["interval_ms"], 200);
+
+  // When the newer admission itself fails against an unadvertised topic, its lease is rolled back.
+  auto first_unadvertised = admit("/still_late", 1);
+  ASSERT_TRUE(first_unadvertised);
+  auto second_unadvertised = admit("/still_late", 200);
+  ASSERT_TRUE(second_unadvertised);
+  leases.state.published_data_calls.clear();
+  leases.manager.completeHeartbeat(std::move(*first_unadvertised));
+  expectPublishedError(
+    leases.state, "alice", "topic", "/still_late", "not_found", "No ROS types found for topic '/still_late'.");
+  leases.state.published_data_calls.clear();
+  leases.manager.completeHeartbeat(std::move(*second_unadvertised));
+  expectPublishedError(
+    leases.state, "alice", "topic", "/still_late", "not_found", "No ROS types found for topic '/still_late'.");
+
+  leases.advertise("/still_late");
+  const auto bob_only = sendHeartbeatAndExtractStatus(
+    leases.manager, leases.state, "bob", makeHeartbeat({makeTopicDemand("/still_late", 1000)}));
+  EXPECT_EQ(bob_only["delivery"]["interval_ms"], 1000);
+}
+
+TEST(SubscriptionLeaseManagerTest, ConcurrentWaiterWakesAfterFailedSetupRollback)
+{
+  auto leases = std::make_shared<ConcurrentLeases>(std::chrono::milliseconds(1500));
+  const std::string topic = "/late_concurrent_waiter";
+  auto publisher = advertiseTopic<sensor_msgs::msg::BatteryState>(leases->executor, leases->node, topic);
+  auto seed =
+    leases->manager.acceptHeartbeat("seed", heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand(topic, 500)})));
+  ASSERT_TRUE(seed);
+  const auto seed_expiry = seed->expiry;
+  leases->manager.completeHeartbeat(std::move(*seed));
+
+  std::this_thread::sleep_until(seed_expiry);
+  publisher.reset();
+  ASSERT_TRUE(spinUntil(leases->executor, [&]() { return leases->node->count_publishers(topic) == 0U; }));
+
+  auto blocked_once = std::make_shared<std::atomic<bool>>(false);
+  auto entered = std::make_shared<std::promise<void>>();
+  std::promise<void> release;
+  auto released = release.get_future().share();
+  leases->state.unpublish_data_track_hook = [blocked_once, entered, released](const std::string &) {
+    if (!blocked_once->exchange(true)) {
+      entered->set_value();
+      released.wait();
+    }
+  };
+
+  leases->state.published_data_calls.clear();
+  auto alice_hb =
+    leases->manager.acceptHeartbeat("alice", heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand(topic, 1)})));
+  ASSERT_TRUE(alice_hb);
+  DetachedTask alice(
+    [leases, accepted = std::move(*alice_hb)]() mutable { leases->manager.completeHeartbeat(std::move(accepted)); });
+  ASSERT_EQ(entered->get_future().wait_for(kConcurrencyTimeout), std::future_status::ready);
+
+  // Wait until the torn-down seed subscription disappears from the ROS graph before Alice resolves the topic.
+  ASSERT_TRUE(
+    spinUntil(leases->executor, [&]() { return leases->node->get_topic_names_and_types().count(topic) == 0U; }));
+
+  auto bob_hb =
+    leases->manager.acceptHeartbeat("bob", heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand(topic, 50)})));
+  ASSERT_TRUE(bob_hb);
+  DetachedTask bob(
+    [leases, accepted = std::move(*bob_hb)]() mutable { leases->manager.completeHeartbeat(std::move(accepted)); });
+  ASSERT_TRUE(bob.waitForStart(kConcurrencyTimeout));
+  EXPECT_FALSE(bob.waitFor(kBlockedObservationWindow));
+
+  release.set_value();
+  ASSERT_TRUE(alice.waitFor(kConcurrencyTimeout));
+  ASSERT_TRUE(bob.waitFor(kConcurrencyTimeout));
+  alice.get();
+  bob.get();
+  leases->state.unpublish_data_track_hook = {};
+
+  ASSERT_EQ(leases->state.published_data_calls.size(), 2U);
+  std::map<std::string, nlohmann::json> status_by_requester;
+  for (const auto & packet : leases->state.published_data_calls) {
+    ASSERT_EQ(packet.topic, protocol::kStatusTopic);
+    ASSERT_EQ(packet.destination_identities.size(), 1U);
+    const auto envelope = nlohmann::json::parse(packet.payload.begin(), packet.payload.end());
+    status_by_requester.emplace(packet.destination_identities.front(), extractStatusEntry(envelope));
+  }
+  for (const char * requester : {"alice", "bob"}) {
+    ASSERT_EQ(status_by_requester.count(requester), 1U);
+    const auto & entry = status_by_requester.at(requester);
+    expectStatusEntry(entry, "topic", topic.c_str(), "error");
+    EXPECT_EQ(entry["error"]["reason"], "not_found");
+    EXPECT_EQ(entry["error"]["message"], "No ROS types found for topic '/late_concurrent_waiter'.");
+  }
+
+  leases->advertise(topic);
+  const auto carol = sendHeartbeatAndExtractStatus(
+    leases->manager, leases->state, "carol", makeHeartbeat({makeTopicDemand(topic, 1000)}));
+  EXPECT_EQ(carol["status"], "active");
+  EXPECT_EQ(carol["delivery"]["interval_ms"], 1000);
+}
+
+TEST(SubscriptionLeaseManagerTest, FailedVideoCreationRollsBackLease)
+{
+  ScopedRclcppInit init;
+  auto node = std::make_shared<rclcpp::Node>("subscription_lease_failed_video_create_test");
+  FakeRoomConnection session;
+  video::StreamConfig video_config = video::makeDefaultConfig();
+  video::OtherSource broken_source;
+  broken_source.name = "/sources/broken_cam";
+  broken_source.source_fragment = "fakesrc name=bridge_video_sink";
+  video_config.other_sources.push_back(std::move(broken_source));
+
+  // A zero-duration lease immediately marks any un-rolled-back lease as needing prune.
+  auto manager =
+    makeLeaseManager(*node, session, makeSubscribePolicy({"*"}), &video_config, nullptr, std::chrono::seconds(0));
+  const auto status = sendHeartbeatAndExtractStatus(
+    manager, *session.state, "alice", makeHeartbeat({makeOtherVideoDemand("/sources/broken_cam")}));
+  expectStatusEntry(status, "other_video", "/sources/broken_cam", "error");
+  EXPECT_EQ(status["error"]["reason"], "not_found");
+  EXPECT_FALSE(manager.needsPrune());
 }
 
 TEST(SubscriptionLeaseManagerTest, PruneExpiredLeasesKeepsSubscriptionAndRecomputesInterval)
