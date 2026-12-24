@@ -963,7 +963,8 @@ TEST(SubscriptionLeaseManagerTest, ExpiredStatusWaiterExitsAndFreesSlotForFreshH
   expired_waiter.get();
 
   // Create /battery on Bob right before Alice's fresh heartbeat so Alice hits the fast path.
-  sendHeartbeat(leases->manager, leases->state, "bob", makeHeartbeat({makeTopicDemand("/battery", 500)}));
+  ASSERT_TRUE(test_support::finishesWithin(
+    kConcurrencyTimeout, heartbeatTask(leases, "bob", {makeTopicDemand("/battery", 500)})));
   leases->state.published_data_calls.clear();
   DetachedTask fresh_waiter(heartbeatTask(leases, "alice", {makeTopicDemand("/battery", 100)}));
   DetachedTask probe(heartbeatTask(leases, "alice", {makeTopicDemand("/battery", 100)}));
@@ -1001,7 +1002,8 @@ TEST(SubscriptionLeaseManagerTest, PruneWakesZeroDurationStatusWaiterAndFreesSlo
   EXPECT_NE(first.ready(), second.ready());
 
   // Prune wakes the zero-duration status waiter even while the active sender stays blocked.
-  leases->manager.pruneExpiredLeases();
+  ASSERT_TRUE(test_support::finishesWithin(kConcurrencyTimeout, [leases]() { leases->manager.pruneExpiredLeases(); }))
+    << "Prune blocked on the in-flight status report";
   ASSERT_TRUE(first.waitFor(kConcurrencyTimeout));
   ASSERT_TRUE(second.waitFor(kConcurrencyTimeout));
   first.get();
@@ -1042,7 +1044,8 @@ TEST(SubscriptionLeaseManagerTest, ShutdownWakesWaitingStatusWorkerWithoutPublis
   ASSERT_TRUE(waitUntil([&]() { return first.ready() || second.ready(); }, kConcurrencyTimeout));
   EXPECT_NE(first.ready(), second.ready());
 
-  leases->manager.beginShutdown();
+  ASSERT_TRUE(test_support::finishesWithin(kConcurrencyTimeout, [leases]() { leases->manager.beginShutdown(); }))
+    << "beginShutdown blocked on the in-flight status report";
   ASSERT_TRUE(first.waitFor(kConcurrencyTimeout));
   ASSERT_TRUE(second.waitFor(kConcurrencyTimeout));
   first.get();
