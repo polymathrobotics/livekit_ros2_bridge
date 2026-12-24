@@ -145,7 +145,7 @@ private:
   void awaitKeyFrameLocked();
   bool keyFrameRequestDueLocked();
   void checkKeyFrameStallLocked();
-  bool publishEncodedSourceLocked(livekit::VideoCodec codec, std::uint32_t width, std::uint32_t height);
+  void publishEncodedSourceLocked(livekit::VideoCodec codec, std::uint32_t width, std::uint32_t height);
   void readEncodedFeedbackLocked();
   void checkEncodedBitrateLocked(std::size_t frame_bytes);
   void logResumedLocked();
