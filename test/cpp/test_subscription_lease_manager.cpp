@@ -480,6 +480,22 @@ TEST_F(SubscriptionLeaseManagerHeartbeatTest, HeartbeatPayloadParsesAndHandlesSu
   (void)publisher;
 }
 
+TEST_F(SubscriptionLeaseManagerHeartbeatTest, ExternalSubscriberStillProvidesTheTopicType)
+{
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node_);
+  const std::string topic = "/battery/subscriber_only";
+  rclcpp::Node observer(node_->get_name(), "/other");
+  const auto listener = observer.create_subscription<sensor_msgs::msg::BatteryState>(
+    topic, rclcpp::QoS(1), [](const sensor_msgs::msg::BatteryState &) {});
+  ASSERT_TRUE(waitForTopic<sensor_msgs::msg::BatteryState>(executor, node_, topic));
+
+  auto manager = makeManager(access_policy_);
+  const auto status =
+    sendHeartbeatAndExtractStatus(manager, *state_, "requester-1", makeHeartbeat({makeTopicDemand(topic)}));
+  expectStatusEntry(status, "topic", topic.c_str(), "active");
+}
+
 TEST_F(SubscriptionLeaseManagerHeartbeatTest, InvalidHeartbeatPayloadIsDroppedWithoutDispatch)
 {
   auto manager = makeManager(access_policy_);
@@ -2513,7 +2529,8 @@ TEST_F(SubscriptionLeaseManagerEchoOnceTest, DispatchStopsAtLeaseExpiryEvenBefor
   ASSERT_TRUE(waitForTopic<sensor_msgs::msg::BatteryState>(executor_, node_, topic));
 
   auto manager = makeManager(makeSubscribePolicy({"*"}), std::chrono::milliseconds(500));
-  const auto payload = heartbeatPayloadBytes(makeHeartbeat({makeTopicDemand(topic)}));
+  const auto heartbeat = makeHeartbeat({makeTopicDemand(topic)});
+  const auto payload = heartbeatPayloadBytes(heartbeat);
   // Renew through discovery until the current lease has a cached sample.
   SubscriptionLeaseManager::Clock::time_point expiry;
   ASSERT_TRUE(publishUntil(executor_, publisher, makeBatteryState(), [&]() {
@@ -2527,6 +2544,16 @@ TEST_F(SubscriptionLeaseManagerEchoOnceTest, DispatchStopsAtLeaseExpiryEvenBefor
   }));
   state_->sent_byte_streams.clear();
 
+  // A wait set can retain the old handle and keep the topic visible with no publisher.
+  auto group = node_->get_node_base_interface()->get_default_callback_group();
+  auto subscription =
+    group->find_subscription_ptrs_if([&](const auto & candidate) { return candidate->get_topic_name() == topic; });
+  ASSERT_NE(subscription, nullptr);
+  auto handle = subscription->get_subscription_handle();
+  subscription.reset();
+  publisher.reset();
+  ASSERT_TRUE(spinUntil(executor_, [&]() { return node_->count_publishers(topic) == 0U; }));
+
   // Direct RPCs can arrive while the executor has yet to run the prune timer.
   const auto retired = state_->unpublished_data_track_names.size();
   std::this_thread::sleep_until(expiry);
@@ -2535,8 +2562,6 @@ TEST_F(SubscriptionLeaseManagerEchoOnceTest, DispatchStopsAtLeaseExpiryEvenBefor
   EXPECT_TRUE(state_->sent_byte_streams.empty());
 
   // A new lease in the gap before prune must not revive the old publisher's cache.
-  publisher.reset();
-  ASSERT_TRUE(spinUntil(executor_, [&]() { return node_->count_publishers(topic) == 0U; }));
   auto next = manager.acceptHeartbeat("requester-2", payload);
   ASSERT_TRUE(next);
   EXPECT_EQ(manager.dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "requester-2"), EchoOnceResult::None);
@@ -2549,9 +2574,32 @@ TEST_F(SubscriptionLeaseManagerEchoOnceTest, DispatchStopsAtLeaseExpiryEvenBefor
   EXPECT_EQ(logs.fieldValues({"subscription_pruned"}, "reason"), std::vector<std::string>{"lease_expired"});
   const auto status = extractPublishedStatusEntry(*state_, "requester-2");
   expectStatusEntry(status, "topic", topic.c_str(), "error");
-  EXPECT_EQ(status["error"]["reason"], "not_found");
+  EXPECT_EQ(status.at("error").at("reason"), "not_found");
   EXPECT_EQ(manager.dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "requester-2"), EchoOnceResult::None);
   EXPECT_TRUE(state_->sent_byte_streams.empty());
+
+  // A retry while another subscriber is also listening still has no publisher to infer QoS from.
+  rclcpp::Node observer("battery_observer");
+  const auto listener = observer.create_subscription<sensor_msgs::msg::BatteryState>(
+    topic, rclcpp::QoS(1), [](const sensor_msgs::msg::BatteryState &) {});
+  ASSERT_TRUE(spinUntil(executor_, [&]() { return node_->count_subscribers(topic) == 2U; }));
+  const auto retry = sendHeartbeatAndExtractStatus(manager, *state_, "requester-2", heartbeat);
+  EXPECT_EQ(retry.at("status"), "error");
+
+  // The returning publisher sends only once, before the next heartbeat.
+  handle.reset();
+  publisher = node_->create_publisher<sensor_msgs::msg::BatteryState>(topic, transient_local_qos);
+  ASSERT_TRUE(spinUntil(executor_, [&]() { return node_->count_publishers(topic) == 1U; }));
+  auto fresh = makeBatteryState();
+  fresh.voltage = 27.0F;
+  publisher->publish(fresh);
+  const auto recovered = sendHeartbeatAndExtractStatus(manager, *state_, "requester-2", heartbeat);
+  EXPECT_EQ(recovered.at("qos").at("durability"), "transient_local");
+  ASSERT_TRUE(spinUntil(executor_, [&]() {
+    return manager.dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "requester-2") == EchoOnceResult::Sent;
+  }));
+  const auto echoed = deserializeMessage<sensor_msgs::msg::BatteryState>(state_->sent_byte_streams.back().payload);
+  EXPECT_FLOAT_EQ(echoed.voltage, fresh.voltage);
 }
 
 TEST_F(SubscriptionLeaseManagerEchoOnceTest, DispatchReturnsNoneWhenSendFailsSynchronously)
