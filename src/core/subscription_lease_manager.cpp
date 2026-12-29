@@ -352,6 +352,19 @@ void SubscriptionLeaseManager::resolveDemandDelivery(ResolvedDemand & demand) co
     const auto graph = node_interfaces_.get_node_graph_interface();
     demand.interface_type = ros_interfaces::requireSingleType(graph->get_topic_names_and_types(), demand.name, "topic");
     if (!video::classifyRosIngestMode(demand.interface_type).has_value()) {
+      if (graph->count_publishers(demand.name) != 0U) {
+        return;
+      }
+      // A wait set can keep our retired subscription in the graph. Don't replace it
+      // with volatile QoS before the next heartbeat can discover the returning publisher.
+      const auto * node = node_interfaces_.get_node_topics_interface()->get_node_base_interface();
+      const auto subscriptions = graph->get_subscriptions_info_by_topic(demand.name);
+      const auto is_local = [node](const auto & endpoint) {
+        return endpoint.node_name() == node->get_name() && endpoint.node_namespace() == node->get_namespace();
+      };
+      if (subscriptions.empty() || std::any_of(subscriptions.begin(), subscriptions.end(), is_local)) {
+        throw std::invalid_argument("No ROS publisher found for topic '" + demand.name + "'.");
+      }
       return;
     }
   }
