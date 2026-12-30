@@ -119,6 +119,22 @@ TEST(RoomConnectionRpcTest, RoomEosDuringFirstRegistrationCancelsActivationBefor
   ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(3), end_during_registration));
 }
 
+void expectDisconnectToWaitForRegistration(
+  livekit::Room & room, livekit::RoomDelegate & delegate, std::promise<void> & resume)
+{
+  std::future<void> disconnected;
+  {
+    // Restore the global log handler before a stuck async future can block in its destructor.
+    test_support::ScopedLogCapture logs;
+    disconnected = std::async(std::launch::async, [&]() { delegate.onDisconnected(room, {}); });
+    EXPECT_TRUE(test_support::waitUntil([&]() { return logs.countLines({"event=room_disconnected"}) == 1U; }));
+    EXPECT_EQ(disconnected.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+  }
+  resume.set_value();
+  ASSERT_EQ(disconnected.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  disconnected.get();
+}
+
 void disconnectDuringRegistration()
 {
   std::promise<void> registering;
@@ -155,16 +171,7 @@ void disconnectDuringRegistration()
 
   // LiveKit forwards these events in order, then clears the participant's method table at EOS.
   delegate->onConnectionStateChanged(*room, {livekit::ConnectionState::Disconnected});
-  std::promise<void> disconnecting;
-  auto disconnected = std::async(std::launch::async, [&]() {
-    disconnecting.set_value();
-    delegate->onDisconnected(*room, {});
-  });
-  ASSERT_EQ(disconnecting.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
-  EXPECT_EQ(disconnected.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
-  resume.set_value();
-  ASSERT_EQ(disconnected.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-  disconnected.get();
+  ASSERT_NO_FATAL_FAILURE(expectDisconnectToWaitForRegistration(*room, *delegate, resume));
   ASSERT_EQ(finished.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
   ASSERT_FALSE(room_lifetime.expired());
   delegate->onConnectionStateChanged(*room, {livekit::ConnectionState::Connected});
@@ -215,15 +222,24 @@ TEST(RoomConnectionTest, EmptyConnectCallbackThrowsInvalidArgument)
 
 TEST(FakeRoomConnectionTest, RegistrationReopensOnlyBetweenStopAndRestart)
 {
-  FakeRoomConnection connection;
-  connection.state->stop_hook = [](FakeRoomConnection & room) {
-    EXPECT_FALSE(room.registerRpc("during-stop", [](const auto &) { return "late"; }));
+  const auto stop_and_restart = []() {
+    int stop_calls = 0;
+    FakeRoomConnection connection;
+    connection.state->stop_hook = [&stop_calls](FakeRoomConnection & room) {
+      ++stop_calls;
+      EXPECT_FALSE(room.registerRpc("during-stop", [](const auto &) { return "late"; }));
+    };
+    connection.start({}, {});
+    connection.stop();
+    EXPECT_EQ(stop_calls, 1);
+    EXPECT_TRUE(connection.registerRpc("before-restart", [](const auto &) { return "ok"; }));
+    connection.start({}, {});
+    EXPECT_FALSE(connection.registerRpc("after-restart", [](const auto &) { return "late"; }));
+    connection.stop();
+    EXPECT_EQ(stop_calls, 2);
+    EXPECT_TRUE(connection.registerRpc("after-stop", [](const auto &) { return "ok"; }));
   };
-  connection.start({}, {});
-  connection.stop();
-  EXPECT_TRUE(connection.registerRpc("before-restart", [](const auto &) { return "ok"; }));
-  connection.start({}, {});
-  EXPECT_FALSE(connection.registerRpc("after-restart", [](const auto &) { return "late"; }));
+  ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(3), stop_and_restart));
 }
 
 TEST(RoomConnectionTest, ConcurrentStopsWaitForTheConnectionTaskAndAllowRestart)
@@ -410,16 +426,7 @@ TEST(RoomConnectionRpcTest, ThrowingRegistrationWakesConcurrentDisconnectWithout
     connection->start({}, std::move(callbacks));
     ASSERT_EQ(registering.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
 
-    std::promise<void> disconnecting;
-    auto disconnected = std::async(std::launch::async, [&]() {
-      disconnecting.set_value();
-      delegate->onDisconnected(*room, {});
-    });
-    ASSERT_EQ(disconnecting.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
-    EXPECT_EQ(disconnected.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
-    resume.set_value();
-    ASSERT_EQ(disconnected.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-    disconnected.get();
+    ASSERT_NO_FATAL_FAILURE(expectDisconnectToWaitForRegistration(*room, *delegate, resume));
     ASSERT_EQ(finished.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
     connection->stop();
     EXPECT_EQ(registrations, 1);
