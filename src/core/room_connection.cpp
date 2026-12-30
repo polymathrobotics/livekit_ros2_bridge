@@ -754,11 +754,9 @@ private:
     }
 
     bool activated = false;
-    livekit::RoomInfoData room_info;
     try {
       const auto register_method = connect_room_(*room, *this, config);
       if (register_method) {
-        room_info = room->roomInfo();
         activated = activateRoom(room, register_method);
       }
     } catch (...) {
@@ -774,13 +772,21 @@ private:
       return;
     }
 
+    // Reports Connected now if the SDK's Connected already arrived; otherwise that event will.
+    reportBridgeState();
+
+    // The SDK may have assigned the room SID while registration was in progress.
+    livekit::RoomInfoData room_info;
+    try {
+      room_info = room->roomInfo();
+    } catch (...) {
+      LogEvent(kLogger, "room_info_failed").fieldException("error", std::current_exception()).warn();
+    }
     LogEvent(kLogger, "room_connected")
       .fieldOr("url", config.url)
       .fieldOr("room_sid", room_info.sid)
       .fieldOr("room_name", room_info.name)
       .info();
-    // Reports Connected now if the SDK's Connected already arrived; otherwise that event will.
-    reportBridgeState();
   }
 
   static RegisterRpcMethod connectSdkRoom(
@@ -943,7 +949,14 @@ private:
     }
 
     if (callback) {
-      callback(state);
+      try {
+        callback(state);
+      } catch (...) {
+        LogEvent(kLogger, "connection_state_notification_failed")
+          .fieldEnum("state", state)
+          .fieldException("error", std::current_exception())
+          .warn();
+      }
     }
   }
 

@@ -146,7 +146,12 @@ public:
   void start(LiveKitConfig config, RoomEventCallbacks callbacks) override
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!registration_open_) {
+      return;
+    }
+    registration_open_ = false;
     state->started = true;
+    state->stopped = false;
     state->access_token = std::move(config.access_token);
     state->callbacks = std::move(callbacks);
     state->connection_state = livekit::ConnectionState::Disconnected;
@@ -158,7 +163,7 @@ public:
   bool registerRpc(const std::string & method, livekit::LocalParticipant::RpcHandler handler) override
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (state->started && !state->stopped) {
+    if (!registration_open_) {
       return false;
     }
     state->registered_rpc_methods.push_back(method);
@@ -528,6 +533,7 @@ public:
         return;
       }
 
+      registration_open_ = false;
       state->stopped = true;
       state->event_log.push_back("stop");
       hook = state->stop_hook;
@@ -539,6 +545,7 @@ public:
 
     {
       std::lock_guard<std::mutex> lock(mutex_);
+      registration_open_ = true;
       state->callbacks = RoomEventCallbacks{};
       state->connection_state = livekit::ConnectionState::Disconnected;
     }
@@ -768,6 +775,7 @@ private:
   }
 
   mutable std::mutex mutex_;
+  bool registration_open_ = true;
   std::atomic<int> next_track_id_{1};
   std::map<const livekit::LocalDataTrack *, std::string> data_track_names_;
   std::map<const livekit::LocalVideoTrack *, std::string> video_track_names_;

@@ -28,6 +28,8 @@
 #include "livekit/room_delegate.h"
 #include "protocol/constants.hpp"
 #include "support/detached_task.hpp"
+#include "support/fake_room_connection.hpp"
+#include "support/scoped_log_capture.hpp"
 
 namespace livekit_ros2_bridge
 {
@@ -60,6 +62,29 @@ TEST(RoomConnectionRpcTest, ReportsConnectedOnlyAfterAllStartupMethodsAreRegiste
   EXPECT_FALSE(connection->registerRpc("late", [](const auto &) { return "late"; }));
   connection->stop();
   EXPECT_TRUE(connection->registerRpc("next", [](const auto &) { return "next"; }));
+}
+
+TEST(RoomConnectionTest, FailedStateNotificationDoesNotReportAConnectionFailure)
+{
+  test_support::ScopedLogCapture logs;
+  std::promise<void> finished;
+  const auto connection =
+    createRoomConnection([](livekit::Room & room, livekit::RoomDelegate & delegate, const LiveKitConfig &) {
+      delegate.onConnectionStateChanged(room, {livekit::ConnectionState::Connected});
+      return [](const std::string &, livekit::LocalParticipant::RpcHandler) {};
+    });
+  RoomEventCallbacks callbacks;
+  callbacks.on_state_changed = [&](livekit::ConnectionState state) {
+    EXPECT_EQ(state, livekit::ConnectionState::Connected);
+    finished.set_value_at_thread_exit();
+    throw std::runtime_error("diagnostics failed");
+  };
+  connection->start({}, std::move(callbacks));
+  ASSERT_EQ(finished.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  connection->stop();
+  EXPECT_EQ(logs.countLines({"event=room_connected"}), 1U);
+  EXPECT_EQ(logs.countLines({"event=connection_state_notification_failed", "diagnostics failed"}), 1U);
+  EXPECT_EQ(logs.countLines({"event=room_connect_failed"}), 0U);
 }
 
 TEST(RoomConnectionRpcTest, RoomEosDuringFirstRegistrationCancelsActivationBeforeAnyStateChange)
@@ -187,6 +212,19 @@ TEST(RoomConnectionTest, EmptyConnectCallbackThrowsInvalidArgument)
   EXPECT_THROW(createRoomConnection(ConnectRoom{}), std::invalid_argument);
 }
 
+TEST(FakeRoomConnectionTest, RegistrationReopensOnlyBetweenStopAndRestart)
+{
+  FakeRoomConnection connection;
+  connection.state->stop_hook = [](FakeRoomConnection & room) {
+    EXPECT_FALSE(room.registerRpc("during-stop", [](const auto &) { return "late"; }));
+  };
+  connection.start({}, {});
+  connection.stop();
+  EXPECT_TRUE(connection.registerRpc("before-restart", [](const auto &) { return "ok"; }));
+  connection.start({}, {});
+  EXPECT_FALSE(connection.registerRpc("after-restart", [](const auto &) { return "late"; }));
+}
+
 TEST(RoomConnectionTest, ConcurrentStopsWaitForTheConnectionTaskAndAllowRestart)
 {
   const auto connecting = std::make_shared<std::promise<void>>();
@@ -214,7 +252,10 @@ TEST(RoomConnectionTest, ConcurrentStopsWaitForTheConnectionTaskAndAllowRestart)
   ASSERT_TRUE(second.waitForStart(std::chrono::seconds(2)));
   EXPECT_FALSE(first.waitFor(std::chrono::milliseconds(50)));
   EXPECT_FALSE(second.waitFor(std::chrono::milliseconds(50)));
-  EXPECT_FALSE(connection->registerRpc("during-stop", [](const auto &) { return "during-stop"; }));
+  // A stop that joins under the room mutex would block this probe indefinitely.
+  ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(2), [connection]() {
+    EXPECT_FALSE(connection->registerRpc("during-stop", [](const auto &) { return "during-stop"; }));
+  }));
   release.set_value();
   ASSERT_TRUE(first.waitFor(std::chrono::seconds(2)));
   ASSERT_TRUE(second.waitFor(std::chrono::seconds(2)));
