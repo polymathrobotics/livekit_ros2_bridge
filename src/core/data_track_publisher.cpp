@@ -117,6 +117,8 @@ public:
 
     void push(const rclcpp::SerializedMessage & message)
     {
+      // Throttle by arrival time, even when copying the frame takes a significant part of the interval.
+      const auto received_at = std::chrono::steady_clock::now();
       const auto & cdr = message.get_rcl_serialized_message();
       std::shared_ptr<const std::vector<std::uint8_t>> cached;
       if (is_transient_local_) {
@@ -134,7 +136,7 @@ public:
 
         // A renewal received on time may still be resolving this topic. Keep its latest
         // transient sample, but do not forward or advance the throttle until renewed.
-        if (!canPushLocked()) {
+        if (!canPushLocked(received_at)) {
           return;
         }
       }
@@ -143,11 +145,11 @@ public:
       {
         // The lease or interval can change while copying a large message.
         std::lock_guard<std::mutex> lock(state_mutex_);
-        if (!canPushLocked()) {
+        if (!canPushLocked(received_at)) {
           return;
         }
         if (interval_ms_ != 0) {
-          last_push_at_ = std::chrono::steady_clock::now();
+          last_push_at_ = received_at;
         }
       }
 
@@ -186,11 +188,10 @@ public:
     }
 
   private:
-    bool canPushLocked() const
+    bool canPushLocked(std::chrono::steady_clock::time_point received_at) const
     {
-      return !lease_.expired() &&
-             (interval_ms_ == 0 || !last_push_at_ ||
-              std::chrono::steady_clock::now() - *last_push_at_ >= std::chrono::milliseconds(interval_ms_));
+      return !lease_.expired() && (interval_ms_ == 0 || !last_push_at_ ||
+                                   received_at - *last_push_at_ >= std::chrono::milliseconds(interval_ms_));
     }
 
     RoomConnection & room_connection_;
