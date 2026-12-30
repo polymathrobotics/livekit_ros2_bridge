@@ -135,23 +135,24 @@ public:
 
         // A renewal received on time may still be resolving this topic. Keep its latest
         // transient sample, but do not forward or advance the throttle until renewed.
-        if (lease_.expired()) {
+        if (!canPushLocked()) {
           return;
-        }
-        if (interval_ms_ != 0) {
-          const auto now = std::chrono::steady_clock::now();
-          if (!last_push_at_) {
-            last_push_at_ = now;
-          } else if (now - *last_push_at_ < std::chrono::milliseconds(interval_ms_)) {
-            return;
-          } else {
-            last_push_at_ = now;
-          }
         }
       }
 
-      const auto result = room_connection_.tryPushDataTrack(
-        track_, livekit::DataTrackFrame{std::vector<std::uint8_t>(cdr.buffer, cdr.buffer + message.size())});
+      const livekit::DataTrackFrame frame{std::vector<std::uint8_t>(cdr.buffer, cdr.buffer + message.size())};
+      {
+        // The lease or interval can change while copying a large message.
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (!canPushLocked()) {
+          return;
+        }
+        if (interval_ms_ != 0) {
+          last_push_at_ = std::chrono::steady_clock::now();
+        }
+      }
+
+      const auto result = room_connection_.tryPushDataTrack(track_, frame);
       if (result) {
         return;
       }
@@ -186,6 +187,13 @@ public:
     }
 
   private:
+    bool canPushLocked() const
+    {
+      return !lease_.expired() &&
+             (interval_ms_ == 0 || !last_push_at_ ||
+              std::chrono::steady_clock::now() - *last_push_at_ >= std::chrono::milliseconds(interval_ms_));
+    }
+
     RoomConnection & room_connection_;
     ForwardingLease lease_;
     std::string ros_topic_;

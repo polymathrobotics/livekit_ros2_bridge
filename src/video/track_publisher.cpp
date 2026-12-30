@@ -340,9 +340,6 @@ bool TrackPublisher::captureEncodedLocked(EncodedVideoFrame encoded, bool discon
 
   if (encoded_source_ == nullptr) {
     publishEncodedSourceLocked(encoded.codec, frame.width, frame.height);
-    if (lease_.expired()) {
-      return false;
-    }
   }
   if (encoded.lacks_parameter_sets && !parameter_sets_warning_logged_) {
     parameter_sets_warning_logged_ = true;
@@ -351,6 +348,11 @@ bool TrackPublisher::captureEncodedLocked(EncodedVideoFrame encoded, bool discon
       .field("codec", passthroughCodecName(encoded.codec))
       .fieldQuoted("hint", missingParameterSetsHint(encoded.codec))
       .warn();
+  }
+  // Publishing the track or logging a warning can block past the deadline.
+  if (lease_.expired()) {
+    awaitKeyFrameLocked();
+    return false;
   }
   if (!sendEncodedFrameLocked(frame)) {
     return false;

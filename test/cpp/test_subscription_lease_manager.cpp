@@ -1568,6 +1568,8 @@ TEST(SubscriptionLeaseManagerTest, PruneRetiresOldPublicationBeforeNewLeaseCompl
   const auto forwarded = [&]() { return leases.state.pushed_data_track_frames.size() > frame_count; };
   std::this_thread::sleep_until(expiry);
   EXPECT_FALSE(publishUntil(leases.executor, publisher, makeBatteryState(), forwarded, std::chrono::milliseconds(80)));
+  EXPECT_EQ(leases.manager.dispatchEchoOnce(SubscriptionTargetKind::Topic, topic, "alice"), EchoOnceResult::None);
+  EXPECT_TRUE(leases.state.sent_byte_streams.empty());
   auto bob = leases.manager.acceptHeartbeat("bob", payload);
   ASSERT_TRUE(bob);
   EXPECT_FALSE(publishUntil(leases.executor, publisher, makeBatteryState(), forwarded, std::chrono::milliseconds(80)));
@@ -1807,14 +1809,14 @@ TEST(SubscriptionLeaseManagerTest, VideoLeaseExpiryBeforeFirstFrameAllowsLaterRe
   executor.add_node(node);
   ASSERT_TRUE(waitForTopic<sensor_msgs::msg::Image>(executor, node, topic));
 
-  auto registry = makeLeaseManager(*node, session, nullptr, nullptr, kShortHeartbeatLeaseDuration);
+  // A zero-duration lease expires only at explicit prune, independent of discovery time.
+  auto registry = makeLeaseManager(*node, session, nullptr, nullptr, std::chrono::seconds(0));
   const auto first =
     sendHeartbeatAndExtractStatus(registry, *session.state, "alice", makeHeartbeat({makeTopicDemand(topic, 0)}));
   const std::string track_name = first["delivery"]["track_name"].get<std::string>();
 
   ASSERT_TRUE(spinUntil(executor, [&publisher]() { return publisher->get_subscription_count() == 1U; }));
 
-  std::this_thread::sleep_for(kShortHeartbeatLeaseDuration + kLeaseWaitBuffer);
   registry.pruneExpiredLeases();
 
   EXPECT_TRUE(session.state->unpublished_video_track_names.empty());
@@ -1985,7 +1987,8 @@ TEST(SubscriptionLeaseManagerTest, PruneExpiredLeasesUnpublishesPublishedVideoTr
   executor.add_node(node);
   ASSERT_TRUE(waitForTopic<sensor_msgs::msg::Image>(executor, node, topic));
 
-  auto registry = makeLeaseManager(*node, session, nullptr, nullptr, kShortHeartbeatLeaseDuration);
+  // Let the pipeline start before expiring the lease at explicit prune.
+  auto registry = makeLeaseManager(*node, session, nullptr, nullptr, std::chrono::seconds(0));
   const auto status =
     sendHeartbeatAndExtractStatus(registry, *session.state, "alice", makeHeartbeat({makeTopicDemand(topic, 0)}));
   const std::string track_name = status["delivery"]["track_name"].get<std::string>();
@@ -1994,7 +1997,6 @@ TEST(SubscriptionLeaseManagerTest, PruneExpiredLeasesUnpublishesPublishedVideoTr
     executor, publisher, makeRgbImage(), [&]() { return session.state->publishedVideoTrackCount() == 1U; }));
   EXPECT_EQ(session.state->published_video_track_names, std::vector<std::string>{track_name});
 
-  std::this_thread::sleep_for(kShortHeartbeatLeaseDuration + kLeaseWaitBuffer);
   registry.pruneExpiredLeases();
 
   EXPECT_EQ(session.state->unpublished_video_track_names, std::vector<std::string>{track_name});

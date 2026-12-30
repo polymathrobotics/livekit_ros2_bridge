@@ -561,9 +561,10 @@ EchoOnceResult SubscriptionLeaseManager::echoCachedMessage(
       return EchoOnceResult::None;
     }
     snapshot = (*data_publisher_ptr)->cachedMessage();
-  }
-  if (!snapshot.has_value()) {
-    return EchoOnceResult::None;
+    // The lease can expire while we wait for the publisher's cache lock.
+    if (!snapshot.has_value() || it->second.forwarding.expired()) {
+      return EchoOnceResult::None;
+    }
   }
 
   try {

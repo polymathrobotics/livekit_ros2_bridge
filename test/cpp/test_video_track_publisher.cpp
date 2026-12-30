@@ -28,9 +28,11 @@
 #include "gtest/gtest.h"
 #include "livekit/encoded_video_source.h"
 #include "livekit/video_frame.h"
+#include "rcutils/logging.h"
 #include "support/fake_room_connection.hpp"
 #include "support/ros_test_support.hpp"
 #include "support/scoped_log_capture.hpp"
+#include "utils/scope_exit.hpp"
 #include "video/gstreamer_pipeline.hpp"
 #include "video/track_publisher.hpp"
 
@@ -384,6 +386,33 @@ TEST(TrackPublisherTest, PassthroughWaitsForAFreshKeyFrameAfterLeaseRenewal)
   EXPECT_TRUE(publisher.captureEncoded(makeEncodedFrame(true, 64, 48), request_key_frame));
   EXPECT_TRUE(publisher.captureEncoded(makeEncodedFrame(false, 64, 48), request_key_frame));
   EXPECT_EQ(connection.state->publishedVideoTrackCount(), 1U);
+}
+
+TEST(TrackPublisherTest, PassthroughDropsAKeyFrameWhenTheLeaseExpiresDuringAWarning)
+{
+  FakeRoomConnection connection;
+  // Only a warning on the capture thread should expire this lease.
+  thread_local ForwardingLease lease;
+  TrackPublisher publisher(
+    connection, makePassthroughSpec("stream:expiry", "lkros.video.expiry"), nullptr, nullptr, lease);
+  const auto request_key_frame = []() {};
+  ASSERT_TRUE(publisher.captureEncoded(makeEncodedFrame(true, 64, 48), request_key_frame));
+  {
+    const auto previous = rcutils_logging_get_output_handler();
+    const ScopeExit restore([previous]() { rcutils_logging_set_output_handler(previous); });
+    rcutils_logging_set_output_handler([](auto, int severity, auto, auto, auto, auto) {
+      if (severity == RCUTILS_LOG_SEVERITY_WARN) {
+        lease.setExpiry(ForwardingLease::Clock::now());
+      }
+    });
+    EXPECT_FALSE(
+      publisher.captureEncoded(makeKeyFrameWithoutParameterSets(livekit::VideoCodec::H264), request_key_frame));
+  }
+
+  EXPECT_TRUE(lease.expired());
+  lease.setExpiry(ForwardingLease::Clock::time_point::max());
+  EXPECT_FALSE(publisher.captureEncoded(makeEncodedFrame(false, 64, 48), request_key_frame));
+  EXPECT_TRUE(publisher.captureEncoded(makeEncodedFrame(true, 64, 48), request_key_frame));
 }
 
 TEST(TrackPublisherTest, PassthroughPublishesWithTheCodecOfTheFirstKeyFrame)
