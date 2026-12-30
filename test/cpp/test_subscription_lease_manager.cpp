@@ -2303,7 +2303,7 @@ TEST(SubscriptionLeaseManagerTest, HealthyAudioFlowLeavesDegradedReasonAbsent)
 
   const auto first = sendHeartbeatAndExtractStatus(
     registry, *session.state, "alice", makeHeartbeat({makeOtherAudioDemand("/sources/cab_mic")}));
-  ASSERT_TRUE(waitUntil([&session]() { return !session.state->published_audio_track_names.empty(); }));
+  ASSERT_TRUE(waitUntil([&session]() { return !session.publishedAudioTrackNames().empty(); }));
 
   // Audio status never carries degraded_reason.
   const auto second = sendHeartbeatAndExtractStatus(
@@ -2329,7 +2329,7 @@ TEST(SubscriptionLeaseManagerTest, EquivalentOtherAudioRequestsShareCanonicalSub
   const auto first = sendHeartbeatAndExtractStatus(
     registry, *session.state, "alice", makeHeartbeat({makeOtherAudioDemand(canonical_source)}));
   const std::string track_name = first["delivery"]["track_name"].get<std::string>();
-  ASSERT_TRUE(waitUntil([&session]() { return !session.state->published_audio_track_names.empty(); }));
+  ASSERT_TRUE(waitUntil([&session]() { return !session.publishedAudioTrackNames().empty(); }));
 
   const auto second = sendHeartbeatAndExtractStatus(
     registry, *session.state, "bob", makeHeartbeat({makeOtherAudioDemand(variant_source)}));
@@ -2339,7 +2339,7 @@ TEST(SubscriptionLeaseManagerTest, EquivalentOtherAudioRequestsShareCanonicalSub
   EXPECT_EQ(first["delivery"]["kind"], "audio");
   EXPECT_EQ(second["delivery"]["track_name"], track_name);
 
-  EXPECT_EQ(session.state->published_audio_track_names, (std::vector<std::string>{track_name}));
+  EXPECT_EQ(session.publishedAudioTrackNames(), (std::vector<std::string>{track_name}));
 }
 
 TEST_F(SubscriptionLeaseManagerHeartbeatTest, ActiveSubscriptionPublishesSubscriptionStatusEnvelope)
