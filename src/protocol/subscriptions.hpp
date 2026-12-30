@@ -92,7 +92,7 @@ enum class SubscriptionErrorReason
 };
 
 // Error statuses echo the request's `kind` and `name` back to the client. Recognized
-// kinds carry their enum and resolved name, serialized through the standard wire
+// kinds carry their enum and requested name, serialized through the standard wire
 // mapping; `UnsupportedKind` carries the client's raw kind string verbatim and echoes
 // the name only when the client sent one.
 struct SubscriptionErrorStatus
