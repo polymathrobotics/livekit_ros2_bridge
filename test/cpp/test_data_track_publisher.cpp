@@ -18,6 +18,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -470,12 +471,12 @@ TEST(DataTrackPublisherTest, ExpiredLeaseUpdatesTransientCacheWithoutThrottlingR
   track_publisher->publish();
   const auto message = makeBatteryState();
 
-  ASSERT_TRUE(
-    publishUntil(executor, publisher, message, [&]() { return track_publisher->cachedMessage().has_value(); }));
+  std::optional<CachedMessage> snapshot;
+  ASSERT_TRUE(publishUntil(executor, publisher, message, [&]() {
+    snapshot = track_publisher->cachedMessage();
+    return snapshot.has_value();
+  }));
   EXPECT_TRUE(room_connection.state->pushed_data_track_frames.empty());
-
-  const auto snapshot = track_publisher->cachedMessage();
-  ASSERT_TRUE(snapshot.has_value());
   EXPECT_EQ(snapshot->name, topic);
   ASSERT_NE(snapshot->cdr, nullptr);
   EXPECT_FALSE(snapshot->cdr->empty());

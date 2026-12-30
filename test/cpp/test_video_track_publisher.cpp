@@ -185,6 +185,8 @@ TEST(TrackPublisherTest, ExpiryStopsRawFramesDuringPublishAndResizeUntilRenewal)
   // A resize may block unpublishing the old track. Check again before publishing its replacement.
   connection.state->unpublish_video_track_hook = expire;
   publisher.capture(makeFrame(4, 4), 4000);
+  EXPECT_EQ(connection.state->unpublished_video_track_names, std::vector<std::string>{"lkros.video.expiry"});
+  EXPECT_TRUE(lease.expired());
   EXPECT_EQ(connection.state->publishedVideoTrackCount(), 1U);
 }
 
