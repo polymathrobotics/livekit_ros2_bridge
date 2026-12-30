@@ -165,6 +165,7 @@ public:
     config_ = std::move(config);
     callbacks_ = std::move(callbacks);
     cancel_connect_ = false;
+    readiness_logged_ = false;
     state_ = livekit::ConnectionState::Disconnected;
     try {
       connect_task_ = std::thread([this]() { run(); });
@@ -774,16 +775,19 @@ private:
 
     // Reports Connected now if the SDK's Connected already arrived; otherwise that event will.
     reportBridgeState();
+  }
 
+  static void logRoomConnected(const livekit::Room & room, const std::string & url)
+  {
     // The SDK may have assigned the room SID while registration was in progress.
     livekit::RoomInfoData room_info;
     try {
-      room_info = room->roomInfo();
+      room_info = room.roomInfo();
     } catch (...) {
       LogEvent(kLogger, "room_info_failed").fieldException("error", std::current_exception()).warn();
     }
     LogEvent(kLogger, "room_connected")
-      .fieldOr("url", config.url)
+      .fieldOr("url", url)
       .fieldOr("room_sid", room_info.sid)
       .fieldOr("room_name", room_info.name)
       .info();
@@ -938,16 +942,30 @@ private:
     const std::lock_guard<std::mutex> report_lock(state_report_mutex_);
     std::function<void(livekit::ConnectionState)> callback;
     livekit::ConnectionState state = livekit::ConnectionState::Disconnected;
+    std::shared_ptr<livekit::Room> first_connection;
+    std::string url;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       state = bridgeConnectionState(sdk_state_, room_ != nullptr);
       if (state_ == state) {
         return;
       }
+      if (state == livekit::ConnectionState::Connected && !readiness_logged_) {
+        if (cancel_connect_) {
+          return;
+        }
+        first_connection = room_;
+        url = config_.url;
+        readiness_logged_ = true;
+      }
       state_ = state;
       callback = callbacks_.on_state_changed;
     }
 
+    // Readiness belongs to the first Connected transition, before diagnostics can block.
+    if (first_connection) {
+      logRoomConnected(*first_connection, url);
+    }
     if (callback) {
       try {
         callback(state);
@@ -1211,6 +1229,7 @@ private:
   std::condition_variable stopped_;
   bool stopping_ = false;
   bool cancel_connect_ = false;
+  bool readiness_logged_ = false;
   bool sdk_initialized_ = false;
   std::uint64_t room_generation_ = 0;
   // The SDK's state for event_room_; gates remote-track events.

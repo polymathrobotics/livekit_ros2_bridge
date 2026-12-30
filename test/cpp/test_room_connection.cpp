@@ -29,6 +29,7 @@
 #include "protocol/constants.hpp"
 #include "support/detached_task.hpp"
 #include "support/fake_room_connection.hpp"
+#include "support/ros_test_support.hpp"
 #include "support/scoped_log_capture.hpp"
 
 namespace livekit_ros2_bridge
@@ -227,23 +228,28 @@ TEST(FakeRoomConnectionTest, RegistrationReopensOnlyBetweenStopAndRestart)
 
 TEST(RoomConnectionTest, ConcurrentStopsWaitForTheConnectionTaskAndAllowRestart)
 {
-  const auto connecting = std::make_shared<std::promise<void>>();
-  const auto restarted = std::make_shared<std::promise<void>>();
+  test_support::ScopedLogCapture logs;
+  const auto entered = std::make_shared<std::promise<void>>();
+  const auto registrations = std::make_shared<int>(0);
   std::promise<void> release;
   const auto resume = release.get_future().share();
-  const std::shared_ptr<RoomConnection> connection = createRoomConnection(
-    [connecting, restarted, resume](
-      livekit::Room &, livekit::RoomDelegate &, const LiveKitConfig & config) -> RegisterRpcMethod {
-      if (config.url == "initial") {
-        connecting->set_value();
-        EXPECT_EQ(resume.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-      } else {
-        restarted->set_value();
-      }
-      return {};
+  const auto install = [entered, registrations, resume](const std::string &, livekit::LocalParticipant::RpcHandler) {
+    if (++*registrations == 1) {
+      entered->set_value();
+      EXPECT_EQ(resume.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    }
+  };
+  const std::shared_ptr<RoomConnection> connection =
+    createRoomConnection([install](livekit::Room & room, livekit::RoomDelegate & delegate, const LiveKitConfig &) {
+      delegate.onConnectionStateChanged(room, {livekit::ConnectionState::Connected});
+      return install;
     });
-  connection->start({"initial", ""}, {});
-  ASSERT_EQ(connecting->get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  ASSERT_TRUE(connection->registerRpc("first", [](const auto &) { return "first"; }));
+  ASSERT_TRUE(connection->registerRpc("second", [](const auto &) { return "second"; }));
+  RoomEventCallbacks callbacks;
+  callbacks.on_state_changed = [](livekit::ConnectionState) { ADD_FAILURE() << "Stopped room was activated"; };
+  connection->start({}, std::move(callbacks));
+  ASSERT_EQ(entered->get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
 
   const auto stop = [connection]() { connection->stop(); };
   test_support::DetachedTask first(stop);
@@ -261,10 +267,19 @@ TEST(RoomConnectionTest, ConcurrentStopsWaitForTheConnectionTaskAndAllowRestart)
   ASSERT_TRUE(second.waitFor(std::chrono::seconds(2)));
   first.get();
   second.get();
+  EXPECT_EQ(*registrations, 1);
+  EXPECT_EQ(logs.countLines({"event=room_connected"}), 0U);
 
-  connection->start({"restart", ""}, {});
+  const auto restarted = std::make_shared<std::promise<void>>();
+  RoomEventCallbacks restart_callbacks;
+  restart_callbacks.on_state_changed = [restarted](livekit::ConnectionState state) {
+    EXPECT_EQ(state, livekit::ConnectionState::Connected);
+    restarted->set_value();
+  };
+  connection->start({}, std::move(restart_callbacks));
   EXPECT_EQ(restarted->get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
-  EXPECT_TRUE(test_support::finishesWithin(std::chrono::seconds(2), stop));
+  ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(2), stop));
+  EXPECT_EQ(*registrations, 3);
 }
 
 TEST(RoomConnectionRpcTest, FailedHandlerCopyLeavesTheBridgeDisconnected)
@@ -437,8 +452,33 @@ TEST(RoomConnectionTest, ThrowingConnectCallbackLeavesTheBridgeDisconnectedAndRe
   EXPECT_TRUE(lifetime.expired());
 }
 
+TEST(RoomConnectionTest, ReadinessWaitsForSdkConnectedAndDoesNotRepeatOnReconnect)
+{
+  test_support::ScopedLogCapture logs;
+  std::promise<std::pair<livekit::Room *, livekit::RoomDelegate *>> handles;
+  std::promise<void> activated;
+  const auto connection =
+    createRoomConnection([&](livekit::Room & sdk_room, livekit::RoomDelegate & listener, const LiveKitConfig &) {
+      handles.set_value({&sdk_room, &listener});
+      activated.set_value_at_thread_exit();
+      return [](const std::string &, livekit::LocalParticipant::RpcHandler) {};
+    });
+  connection->start({}, {});
+  // The connection task finishes registration before the SDK reports Connected.
+  ASSERT_EQ(activated.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  const auto [room, delegate] = handles.get_future().get();
+  EXPECT_EQ(logs.countLines({"event=room_connected"}), 0U);
+  delegate->onConnectionStateChanged(*room, {livekit::ConnectionState::Connected});
+  EXPECT_EQ(logs.countLines({"event=room_connected"}), 1U);
+  delegate->onReconnecting(*room, {});
+  delegate->onReconnected(*room, {});
+  connection->stop();
+  EXPECT_EQ(logs.countLines({"event=room_connected"}), 1U);
+}
+
 TEST(RoomConnectionTest, TerminalRoomEosAfterActivationBlocksLateConnectedEvents)
 {
+  test_support::ScopedLogCapture logs;
   std::promise<void> connected;
   livekit::Room * room = nullptr;
   livekit::RoomDelegate * delegate = nullptr;
@@ -455,7 +495,10 @@ TEST(RoomConnectionTest, TerminalRoomEosAfterActivationBlocksLateConnectedEvents
   callbacks.on_state_changed = [&](livekit::ConnectionState state) {
     states.push_back(state);
     if (state == livekit::ConnectionState::Connected) {
+      EXPECT_EQ(logs.countLines({"event=room_connected"}), 1U);
       connected.set_value();
+      // Hold the diagnostics callback open until the SDK reports the terminal event.
+      EXPECT_TRUE(test_support::waitUntil([&]() { return logs.countLines({"event=room_eos"}) == 1U; }));
     }
   };
   callbacks.on_remote_tracks_ready = [&]() { ++ready_count; };
@@ -472,6 +515,7 @@ TEST(RoomConnectionTest, TerminalRoomEosAfterActivationBlocksLateConnectedEvents
     (std::vector<livekit::ConnectionState>{
       livekit::ConnectionState::Connected, livekit::ConnectionState::Disconnected}));
   EXPECT_EQ(ready_count, 1);
+  EXPECT_EQ(logs.countLines({"event=room_connected"}), 1U);
 }
 
 // The detached-thread body of sendByteStream (construct/write/close against the LiveKit SDK) needs a
