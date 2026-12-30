@@ -721,34 +721,31 @@ private:
       return;
     }
 
-    bool should_connect = true;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       sdk_initialized_ = true;
-      should_connect = !cancel_connect_;
-    }
-    if (should_connect) {
-      try {
-        connect();
-      } catch (...) {
-        LogEvent(kLogger, "room_connect_failed")
-          .field("reason", "exception")
-          .fieldException("error", std::current_exception())
-          .error();
+      if (cancel_connect_) {
+        return;
       }
+    }
+    try {
+      connect();
+    } catch (...) {
+      LogEvent(kLogger, "room_connect_failed")
+        .field("reason", "exception")
+        .fieldException("error", std::current_exception())
+        .error();
     }
   }
 
   void connect()
   {
     auto room = std::make_shared<livekit::Room>();
-    LiveKitConfig config;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (cancel_connect_) {
         return;
       }
-      config = config_;
       // SDK events may arrive before registration finishes.
       event_room_ = room.get();
       sdk_state_ = livekit::ConnectionState::Disconnected;
@@ -756,15 +753,15 @@ private:
 
     bool activated = false;
     try {
-      const auto register_method = connect_room_(*room, *this, config);
+      const auto register_method = connect_room_(*room, *this, config_);
       if (register_method) {
         activated = activateRoom(room, register_method);
       }
     } catch (...) {
       LogEvent(kLogger, "room_connect_failed")
         .field("reason", "exception")
-        .fieldOr("url", config.url)
-        .field("token_present", !config.access_token.empty())
+        .fieldOr("url", config_.url)
+        .field("token_present", !config_.access_token.empty())
         .fieldException("error", std::current_exception())
         .error();
     }
@@ -1213,6 +1210,7 @@ private:
   // Set only after all startup RPCs have registered successfully.
   std::shared_ptr<livekit::Room> room_;
   std::shared_ptr<livekit::Room> detached_room_;
+  // start() sets this before launching the connection task and cannot replace it until stop() joins it.
   LiveKitConfig config_;
   RoomEventCallbacks callbacks_;
 

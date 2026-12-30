@@ -107,6 +107,7 @@ public:
   virtual void start(LiveKitConfig config, RoomEventCallbacks callbacks) = 0;
 
   // Stops the active room and waits for the connection task to exit.
+  // Call only from outside connection callbacks.
   virtual void stop() = 0;
 
   // Saves a handler before start(). Returns false from start() until stop() returns.
