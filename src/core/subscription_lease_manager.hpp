@@ -134,6 +134,7 @@ private:
     std::string name;
     std::string interface_type;
     Runtime runtime;
+    std::uint64_t lease_epoch = 0;
   };
 
   struct Target
@@ -142,6 +143,21 @@ private:
     std::map<std::string, Lease> leases;
     std::unique_ptr<Subscription> subscription;
     bool busy = false;  // A worker owns this key for creation, retry, or teardown outside the lock.
+
+    // Increments whenever a lease is admitted after a gap so installed or in-flight publications
+    // from an older epoch are not reused.
+    std::uint64_t lease_epoch = 0;
+
+    bool hasLiveSubscription() const
+    {
+      return subscription && subscription->lease_epoch == lease_epoch;
+    }
+
+    bool needsRetirement() const
+    {
+      // A heartbeat admitted after a gap may never reach a worker to retire the old publication.
+      return !busy && (leases.empty() || (subscription && subscription->lease_epoch != lease_epoch));
+    }
 
     void applyInterval() const;
   };
@@ -183,7 +199,7 @@ private:
   EventThrottle echo_once_send_failed_throttle_{kLogThrottle};
   EventThrottle status_publish_failed_throttle_{kLogThrottle};
 
-  Clock::time_point expiryCutoff() const;
+  Clock::time_point expiryCutoff(Clock::time_point now = Clock::now()) const;
   std::optional<SubscriptionHeartbeat> parseHeartbeat(
     const std::string & requester_identity, const std::vector<std::uint8_t> & payload);
   std::optional<std::string> resolveIdentity(
