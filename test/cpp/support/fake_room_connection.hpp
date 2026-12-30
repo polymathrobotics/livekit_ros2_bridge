@@ -107,6 +107,7 @@ struct FakeRoomConnectionState
   std::function<livekit::Result<void, livekit::LocalDataTrackTryPushError>(
     const std::string & name, const livekit::DataTrackFrame & frame)>
     try_push_data_track_handler;
+  std::function<void(const std::string & name)> unpublish_data_track_hook;
   std::function<void(const std::string & name)> publish_video_track_hook;
   std::function<void(const std::string & name)> unpublish_video_track_hook;
   std::function<void(const std::string & name)> publish_audio_track_hook;
@@ -257,15 +258,24 @@ public:
   void unpublishDataTrack(const std::shared_ptr<livekit::LocalDataTrack> & track) override
   {
     const std::string name = lookupDataTrackName(track);
-    std::lock_guard<std::mutex> lock(mutex_);
-    state->unpublish_attempted_data_track_names.push_back(name);
-    const bool unpublish_rejected =
-      std::find(
-        state->unpublish_rejected_data_track_names.begin(), state->unpublish_rejected_data_track_names.end(), name) !=
-      state->unpublish_rejected_data_track_names.end();
+    std::function<void(const std::string & name)> hook;
+    bool unpublish_rejected = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      state->unpublish_attempted_data_track_names.push_back(name);
+      hook = state->unpublish_data_track_hook;
+      unpublish_rejected =
+        std::find(
+          state->unpublish_rejected_data_track_names.begin(), state->unpublish_rejected_data_track_names.end(), name) !=
+        state->unpublish_rejected_data_track_names.end();
+    }
+    if (hook) {
+      hook(name);
+    }
     if (unpublish_rejected) {
       throw std::runtime_error("simulated unpublish failure");
     }
+    std::lock_guard<std::mutex> lock(mutex_);
     state->event_log.push_back("unpublish_data_track");
     state->unpublished_data_track_names.push_back(name);
     data_track_names_.erase(track.get());
