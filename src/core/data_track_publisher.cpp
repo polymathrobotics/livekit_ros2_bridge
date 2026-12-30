@@ -14,7 +14,6 @@
 
 #include "core/data_track_publisher.hpp"
 
-#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -96,7 +95,7 @@ public:
 
     void setTransientLocal(bool transient_local)
     {
-      is_transient_local_.store(transient_local, std::memory_order_release);
+      is_transient_local_ = transient_local;
     }
 
     void setIntervalMs(int interval_ms)
@@ -107,7 +106,7 @@ public:
 
     bool isTransientLocal() const
     {
-      return is_transient_local_.load(std::memory_order_acquire);
+      return is_transient_local_;
     }
 
     std::shared_ptr<const std::vector<std::uint8_t>> cachedCdr() const
@@ -120,7 +119,7 @@ public:
     {
       const auto & cdr = message.get_rcl_serialized_message();
       std::shared_ptr<const std::vector<std::uint8_t>> cached;
-      if (is_transient_local_.load(std::memory_order_acquire)) {
+      if (is_transient_local_) {
         // Build the buffer once outside state_mutex_ and share it immutably; echo-once reads and
         // the byte-stream send then alias this buffer instead of deep-copying the CDR.
         cached = std::make_shared<const std::vector<std::uint8_t>>(cdr.buffer, cdr.buffer + message.size());
@@ -202,7 +201,8 @@ public:
 
     // Per publication, so a failing topic is counted on its own.
     EventThrottle push_failed_throttle_{kLogThrottle};
-    std::atomic<bool> is_transient_local_{false};
+    // Set once before registering the ROS callback or exposing the publication.
+    bool is_transient_local_ = false;
 
     mutable std::mutex state_mutex_;
     int interval_ms_ = 0;
