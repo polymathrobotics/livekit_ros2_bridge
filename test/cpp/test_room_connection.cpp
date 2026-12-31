@@ -12,11 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include <array>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -32,7 +35,6 @@
 #include "support/fake_room_connection.hpp"
 #include "support/ros_test_support.hpp"
 #include "support/scoped_log_capture.hpp"
-#include "utils/try_start_task.hpp"
 
 namespace livekit_ros2_bridge
 {
@@ -527,70 +529,9 @@ TEST(RoomConnectionTest, TerminalRoomEosAfterActivationBlocksLateConnectedEvents
   EXPECT_EQ(logs.countLines({"event=room_connected"}), 1U);
 }
 
-TEST(InFlightTaskTest, ReleasesCapturedPayloadBeforeSlotReuse)
-{
-  std::array<std::future<void>, 1> tasks;
-  auto payload = std::make_shared<int>(42);
-  const std::weak_ptr<int> retained = payload;
-  ASSERT_TRUE(tryStartTask(tasks, [payload = std::move(payload)]() { EXPECT_EQ(*payload, 42); }));
-  ASSERT_EQ(tasks.front().wait_for(std::chrono::seconds(2)), std::future_status::ready);
-  EXPECT_TRUE(retained.expired());
-}
-
-TEST(InFlightTaskTest, RejectsExcessWorkAndReusesACompletedSlot)
-{
-  std::array<std::future<void>, 1> tasks;
-  std::promise<void> release;
-  ASSERT_TRUE(tryStartTask(tasks, [resume = release.get_future()]() {
-    EXPECT_EQ(resume.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-  }));
-  EXPECT_FALSE(tryStartTask(tasks, []() { ADD_FAILURE() << "Excess work was queued"; }));
-
-  release.set_value();
-  ASSERT_EQ(tasks.front().wait_for(std::chrono::seconds(2)), std::future_status::ready);
-  std::promise<void> sent;
-  ASSERT_TRUE(tryStartTask(tasks, [&]() { sent.set_value(); }));
-  tasks = {};
-  EXPECT_EQ(sent.get_future().wait_for(std::chrono::seconds(0)), std::future_status::ready);
-}
-
-TEST(InFlightTaskTest, ClearsReadySlotEvenIfReplacementThrows)
-{
-  struct ThrowingTask
-  {
-    ThrowingTask() = default;
-
-    ThrowingTask(ThrowingTask &&)
-    {
-      throw std::runtime_error("task move failed");
-    }
-
-    ThrowingTask(const ThrowingTask &)
-    {
-      throw std::runtime_error("task copy failed");
-    }
-
-    void operator()() const
-    {}
-  };
-
-  std::array<std::future<void>, 1> tasks;
-  ASSERT_TRUE(tryStartTask(tasks, []() {}));
-  ASSERT_EQ(tasks.front().wait_for(std::chrono::seconds(2)), std::future_status::ready);
-  EXPECT_THROW(tryStartTask(tasks, ThrowingTask{}), std::runtime_error);
-  EXPECT_FALSE(tasks.front().valid());
-
-  std::promise<void> ran;
-  ASSERT_TRUE(tryStartTask(tasks, [&]() { ran.set_value(); }));
-  tasks = {};
-  EXPECT_EQ(ran.get_future().wait_for(std::chrono::seconds(0)), std::future_status::ready);
-}
-
-// The asynchronous body of sendByteStream (construct/write/close against the LiveKit SDK) needs a
-// live room and is exercised by integration, like the rest of SdkRoomConnection. These tests cover
-// the synchronous guards that run before any thread is spawned, on a connection that was never
-// started: payload validation and the local-participant precondition. The latter is the exact
-// synchronous throw SubscriptionLeaseManager::dispatchEchoOnce catches to report "none".
+// The real SDK ByteStreamWriter body (construct/write/close) needs a live room and is exercised by
+// integration tests. These tests cover synchronous preconditions and SdkRoomConnection's bounded
+// admission and shutdown behavior via the injectable SendByteStream seam.
 
 std::shared_ptr<const std::vector<std::uint8_t>> makeCdr()
 {
@@ -613,6 +554,217 @@ TEST(RoomConnectionSendByteStreamTest, UnavailableLocalParticipantThrowsRuntimeE
   EXPECT_THROW(
     connection->sendByteStream(protocol::kEchoOnceTopic, "/map", protocol::kCdrContentType, makeCdr(), "participant-1"),
     std::runtime_error);
+}
+
+TEST(RoomConnectionSendByteStreamTest, CapsConcurrentSendsAtSixteenAndRecoversWhenSlotFrees)
+{
+  constexpr std::size_t kCap = 16;
+
+  const auto run_test = []() {
+    struct SendState
+    {
+      std::mutex mutex;
+      std::condition_variable cv;
+      std::size_t started = 0;
+      std::size_t finished = 0;
+      std::size_t allowed_to_finish = 0;
+    };
+
+    const auto state = std::make_shared<SendState>();
+    const auto connected = std::make_shared<std::promise<void>>();
+    auto connected_future = connected->get_future();
+
+    const std::shared_ptr<RoomConnection> connection = createRoomConnection(
+      [](livekit::Room & sdk_room, livekit::RoomDelegate & listener, const LiveKitConfig &) {
+        listener.onConnectionStateChanged(sdk_room, {livekit::ConnectionState::Connected});
+        return [](const std::string &, livekit::LocalParticipant::RpcHandler) {};
+      },
+      [state](
+        const std::shared_ptr<livekit::Room> &,
+        const std::string &,
+        const std::string &,
+        const std::string &,
+        std::shared_ptr<const std::vector<std::uint8_t>>,
+        const std::string &) {
+        std::unique_lock<std::mutex> lock(state->mutex);
+        ++state->started;
+        state->cv.notify_all();
+        state->cv.wait(lock, [state]() { return state->finished < state->allowed_to_finish; });
+        ++state->finished;
+        state->cv.notify_all();
+      });
+
+    RoomEventCallbacks callbacks;
+    callbacks.on_state_changed = [connected](livekit::ConnectionState state_value) {
+      if (state_value == livekit::ConnectionState::Connected) {
+        connected->set_value();
+      }
+    };
+    connection->start({}, std::move(callbacks));
+    ASSERT_EQ(connected_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+
+    for (std::size_t i = 0; i < kCap; ++i) {
+      connection->sendByteStream(
+        protocol::kEchoOnceTopic, "/map", protocol::kCdrContentType, makeCdr(), "participant-1");
+    }
+
+    {
+      std::unique_lock<std::mutex> lock(state->mutex);
+      ASSERT_TRUE(state->cv.wait_for(lock, std::chrono::seconds(2), [state]() { return state->started == kCap; }));
+    }
+
+    EXPECT_THROW(
+      connection->sendByteStream(
+        protocol::kEchoOnceTopic, "/map", protocol::kCdrContentType, makeCdr(), "participant-1"),
+      std::runtime_error);
+
+    {
+      std::lock_guard<std::mutex> lock(state->mutex);
+      state->allowed_to_finish = 1;
+      state->cv.notify_all();
+    }
+    {
+      std::unique_lock<std::mutex> lock(state->mutex);
+      ASSERT_TRUE(state->cv.wait_for(lock, std::chrono::seconds(2), [state]() { return state->finished == 1; }));
+    }
+
+    // Retry briefly while the finished worker unwinds and marks its future ready.
+    ASSERT_TRUE(test_support::waitUntil([connection]() {
+      try {
+        connection->sendByteStream(
+          protocol::kEchoOnceTopic, "/map", protocol::kCdrContentType, makeCdr(), "participant-1");
+        return true;
+      } catch (const std::runtime_error &) {
+        return false;
+      }
+    }));
+
+    {
+      std::unique_lock<std::mutex> lock(state->mutex);
+      ASSERT_TRUE(state->cv.wait_for(lock, std::chrono::seconds(2), [state]() { return state->started == kCap + 1; }));
+      state->allowed_to_finish = kCap + 1;
+      state->cv.notify_all();
+    }
+
+    connection->stop();
+    std::lock_guard<std::mutex> lock(state->mutex);
+    EXPECT_EQ(state->finished, kCap + 1);
+  };
+
+  ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(6), run_test));
+}
+
+TEST(RoomConnectionSendByteStreamTest, StopClosesAdmissionBeforeJoiningAndKeepsRoomAlive)
+{
+  const auto run_test = []() {
+    const auto room_lifetime = std::make_shared<std::weak_ptr<void>>();
+    const auto connected = std::make_shared<std::promise<void>>();
+    auto connected_future = connected->get_future();
+    const auto entered = std::make_shared<std::promise<void>>();
+    auto entered_future = entered->get_future();
+    const auto release = std::make_shared<std::promise<void>>();
+    auto release_future = release->get_future().share();
+
+    const std::shared_ptr<RoomConnection> connection = createRoomConnection(
+      [room_lifetime](livekit::Room & sdk_room, livekit::RoomDelegate & listener, const LiveKitConfig &) {
+        // Only the room owns this handler. Observe its destruction without keeping the room alive.
+        auto marker = std::make_shared<int>();
+        *room_lifetime = marker;
+        sdk_room.registerByteStreamHandler("lifetime", [marker](auto, const auto &) {});
+        listener.onConnectionStateChanged(sdk_room, {livekit::ConnectionState::Connected});
+        return [](const std::string &, livekit::LocalParticipant::RpcHandler) {};
+      },
+      [entered, release_future](
+        const std::shared_ptr<livekit::Room> &,
+        const std::string &,
+        const std::string & name,
+        const std::string &,
+        std::shared_ptr<const std::vector<std::uint8_t>>,
+        const std::string &) {
+        if (name != "blocked") {
+          return;
+        }
+        entered->set_value();
+        EXPECT_EQ(release_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+      });
+
+    RoomEventCallbacks callbacks;
+    callbacks.on_state_changed = [connected](livekit::ConnectionState state_value) {
+      if (state_value == livekit::ConnectionState::Connected) {
+        connected->set_value();
+      }
+    };
+    connection->start({}, std::move(callbacks));
+    ASSERT_EQ(connected_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+
+    connection->sendByteStream(
+      protocol::kEchoOnceTopic, "blocked", protocol::kCdrContentType, makeCdr(), "participant-1");
+    ASSERT_EQ(entered_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+
+    test_support::DetachedTask stop_task([connection]() { connection->stop(); });
+    ASSERT_TRUE(stop_task.waitForStart(std::chrono::seconds(2)));
+
+    // Probes sent before stop() closes admission return immediately without consuming a slot.
+    ASSERT_TRUE(test_support::waitUntil([connection]() {
+      try {
+        connection->sendByteStream(
+          protocol::kEchoOnceTopic, "probe", protocol::kCdrContentType, makeCdr(), "participant-1");
+        return false;
+      } catch (const std::runtime_error & error) {
+        return std::string(error.what()).find("unavailable") != std::string::npos;
+      }
+    }));
+
+    EXPECT_FALSE(room_lifetime->expired());
+    EXPECT_FALSE(stop_task.waitFor(std::chrono::milliseconds(50)));
+
+    release->set_value();
+    ASSERT_TRUE(stop_task.waitFor(std::chrono::seconds(2)));
+    stop_task.get();
+    EXPECT_TRUE(room_lifetime->expired());
+  };
+
+  ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(6), run_test));
+}
+
+TEST(RoomConnectionSendByteStreamTest, RejectsAfterDisconnectWithoutCallingSender)
+{
+  const auto send_calls = std::make_shared<std::atomic<int>>(0);
+  livekit::Room * room = nullptr;
+  livekit::RoomDelegate * delegate = nullptr;
+  std::promise<void> connected;
+  auto connected_future = connected.get_future();
+
+  const auto connection = createRoomConnection(
+    [&](livekit::Room & sdk_room, livekit::RoomDelegate & listener, const LiveKitConfig &) {
+      room = &sdk_room;
+      delegate = &listener;
+      listener.onConnectionStateChanged(sdk_room, {livekit::ConnectionState::Connected});
+      return [](const std::string &, livekit::LocalParticipant::RpcHandler) {};
+    },
+    [send_calls](
+      const std::shared_ptr<livekit::Room> &,
+      const std::string &,
+      const std::string &,
+      const std::string &,
+      std::shared_ptr<const std::vector<std::uint8_t>>,
+      const std::string &) { send_calls->fetch_add(1); });
+
+  RoomEventCallbacks callbacks;
+  callbacks.on_state_changed = [&](livekit::ConnectionState state) {
+    if (state == livekit::ConnectionState::Connected) {
+      connected.set_value();
+    }
+  };
+  connection->start({}, std::move(callbacks));
+  ASSERT_EQ(connected_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+
+  delegate->onDisconnected(*room, {});
+  EXPECT_THROW(
+    connection->sendByteStream(protocol::kEchoOnceTopic, "/map", protocol::kCdrContentType, makeCdr(), "participant-1"),
+    std::runtime_error);
+  connection->stop();
+  EXPECT_EQ(send_calls->load(), 0);
 }
 
 TEST(RoomConnectionRemoteTrackTest, SubscribeAndSnapshotRefuseOutsideARoomEvent)

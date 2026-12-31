@@ -578,8 +578,9 @@ EchoOnceResult SubscriptionLeaseManager::echoCachedMessage(
       snapshot->cdr,
       requester_identity);
   } catch (const std::exception & exc) {
-    // The dispatch failed synchronously (e.g. the room dropped between lookup and send). Report None
-    // so the client's retry loop tries again rather than assuming a delivery that never left.
+    // The dispatch failed synchronously (e.g. the room dropped between lookup and send, or all
+    // concurrent echo slots were busy). Report None so the client's retry loop tries again rather
+    // than assuming a delivery that never left.
     if (const std::size_t pending = echo_once_send_failed_throttle_.record(); pending > 0U) {
       LogEvent(kLogger, "echo_once_send_failed")
         .field("resource", snapshot->name)

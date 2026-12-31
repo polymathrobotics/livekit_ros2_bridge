@@ -18,22 +18,38 @@
 #include <chrono>
 #include <cstddef>
 #include <future>
+#include <optional>
+#include <type_traits>
 #include <utility>
+
+#include "utils/scope_exit.hpp"
 
 namespace livekit_ros2_bridge
 {
 
 // The caller serializes admission and releases the futures before tearing down
-// resources used by a task. A busy slot never holds pending work.
+// resources used by a task. Returns false without queueing when all slots are
+// busy. Uncaught exceptions from `run` are not observed; tasks must handle and
+// log their own errors.
 template <std::size_t Size, typename Task>
-bool tryStartTask(std::array<std::future<void>, Size> & tasks, Task && run)
+[[nodiscard]] bool tryStartTask(std::array<std::future<void>, Size> & tasks, Task && run)
 {
   for (auto & task : tasks) {
     if (!task.valid() || task.wait_for(std::chrono::seconds::zero()) == std::future_status::ready) {
-      // Join any completed worker before spawning its replacement, and leave the slot empty if async throws.
+      // Join any completed worker before spawning its replacement, and leave the slot empty if constructing
+      // the task or launching the thread throws.
       task = {};
-      // A ready future can retain its callable. Move the job into the worker so its captures are released on return.
-      task = std::async(std::launch::async, [](auto job) { job(); }, std::forward<Task>(run));
+      // Destroy the task inside std::async's stored state before the future becomes ready, even if it
+      // has const captures or a deleted/suppressed move constructor. Take the optional by rvalue
+      // reference so reset() clears the stored optional directly (moving a std::optional leaves its
+      // source engaged).
+      task = std::async(
+        std::launch::async,
+        [](std::optional<std::decay_t<Task>> && job) {
+          const ScopeExit release([&job]() { job.reset(); });
+          (*job)();
+        },
+        std::optional<std::decay_t<Task>>(std::in_place, std::forward<Task>(run)));
       return true;
     }
   }

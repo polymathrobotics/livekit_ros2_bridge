@@ -192,6 +192,13 @@ std::unique_ptr<RoomConnection> createRoomConnection();
 // events and registration independently without a LiveKit server.
 using RegisterRpcMethod = std::function<void(const std::string &, livekit::LocalParticipant::RpcHandler)>;
 using ConnectRoom = std::function<RegisterRpcMethod(livekit::Room &, livekit::RoomDelegate &, const LiveKitConfig &)>;
-std::unique_ptr<RoomConnection> createRoomConnection(ConnectRoom connect_room);
+using SendByteStream = std::function<void(
+  const std::shared_ptr<livekit::Room> &,
+  const std::string & topic,
+  const std::string & name,
+  const std::string & content_type,
+  std::shared_ptr<const std::vector<std::uint8_t>> payload,
+  const std::string & destination_identity)>;
+std::unique_ptr<RoomConnection> createRoomConnection(ConnectRoom connect_room, SendByteStream send_byte_stream = {});
 
 }  // namespace livekit_ros2_bridge
