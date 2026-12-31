@@ -15,6 +15,7 @@
 #include <atomic>
 #include <chrono>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -25,6 +26,7 @@
 #include "core/publisher_transport_monitor.hpp"
 #include "gtest/gtest.h"
 #include "rclcpp/logger.hpp"
+#include "support/detached_task.hpp"
 #include "support/ros_test_support.hpp"
 #include "support/scoped_log_capture.hpp"
 
@@ -133,6 +135,11 @@ TEST(PublisherTransportMonitorTest, MarksFailedAfterSustainedThresholdAndRecover
 {
   std::atomic<bool> fail_probe{true};
   test_support::ScopedLogCapture logs;
+  const auto config = fastConfig(
+    std::chrono::milliseconds(10),
+    std::chrono::milliseconds(60),
+    std::chrono::milliseconds(80),
+    std::chrono::milliseconds(5));
   PublisherTransportMonitor monitor(
     [&fail_probe]() -> std::optional<std::future<livekit::SessionStats>> {
       if (fail_probe.load()) {
@@ -143,14 +150,20 @@ TEST(PublisherTransportMonitorTest, MarksFailedAfterSustainedThresholdAndRecover
         makeTransportStats(livekit::IceTransportState::Connected, livekit::DtlsTransportState::Connected));
     },
     rclcpp::get_logger("test_publisher_transport_monitor"),
-    fastConfig());
+    config);
 
   monitor.onConnectionStateChanged(livekit::ConnectionState::Connected);
+  const auto start = std::chrono::steady_clock::now();
   monitor.start();
 
-  ASSERT_TRUE(test_support::waitUntil([&monitor]() { return monitor.snapshot().failed; }, std::chrono::seconds(2)));
+  ASSERT_TRUE(test_support::waitUntil(
+    [&monitor, &logs]() {
+      return monitor.snapshot().failed &&
+             logs.countLines({"event=publisher_transport_unhealthy", "state=ice_failed"}) == 1U;
+    },
+    std::chrono::seconds(2)));
+  EXPECT_GE(std::chrono::steady_clock::now() - start, config.failure_threshold);
   EXPECT_EQ(monitor.snapshot().state, PublisherTransportHealth::IceFailed);
-  EXPECT_EQ(logs.countLines({"event=publisher_transport_unhealthy", "state=ice_failed"}), 1U);
 
   fail_probe.store(false);
   ASSERT_TRUE(test_support::waitUntil(
@@ -159,11 +172,11 @@ TEST(PublisherTransportMonitorTest, MarksFailedAfterSustainedThresholdAndRecover
       return !snap.failed && snap.state == PublisherTransportHealth::Ok;
     },
     std::chrono::seconds(2)));
-  EXPECT_EQ(logs.countLines({"event=publisher_transport_recovered"}), 1U);
   monitor.stop();
+  EXPECT_EQ(logs.countLines({"event=publisher_transport_recovered"}), 1U);
 }
 
-TEST(PublisherTransportMonitorTest, TreatsExceptionsAndTimeoutsAsStatsUnavailable)
+TEST(PublisherTransportMonitorTest, TreatsProbeExceptionsAsStatsUnavailable)
 {
   {
     test_support::ScopedLogCapture logs;
@@ -180,11 +193,11 @@ TEST(PublisherTransportMonitorTest, TreatsExceptionsAndTimeoutsAsStatsUnavailabl
     sync_monitor.start();
     ASSERT_TRUE(
       test_support::waitUntil([&sync_monitor]() { return sync_monitor.snapshot().failed; }, std::chrono::seconds(2)));
+    sync_monitor.stop();
     EXPECT_EQ(sync_monitor.snapshot().state, PublisherTransportHealth::StatsUnavailable);
     EXPECT_GT(sync_calls.load(), 0);
     EXPECT_EQ(
       logs.countLines({"event=publisher_transport_unhealthy", "state=stats_unavailable", "sync probe failure"}), 1U);
-    sync_monitor.stop();
   }
 
   {
@@ -202,46 +215,47 @@ TEST(PublisherTransportMonitorTest, TreatsExceptionsAndTimeoutsAsStatsUnavailabl
     async_monitor.start();
     ASSERT_TRUE(
       test_support::waitUntil([&async_monitor]() { return async_monitor.snapshot().failed; }, std::chrono::seconds(2)));
+    async_monitor.stop();
     EXPECT_EQ(async_monitor.snapshot().state, PublisherTransportHealth::StatsUnavailable);
     EXPECT_GT(async_calls.load(), 0);
     EXPECT_EQ(
       logs.countLines({"event=publisher_transport_unhealthy", "state=stats_unavailable", "async probe failure"}), 1U);
-    async_monitor.stop();
   }
+}
 
-  {
-    test_support::ScopedLogCapture logs;
-    // Keep pending promises alive past the monitor so their futures stay genuinely unresolved.
-    std::mutex promises_mutex;
-    std::vector<std::promise<livekit::SessionStats>> pending_promises;
-    std::atomic<int> timeout_calls{0};
-    constexpr auto kProbeTimeout = std::chrono::milliseconds(25);
+TEST(PublisherTransportMonitorTest, RetainsTimedOutProbeFutureAndMarksStatsUnavailable)
+{
+  test_support::ScopedLogCapture logs;
+  // Keep pending promises alive past the monitor so their futures stay genuinely unresolved.
+  std::mutex promises_mutex;
+  std::vector<std::promise<livekit::SessionStats>> pending_promises;
+  std::atomic<int> timeout_calls{0};
+  constexpr auto kProbeTimeout = std::chrono::milliseconds(25);
 
-    PublisherTransportMonitor timeout_monitor(
-      [&promises_mutex, &pending_promises, &timeout_calls]() -> std::optional<std::future<livekit::SessionStats>> {
-        ++timeout_calls;
-        std::lock_guard<std::mutex> lock(promises_mutex);
-        pending_promises.emplace_back();
-        return pending_promises.back().get_future();
-      },
-      rclcpp::get_logger("test_publisher_transport_monitor"),
-      fastConfig(
-        std::chrono::milliseconds(10), kProbeTimeout, std::chrono::milliseconds(40), std::chrono::milliseconds(5)));
+  PublisherTransportMonitor timeout_monitor(
+    [&promises_mutex, &pending_promises, &timeout_calls]() -> std::optional<std::future<livekit::SessionStats>> {
+      ++timeout_calls;
+      std::lock_guard<std::mutex> lock(promises_mutex);
+      pending_promises.emplace_back();
+      return pending_promises.back().get_future();
+    },
+    rclcpp::get_logger("test_publisher_transport_monitor"),
+    fastConfig(
+      std::chrono::milliseconds(10), kProbeTimeout, std::chrono::milliseconds(40), std::chrono::milliseconds(5)));
 
-    const auto start = std::chrono::steady_clock::now();
-    timeout_monitor.onConnectionStateChanged(livekit::ConnectionState::Connected);
-    timeout_monitor.start();
-    ASSERT_TRUE(test_support::waitUntil(
-      [&timeout_monitor]() { return timeout_monitor.snapshot().failed; }, std::chrono::seconds(2)));
-    const auto elapsed = std::chrono::steady_clock::now() - start;
-    EXPECT_GE(elapsed, kProbeTimeout);
-    EXPECT_EQ(timeout_monitor.snapshot().state, PublisherTransportHealth::StatsUnavailable);
-    // An unresolved future must be retained across poll cycles rather than issuing overlapping probes.
-    EXPECT_EQ(timeout_calls.load(), 1);
-    EXPECT_EQ(
-      logs.countLines({"event=publisher_transport_unhealthy", "state=stats_unavailable", "detail=probe_timeout"}), 1U);
-    timeout_monitor.stop();
-  }
+  const auto start = std::chrono::steady_clock::now();
+  timeout_monitor.onConnectionStateChanged(livekit::ConnectionState::Connected);
+  timeout_monitor.start();
+  ASSERT_TRUE(test_support::waitUntil(
+    [&timeout_monitor]() { return timeout_monitor.snapshot().failed; }, std::chrono::seconds(2)));
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  timeout_monitor.stop();
+  EXPECT_GE(elapsed, kProbeTimeout);
+  EXPECT_EQ(timeout_monitor.snapshot().state, PublisherTransportHealth::StatsUnavailable);
+  // An unresolved future must be retained across poll cycles rather than issuing overlapping probes.
+  EXPECT_EQ(timeout_calls.load(), 1);
+  EXPECT_EQ(
+    logs.countLines({"event=publisher_transport_unhealthy", "state=stats_unavailable", "detail=probe_timeout"}), 1U);
 }
 
 TEST(PublisherTransportMonitorTest, HandlesInvalidFutureAsStatsUnavailable)
@@ -255,10 +269,10 @@ TEST(PublisherTransportMonitorTest, HandlesInvalidFutureAsStatsUnavailable)
   monitor.onConnectionStateChanged(livekit::ConnectionState::Connected);
   monitor.start();
   ASSERT_TRUE(test_support::waitUntil([&monitor]() { return monitor.snapshot().failed; }, std::chrono::seconds(2)));
+  monitor.stop();
   EXPECT_EQ(monitor.snapshot().state, PublisherTransportHealth::StatsUnavailable);
   EXPECT_EQ(
     logs.countLines({"event=publisher_transport_unhealthy", "state=stats_unavailable", "detail=invalid_future"}), 1U);
-  monitor.stop();
 }
 
 TEST(PublisherTransportMonitorTest, DiscardsStaleGenerationProbeResult)
@@ -306,11 +320,11 @@ TEST(PublisherTransportMonitorTest, DiscardsStaleGenerationProbeResult)
   }
 
   ASSERT_TRUE(test_support::waitUntil([&ok_probes]() { return ok_probes.load() >= 2; }, std::chrono::seconds(2)));
+  monitor.stop();
   const auto snap = monitor.snapshot();
   EXPECT_FALSE(snap.failed);
   EXPECT_EQ(snap.state, PublisherTransportHealth::Ok);
   EXPECT_EQ(logs.countLines({"event=publisher_transport_unhealthy"}), 0U);
-  monitor.stop();
 }
 
 TEST(PublisherTransportMonitorTest, ClearsFailureWhenConnectionLeavesConnected)
@@ -333,6 +347,10 @@ TEST(PublisherTransportMonitorTest, ClearsFailureWhenConnectionLeavesConnected)
   EXPECT_FALSE(snap.failed);
   EXPECT_EQ(snap.state, PublisherTransportHealth::Ok);
 
+  monitor.onConnectionStateChanged(livekit::ConnectionState::Connected);
+  ASSERT_TRUE(test_support::waitUntil([&monitor]() { return monitor.snapshot().failed; }, std::chrono::seconds(2)));
+  EXPECT_EQ(monitor.snapshot().state, PublisherTransportHealth::DtlsFailed);
+
   monitor.onConnectionStateChanged(livekit::ConnectionState::Disconnected);
   snap = monitor.snapshot();
   EXPECT_FALSE(snap.failed);
@@ -342,17 +360,17 @@ TEST(PublisherTransportMonitorTest, ClearsFailureWhenConnectionLeavesConnected)
 
 TEST(PublisherTransportMonitorTest, StopsPromptlyWhileProbeIsHung)
 {
-  // Keep the promise alive past the monitor so the future stays genuinely pending during stop().
-  std::mutex promises_mutex;
-  std::vector<std::promise<livekit::SessionStats>> pending_promises;
-  std::atomic<bool> probe_started{false};
+  // Keep shared state alive for the detached stop() task if stop() ever hangs.
+  auto promises_mutex = std::make_shared<std::mutex>();
+  auto pending_promises = std::make_shared<std::vector<std::promise<livekit::SessionStats>>>();
+  auto probe_started = std::make_shared<std::atomic<bool>>(false);
 
-  PublisherTransportMonitor monitor(
-    [&promises_mutex, &pending_promises, &probe_started]() -> std::optional<std::future<livekit::SessionStats>> {
-      std::lock_guard<std::mutex> lock(promises_mutex);
-      pending_promises.emplace_back();
-      probe_started.store(true);
-      return pending_promises.back().get_future();
+  auto monitor = std::make_shared<PublisherTransportMonitor>(
+    [promises_mutex, pending_promises, probe_started]() -> std::optional<std::future<livekit::SessionStats>> {
+      std::lock_guard<std::mutex> lock(*promises_mutex);
+      pending_promises->emplace_back();
+      probe_started->store(true);
+      return pending_promises->back().get_future();
     },
     rclcpp::get_logger("test_publisher_transport_monitor"),
     fastConfig(
@@ -361,14 +379,11 @@ TEST(PublisherTransportMonitorTest, StopsPromptlyWhileProbeIsHung)
       std::chrono::seconds(30),
       std::chrono::milliseconds(20)));
 
-  monitor.onConnectionStateChanged(livekit::ConnectionState::Connected);
-  monitor.start();
-  ASSERT_TRUE(test_support::waitUntil([&probe_started]() { return probe_started.load(); }, std::chrono::seconds(2)));
+  monitor->onConnectionStateChanged(livekit::ConnectionState::Connected);
+  monitor->start();
+  ASSERT_TRUE(test_support::waitUntil([probe_started]() { return probe_started->load(); }, std::chrono::seconds(2)));
 
-  const auto start = std::chrono::steady_clock::now();
-  monitor.stop();
-  const auto elapsed = std::chrono::steady_clock::now() - start;
-  EXPECT_LT(elapsed, std::chrono::milliseconds(500));
+  ASSERT_TRUE(test_support::finishesWithin(std::chrono::milliseconds(500), [monitor]() { monitor->stop(); }));
 }
 
 }  // namespace livekit_ros2_bridge
