@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <future>
@@ -31,6 +32,7 @@
 #include "support/fake_room_connection.hpp"
 #include "support/ros_test_support.hpp"
 #include "support/scoped_log_capture.hpp"
+#include "utils/try_start_task.hpp"
 
 namespace livekit_ros2_bridge
 {
@@ -525,7 +527,66 @@ TEST(RoomConnectionTest, TerminalRoomEosAfterActivationBlocksLateConnectedEvents
   EXPECT_EQ(logs.countLines({"event=room_connected"}), 1U);
 }
 
-// The detached-thread body of sendByteStream (construct/write/close against the LiveKit SDK) needs a
+TEST(InFlightTaskTest, ReleasesCapturedPayloadBeforeSlotReuse)
+{
+  std::array<std::future<void>, 1> tasks;
+  auto payload = std::make_shared<int>(42);
+  const std::weak_ptr<int> retained = payload;
+  ASSERT_TRUE(tryStartTask(tasks, [payload = std::move(payload)]() { EXPECT_EQ(*payload, 42); }));
+  ASSERT_EQ(tasks.front().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  EXPECT_TRUE(retained.expired());
+}
+
+TEST(InFlightTaskTest, RejectsExcessWorkAndReusesACompletedSlot)
+{
+  std::array<std::future<void>, 1> tasks;
+  std::promise<void> release;
+  ASSERT_TRUE(tryStartTask(tasks, [resume = release.get_future()]() {
+    EXPECT_EQ(resume.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  }));
+  EXPECT_FALSE(tryStartTask(tasks, []() { ADD_FAILURE() << "Excess work was queued"; }));
+
+  release.set_value();
+  ASSERT_EQ(tasks.front().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  std::promise<void> sent;
+  ASSERT_TRUE(tryStartTask(tasks, [&]() { sent.set_value(); }));
+  tasks = {};
+  EXPECT_EQ(sent.get_future().wait_for(std::chrono::seconds(0)), std::future_status::ready);
+}
+
+TEST(InFlightTaskTest, ClearsReadySlotEvenIfReplacementThrows)
+{
+  struct ThrowingTask
+  {
+    ThrowingTask() = default;
+
+    ThrowingTask(ThrowingTask &&)
+    {
+      throw std::runtime_error("task move failed");
+    }
+
+    ThrowingTask(const ThrowingTask &)
+    {
+      throw std::runtime_error("task copy failed");
+    }
+
+    void operator()() const
+    {}
+  };
+
+  std::array<std::future<void>, 1> tasks;
+  ASSERT_TRUE(tryStartTask(tasks, []() {}));
+  ASSERT_EQ(tasks.front().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  EXPECT_THROW(tryStartTask(tasks, ThrowingTask{}), std::runtime_error);
+  EXPECT_FALSE(tasks.front().valid());
+
+  std::promise<void> ran;
+  ASSERT_TRUE(tryStartTask(tasks, [&]() { ran.set_value(); }));
+  tasks = {};
+  EXPECT_EQ(ran.get_future().wait_for(std::chrono::seconds(0)), std::future_status::ready);
+}
+
+// The asynchronous body of sendByteStream (construct/write/close against the LiveKit SDK) needs a
 // live room and is exercised by integration, like the rest of SdkRoomConnection. These tests cover
 // the synchronous guards that run before any thread is spawned, on a connection that was never
 // started: payload validation and the local-participant precondition. The latter is the exact
