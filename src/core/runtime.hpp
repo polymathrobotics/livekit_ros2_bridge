@@ -88,13 +88,19 @@ public:
   Runtime & operator=(Runtime &&) = delete;
 
 private:
+  struct WorkerAgeInfo
+  {
+    std::chrono::nanoseconds max_age{0};
+    const char * worker = "none";
+  };
+
   void start(NodeInterfaces interfaces);
   void shutdown();
   void onUserPacketReceived(const livekit::UserDataPacketEvent & event);
   void startPrune();
   void startHeartbeat(SubscriptionLeaseManager::AcceptedHeartbeat heartbeat);
   void onConnectionStateChanged(livekit::ConnectionState state);
-  std::chrono::nanoseconds maxWorkerAge() const;
+  WorkerAgeInfo maxWorkerAge() const;
   void publishDiagnostics();
   RoomEventCallbacks makeRoomCallbacks();
   template <typename Callback>
@@ -117,6 +123,7 @@ private:
   std::chrono::milliseconds worker_stall_threshold_;
   PublisherTransportMonitor publisher_transport_monitor_;
   std::atomic<livekit::ConnectionState> connection_state_{livekit::ConnectionState::Disconnected};
+  std::atomic<bool> worker_stalled_logged_{false};
   rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diagnostics_publisher_;
   rclcpp::TimerBase::SharedPtr diagnostics_timer_;
   rclcpp::TimerBase::SharedPtr prune_timer_;

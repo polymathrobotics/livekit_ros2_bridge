@@ -51,8 +51,9 @@ constexpr auto kPruneInterval = std::chrono::seconds(1);
 
 std::int64_t steadyNowNs()
 {
-  return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
-    .count();
+  return std::max<std::int64_t>(
+    1,
+    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
 std::string formatSeconds(double seconds)
@@ -145,6 +146,9 @@ Runtime::Runtime(
 , publisher_transport_monitor_(
     [this]() { return room_connection_->requestSessionStats(); }, logger_, publisher_transport_monitor_config)
 {
+  if (worker_stall_threshold_ <= std::chrono::milliseconds::zero()) {
+    throw std::invalid_argument("Runtime worker_stall_threshold must be positive.");
+  }
   try {
     start(interfaces);
   } catch (...) {
@@ -392,36 +396,57 @@ void Runtime::onConnectionStateChanged(livekit::ConnectionState state)
   publishDiagnostics();
 }
 
-std::chrono::nanoseconds Runtime::maxWorkerAge() const
+Runtime::WorkerAgeInfo Runtime::maxWorkerAge() const
 {
   const std::int64_t now_ns = steadyNowNs();
   std::int64_t max_age_ns = 0;
-  const auto consider = [now_ns, &max_age_ns](const std::atomic<std::int64_t> & started_ns) {
+  const char * worker = "none";
+  const auto consider = [now_ns, &max_age_ns, &worker](
+                          const std::atomic<std::int64_t> & started_ns, const char * name) {
     const std::int64_t start = started_ns.load(std::memory_order_acquire);
     if (start > 0 && now_ns > start) {
-      max_age_ns = std::max(max_age_ns, now_ns - start);
+      const std::int64_t age_ns = now_ns - start;
+      if (age_ns > max_age_ns) {
+        max_age_ns = age_ns;
+        worker = name;
+      }
     }
   };
-  consider(prune_started_ns_);
+  consider(prune_started_ns_, "prune");
   for (const auto & started_ns : heartbeat_started_ns_) {
-    consider(started_ns);
+    consider(started_ns, "heartbeat");
   }
-  return std::chrono::nanoseconds(max_age_ns);
+  return {std::chrono::nanoseconds(max_age_ns), worker};
 }
 
 void Runtime::publishDiagnostics()
 {
   const auto state = connection_state_.load();
-  const auto max_worker_age = maxWorkerAge();
+  const auto worker_age = maxWorkerAge();
   const auto transport = publisher_transport_monitor_.snapshot();
   const std::string connection_state_name(magic_enum::enum_name(state));
+  const bool worker_stalled =
+    state == livekit::ConnectionState::Connected && worker_age.max_age >= worker_stall_threshold_;
+
+  if (worker_stalled) {
+    if (!worker_stalled_logged_.exchange(true)) {
+      LogEvent(logger_, "worker_stalled")
+        .field("worker", worker_age.worker)
+        .field("age_seconds", formatSeconds(std::chrono::duration<double>(worker_age.max_age).count()))
+        .error();
+    }
+  } else if (worker_stalled_logged_.exchange(false)) {
+    LogEvent(logger_, "worker_recovered")
+      .field("max_worker_age_seconds", formatSeconds(std::chrono::duration<double>(worker_age.max_age).count()))
+      .info();
+  }
 
   std::string health_state = "healthy";
   diagnostic_msgs::msg::DiagnosticStatus status;
   status.name = "livekit_ros2_bridge: connection";
   status.hardware_id = "livekit";
   if (state == livekit::ConnectionState::Connected) {
-    if (max_worker_age >= worker_stall_threshold_) {
+    if (worker_stalled) {
       status.level = diagnostic_msgs::msg::DiagnosticStatus::ERROR;
       status.message = "Connected (worker stalled)";
       health_state = "worker_stalled";
@@ -434,6 +459,9 @@ void Runtime::publishDiagnostics()
       status.message = "Connected";
     }
   } else {
+    // Intentionally keep health_state="healthy" when not Connected so the external watchdog
+    // delegates disconnect/reconnect recovery to the internal ConnectionWatchdog (75s timeout)
+    // instead of competing with it.
     status.level = diagnosticLevel(state);
     status.message = connection_state_name;
   }
@@ -441,7 +469,7 @@ void Runtime::publishDiagnostics()
   status.values.push_back(makeKeyValue("connection_state", connection_state_name));
   status.values.push_back(makeKeyValue("health_state", std::move(health_state)));
   status.values.push_back(
-    makeKeyValue("max_worker_age_seconds", formatSeconds(std::chrono::duration<double>(max_worker_age).count())));
+    makeKeyValue("max_worker_age_seconds", formatSeconds(std::chrono::duration<double>(worker_age.max_age).count())));
   status.values.push_back(
     makeKeyValue("publisher_transport_state", std::string(publisherTransportHealthName(transport.state))));
 

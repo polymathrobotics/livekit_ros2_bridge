@@ -21,6 +21,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -1236,8 +1237,27 @@ TEST_F(RuntimeTest, HealthyDiagnosticsIncludeHealthFields)
   EXPECT_TRUE(diagnosticValue(status, "max_worker_age_seconds").has_value());
 }
 
+TEST_F(RuntimeTest, RejectsNonPositiveWorkerStallThreshold)
+{
+  EXPECT_THROW(
+    makeRuntimeHarness(
+      makeStaticTokenOptions(),
+      [](FakeRoomConnection &) {},
+      SubscriptionLeaseManager::kDefaultLeaseDuration,
+      std::chrono::milliseconds::zero()),
+    std::invalid_argument);
+  EXPECT_THROW(
+    makeRuntimeHarness(
+      makeStaticTokenOptions(),
+      [](FakeRoomConnection &) {},
+      SubscriptionLeaseManager::kDefaultLeaseDuration,
+      std::chrono::milliseconds(-1)),
+    std::invalid_argument);
+}
+
 TEST_F(RuntimeTest, DiagnosticsReportWorkerStalledAndRecover)
 {
+  test_support::ScopedLogCapture logs;
   std::promise<void> worker_started;
   auto worker_started_future = worker_started.get_future();
   std::promise<void> release_worker;
@@ -1256,9 +1276,13 @@ TEST_F(RuntimeTest, DiagnosticsReportWorkerStalledAndRecover)
     },
     SubscriptionLeaseManager::kDefaultLeaseDuration,
     std::chrono::milliseconds(50));
+  std::once_flag release_flag;
+  const auto release_once = [&]() { std::call_once(release_flag, [&]() { release_worker.set_value(); }); };
+  // Declared after harness so the blocked worker is released before ~Runtime() joins it.
+  const ScopeExit ensure_released(release_once);
 
   auto observer = std::make_shared<rclcpp::Node>(nextNodeName("runtime_worker_observer"));
-  auto battery_publisher = observer->create_publisher<sensor_msgs::msg::BatteryState>("/battery", 10);
+  [[maybe_unused]] auto battery_publisher = observer->create_publisher<sensor_msgs::msg::BatteryState>("/battery", 10);
   std::vector<diagnostic_msgs::msg::DiagnosticArray> received;
   auto subscription = harness.node->create_subscription<diagnostic_msgs::msg::DiagnosticArray>(
     "/diagnostics", 10, [&received](diagnostic_msgs::msg::DiagnosticArray::ConstSharedPtr message) {
@@ -1287,8 +1311,9 @@ TEST_F(RuntimeTest, DiagnosticsReportWorkerStalledAndRecover)
     },
     std::chrono::seconds(4)));
   EXPECT_EQ(received.back().status.front().message, "Connected (worker stalled)");
+  EXPECT_EQ(logs.countLines({"event=worker_stalled", "worker=heartbeat"}), 1U);
 
-  release_worker.set_value();
+  release_once();
   ASSERT_TRUE(spinUntil(
     executor,
     [&received]() {
@@ -1300,6 +1325,90 @@ TEST_F(RuntimeTest, DiagnosticsReportWorkerStalledAndRecover)
              diagnosticValue(status, "health_state") == "healthy";
     },
     std::chrono::seconds(4)));
+  EXPECT_EQ(logs.countLines({"event=worker_recovered"}), 1U);
+}
+
+TEST_F(RuntimeTest, DiagnosticsReportPruneWorkerStalledAndRecover)
+{
+  test_support::ScopedLogCapture logs;
+  std::promise<void> prune_started;
+  auto prune_started_future = prune_started.get_future();
+  std::promise<void> release_prune;
+  auto release_prune_future = release_prune.get_future().share();
+  std::atomic<bool> block_once{true};
+
+  auto options = makeStaticTokenOptions();
+  options.append_parameter_override("access.rules.subscribe.allow", std::vector<std::string>{"/battery"});
+
+  auto harness = makeRuntimeHarness(
+    options,
+    [&](FakeRoomConnection & connection) {
+      connection.state->unpublish_data_track_hook = [&](const std::string &) {
+        if (block_once.exchange(false)) {
+          prune_started.set_value();
+          release_prune_future.wait();
+        }
+      };
+    },
+    std::chrono::milliseconds(500),
+    std::chrono::milliseconds(50));
+  std::once_flag release_flag;
+  const auto release_once = [&]() { std::call_once(release_flag, [&]() { release_prune.set_value(); }); };
+  // Declared after harness so the blocked prune worker is released before ~Runtime() joins it.
+  const ScopeExit ensure_released(release_once);
+
+  auto observer = std::make_shared<rclcpp::Node>(nextNodeName("runtime_prune_worker_observer"));
+  [[maybe_unused]] auto battery_publisher = observer->create_publisher<sensor_msgs::msg::BatteryState>("/battery", 10);
+  std::vector<diagnostic_msgs::msg::DiagnosticArray> received;
+  auto subscription = harness.node->create_subscription<diagnostic_msgs::msg::DiagnosticArray>(
+    "/diagnostics", 10, [&received](diagnostic_msgs::msg::DiagnosticArray::ConstSharedPtr message) {
+      received.push_back(*message);
+    });
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(harness.node);
+  executor.add_node(observer);
+
+  ASSERT_TRUE(waitForTopicType(executor, harness.node, "/battery", "sensor_msgs/msg/BatteryState"));
+  harness.fake_room_connection->emitConnected();
+
+  const std::string heartbeat = R"({"subscriptions":[{"kind":"topic","name":"/battery"}]})";
+  harness.fake_room_connection->emitUserPacket(heartbeat, protocol::kHeartbeatTopic, "participant-1");
+  ASSERT_TRUE(waitUntil([&]() { return harness.fake_room_connection->publishedStatusCount() == 1U; }));
+
+  ASSERT_TRUE(spinUntil(
+    executor,
+    [&prune_started_future]() {
+      return prune_started_future.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
+    },
+    std::chrono::seconds(4)));
+
+  ASSERT_TRUE(spinUntil(
+    executor,
+    [&received]() {
+      if (received.empty() || received.back().status.empty()) {
+        return false;
+      }
+      const auto & status = received.back().status.front();
+      return status.level == diagnostic_msgs::msg::DiagnosticStatus::ERROR &&
+             diagnosticValue(status, "health_state") == "worker_stalled";
+    },
+    std::chrono::seconds(4)));
+  EXPECT_EQ(received.back().status.front().message, "Connected (worker stalled)");
+  EXPECT_EQ(logs.countLines({"event=worker_stalled", "worker=prune"}), 1U);
+
+  release_once();
+  ASSERT_TRUE(spinUntil(
+    executor,
+    [&received]() {
+      if (received.empty() || received.back().status.empty()) {
+        return false;
+      }
+      const auto & status = received.back().status.front();
+      return status.level == diagnostic_msgs::msg::DiagnosticStatus::OK &&
+             diagnosticValue(status, "health_state") == "healthy";
+    },
+    std::chrono::seconds(4)));
+  EXPECT_EQ(logs.countLines({"event=worker_recovered"}), 1U);
 }
 
 TEST_F(RuntimeTest, DiagnosticsReportPublisherTransportFailureAndClear)
