@@ -111,9 +111,7 @@ Runtime::Runtime(
   Runtime::NodeInterfaces interfaces,
   std::unique_ptr<RoomConnection> connection,
   RuntimeConfig config,
-  SubscriptionLeaseManager::Clock::duration heartbeat_lease_duration,
-  std::chrono::milliseconds worker_stall_threshold,
-  PublisherTransportMonitor::Config publisher_transport_monitor_config)
+  SubscriptionLeaseManager::Clock::duration heartbeat_lease_duration)
 : clock_(interfaces.get_node_clock_interface()->get_clock())
 , logger_(interfaces.get_node_logging_interface()->get_logger())
 , config_(std::move(config))
@@ -142,11 +140,10 @@ Runtime::Runtime(
     subscription_lease_manager_,
     makeCapabilityFeatures(config_))
 , watchdog_(config_.watchdog, logger_)
-, worker_stall_threshold_(worker_stall_threshold)
 , publisher_transport_monitor_(
-    [this]() { return room_connection_->requestSessionStats(); }, logger_, publisher_transport_monitor_config)
+    [this]() { return room_connection_->requestSessionStats(); }, logger_, config_.publisher_transport_monitor)
 {
-  if (worker_stall_threshold_ <= std::chrono::milliseconds::zero()) {
+  if (config_.worker_stall_threshold <= std::chrono::milliseconds::zero()) {
     throw std::invalid_argument("Runtime worker_stall_threshold must be positive.");
   }
   try {
@@ -192,7 +189,6 @@ void Runtime::start(NodeInterfaces interfaces)
     throw std::runtime_error("Failed to register required RPC methods");
   }
 
-  publisher_transport_monitor_.start();
   room_connection_->start(config_.livekit, makeRoomCallbacks());
 }
 
@@ -218,8 +214,10 @@ void Runtime::shutdown()
   subscription_lease_manager_.shutdown();
   // No callback can add work now. Releasing the last std::async futures joins
   // the running calls while the manager, room and SDK are all still alive.
-  heartbeat_tasks_ = {};
-  prune_task_ = {};
+  for (auto & slot : heartbeat_slots_) {
+    slot.task = {};
+  }
+  prune_slot_.task = {};
   ros_topic_publisher_.shutdown();
   // Destroy the audio output manager before the room stops: it flips every
   // reader's stop flag and closes the streams so no reader thread outlives
@@ -333,25 +331,33 @@ void Runtime::onUserPacketReceived(const livekit::UserDataPacketEvent & event)
     .warn();
 }
 
+template <typename Callback>
+void Runtime::launchWorker(WorkerSlot & slot, Callback && callback)
+{
+  slot.started_ns.store(steadyNowNs(), std::memory_order_relaxed);
+  try {
+    slot.task = std::async(std::launch::async, [&slot, callback = std::forward<Callback>(callback)]() mutable {
+      ScopeExit clear_started([&slot]() { slot.started_ns.store(0, std::memory_order_relaxed); });
+      callback();
+    });
+  } catch (...) {
+    slot.started_ns.store(0, std::memory_order_relaxed);
+    throw;
+  }
+}
+
 // Unpublishing can need the same SDK workers that are waiting for ROS service replies.
 void Runtime::startPrune()
 {
-  if (prune_task_.valid() && prune_task_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+  if (prune_slot_.task.valid() && prune_slot_.task.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
     return;
   }
   if (subscription_lease_manager_.needsPrune()) {
-    prune_started_ns_.store(steadyNowNs(), std::memory_order_release);
-    try {
-      prune_task_ = std::async(std::launch::async, [this]() {
-        ScopeExit clear_started([this]() { prune_started_ns_.store(0, std::memory_order_release); });
-        runGuardedCallback(prune_failed_throttle_, "subscription_prune_failed", [this]() {
-          subscription_lease_manager_.pruneExpiredLeases();
-        });
+    launchWorker(prune_slot_, [this]() {
+      runGuardedCallback(prune_failed_throttle_, "subscription_prune_failed", [this]() {
+        subscription_lease_manager_.pruneExpiredLeases();
       });
-    } catch (...) {
-      prune_started_ns_.store(0, std::memory_order_release);
-      throw;
-    }
+    });
   }
 }
 
@@ -360,28 +366,20 @@ void Runtime::startPrune()
 void Runtime::startHeartbeat(SubscriptionLeaseManager::AcceptedHeartbeat heartbeat)
 {
   std::lock_guard<std::mutex> lock(heartbeat_tasks_mutex_);
-  for (std::size_t i = 0; i < heartbeat_tasks_.size(); ++i) {
-    auto & task = heartbeat_tasks_[i];
-    if (!task.valid() || task.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-      heartbeat_started_ns_[i].store(steadyNowNs(), std::memory_order_release);
-      try {
-        task = std::async(std::launch::async, [this, i, heartbeat = std::move(heartbeat)]() mutable {
-          ScopeExit clear_started([this, i]() { heartbeat_started_ns_[i].store(0, std::memory_order_release); });
-          runGuardedCallback(packet_handler_failed_throttle_, "livekit_packet_handler_failed", [this, &heartbeat]() {
-            subscription_lease_manager_.completeHeartbeat(std::move(heartbeat));
-          });
+  for (auto & slot : heartbeat_slots_) {
+    if (!slot.task.valid() || slot.task.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+      launchWorker(slot, [this, heartbeat = std::move(heartbeat)]() mutable {
+        runGuardedCallback(packet_handler_failed_throttle_, "livekit_packet_handler_failed", [this, &heartbeat]() {
+          subscription_lease_manager_.completeHeartbeat(std::move(heartbeat));
         });
-      } catch (...) {
-        heartbeat_started_ns_[i].store(0, std::memory_order_release);
-        throw;
-      }
+      });
       return;
     }
   }
   if (const auto count = packet_handler_failed_throttle_.record()) {
     LogEvent(logger_, "livekit_packet_handler_failed")
       .field("reason", "too_many_in_flight")
-      .field("limit", heartbeat_tasks_.size())
+      .field("limit", heartbeat_slots_.size())
       .field("count", count)
       .warn();
   }
@@ -401,9 +399,8 @@ Runtime::WorkerAgeInfo Runtime::maxWorkerAge() const
   const std::int64_t now_ns = steadyNowNs();
   std::int64_t max_age_ns = 0;
   const char * worker = "none";
-  const auto consider = [now_ns, &max_age_ns, &worker](
-                          const std::atomic<std::int64_t> & started_ns, const char * name) {
-    const std::int64_t start = started_ns.load(std::memory_order_acquire);
+  const auto consider = [now_ns, &max_age_ns, &worker](const WorkerSlot & slot, const char * name) {
+    const std::int64_t start = slot.started_ns.load(std::memory_order_relaxed);
     if (start > 0 && now_ns > start) {
       const std::int64_t age_ns = now_ns - start;
       if (age_ns > max_age_ns) {
@@ -412,9 +409,9 @@ Runtime::WorkerAgeInfo Runtime::maxWorkerAge() const
       }
     }
   };
-  consider(prune_started_ns_, "prune");
-  for (const auto & started_ns : heartbeat_started_ns_) {
-    consider(started_ns, "heartbeat");
+  consider(prune_slot_, "prune");
+  for (const auto & slot : heartbeat_slots_) {
+    consider(slot, "heartbeat");
   }
   return {std::chrono::nanoseconds(max_age_ns), worker};
 }
@@ -425,8 +422,7 @@ void Runtime::publishDiagnostics()
   const auto worker_age = maxWorkerAge();
   const auto transport = publisher_transport_monitor_.snapshot();
   const std::string connection_state_name(magic_enum::enum_name(state));
-  const bool worker_stalled =
-    state == livekit::ConnectionState::Connected && worker_age.max_age >= worker_stall_threshold_;
+  const bool worker_stalled = worker_age.max_age >= config_.worker_stall_threshold;
 
   if (worker_stalled) {
     if (!worker_stalled_logged_.exchange(true)) {

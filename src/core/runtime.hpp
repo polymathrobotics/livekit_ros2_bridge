@@ -17,6 +17,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <future>
 #include <memory>
@@ -70,16 +71,12 @@ public:
     rclcpp::node_interfaces::NodeTopicsInterface,
     rclcpp::node_interfaces::NodeWaitablesInterface>;
 
-  static constexpr auto kDefaultWorkerStallThreshold = std::chrono::seconds(20);
-
   Runtime(
     NodeInterfaces interfaces,
     std::unique_ptr<RoomConnection> connection,
     RuntimeConfig config,
     SubscriptionLeaseManager::Clock::duration heartbeat_lease_duration =
-      SubscriptionLeaseManager::kDefaultLeaseDuration,
-    std::chrono::milliseconds worker_stall_threshold = kDefaultWorkerStallThreshold,
-    PublisherTransportMonitor::Config publisher_transport_monitor_config = {});
+      SubscriptionLeaseManager::kDefaultLeaseDuration);
   ~Runtime();
 
   Runtime(const Runtime &) = delete;
@@ -94,11 +91,19 @@ private:
     const char * worker = "none";
   };
 
+  struct WorkerSlot
+  {
+    std::future<void> task;
+    std::atomic<std::int64_t> started_ns{0};
+  };
+
   void start(NodeInterfaces interfaces);
   void shutdown();
   void onUserPacketReceived(const livekit::UserDataPacketEvent & event);
   void startPrune();
   void startHeartbeat(SubscriptionLeaseManager::AcceptedHeartbeat heartbeat);
+  template <typename Callback>
+  void launchWorker(WorkerSlot & slot, Callback && callback);
   void onConnectionStateChanged(livekit::ConnectionState state);
   WorkerAgeInfo maxWorkerAge() const;
   void publishDiagnostics();
@@ -107,6 +112,7 @@ private:
   void runGuardedCallback(EventThrottle & throttle, const char * event_name, Callback && callback);
 
   static constexpr auto kLogThrottle = std::chrono::seconds(5);
+  static constexpr std::size_t kMaxConcurrentHeartbeatTasks = 64;
 
   rclcpp::Clock::SharedPtr clock_;
   rclcpp::Logger logger_;
@@ -120,7 +126,6 @@ private:
   std::unique_ptr<audio::AudioOutputManager> audio_output_manager_;
   RpcRouter rpc_router_;
   ConnectionWatchdog watchdog_;
-  std::chrono::milliseconds worker_stall_threshold_;
   PublisherTransportMonitor publisher_transport_monitor_;
   std::atomic<livekit::ConnectionState> connection_state_{livekit::ConnectionState::Disconnected};
   std::atomic<bool> worker_stalled_logged_{false};
@@ -129,11 +134,9 @@ private:
   rclcpp::TimerBase::SharedPtr prune_timer_;
 
   std::mutex heartbeat_tasks_mutex_;
-  std::array<std::future<void>, 64> heartbeat_tasks_;
-  std::array<std::atomic<std::int64_t>, 64> heartbeat_started_ns_{};
+  std::array<WorkerSlot, kMaxConcurrentHeartbeatTasks> heartbeat_slots_;
   // Only the mutually exclusive timer callback accesses this until shutdown drains the callback gate.
-  std::future<void> prune_task_;
-  std::atomic<std::int64_t> prune_started_ns_{0};
+  WorkerSlot prune_slot_;
 
   // Packets arrive on LiveKit SDK delegate threads, which the bridge cannot assume are serialized.
   EventThrottle unsupported_topic_throttle_{kLogThrottle};

@@ -21,6 +21,7 @@
 
 #include "audio/stream_spec.hpp"
 #include "core/access_policy.hpp"
+#include "core/publisher_transport_monitor.hpp"
 #include "core/room_connection.hpp"
 #include "core/subscription_qos.hpp"
 #include "rclcpp/node_interfaces/node_parameters_interface.hpp"
@@ -55,6 +56,8 @@ struct RuntimeConfig
   LiveKitConfig livekit;
   Watchdog watchdog;
   Rpc rpc;
+  std::chrono::milliseconds worker_stall_threshold{std::chrono::seconds(20)};
+  PublisherTransportMonitor::Config publisher_transport_monitor;
   AccessPolicy access_policy;
   SubscriptionQosConfig subscription_qos;
   video::StreamConfig video_stream;

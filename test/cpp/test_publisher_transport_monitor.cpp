@@ -64,14 +64,12 @@ std::future<livekit::SessionStats> failedFuture(const char * message)
 PublisherTransportMonitor::Config fastConfig(
   std::chrono::milliseconds poll_interval = std::chrono::milliseconds(15),
   std::chrono::milliseconds probe_timeout = std::chrono::milliseconds(60),
-  std::chrono::milliseconds failure_threshold = std::chrono::milliseconds(40),
-  std::chrono::milliseconds wait_slice = std::chrono::milliseconds(10))
+  std::chrono::milliseconds failure_threshold = std::chrono::milliseconds(40))
 {
   PublisherTransportMonitor::Config config;
   config.poll_interval = poll_interval;
   config.probe_timeout = probe_timeout;
   config.failure_threshold = failure_threshold;
-  config.wait_slice = wait_slice;
   return config;
 }
 
@@ -135,11 +133,8 @@ TEST(PublisherTransportMonitorTest, MarksFailedAfterSustainedThresholdAndRecover
 {
   std::atomic<bool> fail_probe{true};
   test_support::ScopedLogCapture logs;
-  const auto config = fastConfig(
-    std::chrono::milliseconds(10),
-    std::chrono::milliseconds(60),
-    std::chrono::milliseconds(80),
-    std::chrono::milliseconds(5));
+  const auto config =
+    fastConfig(std::chrono::milliseconds(10), std::chrono::milliseconds(60), std::chrono::milliseconds(80));
   PublisherTransportMonitor monitor(
     [&fail_probe]() -> std::optional<std::future<livekit::SessionStats>> {
       if (fail_probe.load()) {
@@ -152,9 +147,8 @@ TEST(PublisherTransportMonitorTest, MarksFailedAfterSustainedThresholdAndRecover
     rclcpp::get_logger("test_publisher_transport_monitor"),
     config);
 
-  monitor.onConnectionStateChanged(livekit::ConnectionState::Connected);
   const auto start = std::chrono::steady_clock::now();
-  monitor.start();
+  monitor.onConnectionStateChanged(livekit::ConnectionState::Connected);
 
   ASSERT_TRUE(test_support::waitUntil(
     [&monitor, &logs]() {
@@ -190,7 +184,6 @@ TEST(PublisherTransportMonitorTest, TreatsProbeExceptionsAsStatsUnavailable)
       fastConfig());
 
     sync_monitor.onConnectionStateChanged(livekit::ConnectionState::Connected);
-    sync_monitor.start();
     ASSERT_TRUE(
       test_support::waitUntil([&sync_monitor]() { return sync_monitor.snapshot().failed; }, std::chrono::seconds(2)));
     sync_monitor.stop();
@@ -212,7 +205,6 @@ TEST(PublisherTransportMonitorTest, TreatsProbeExceptionsAsStatsUnavailable)
       fastConfig());
 
     async_monitor.onConnectionStateChanged(livekit::ConnectionState::Connected);
-    async_monitor.start();
     ASSERT_TRUE(
       test_support::waitUntil([&async_monitor]() { return async_monitor.snapshot().failed; }, std::chrono::seconds(2)));
     async_monitor.stop();
@@ -240,12 +232,10 @@ TEST(PublisherTransportMonitorTest, RetainsTimedOutProbeFutureAndMarksStatsUnava
       return pending_promises.back().get_future();
     },
     rclcpp::get_logger("test_publisher_transport_monitor"),
-    fastConfig(
-      std::chrono::milliseconds(10), kProbeTimeout, std::chrono::milliseconds(40), std::chrono::milliseconds(5)));
+    fastConfig(std::chrono::milliseconds(10), kProbeTimeout, std::chrono::milliseconds(40)));
 
   const auto start = std::chrono::steady_clock::now();
   timeout_monitor.onConnectionStateChanged(livekit::ConnectionState::Connected);
-  timeout_monitor.start();
   ASSERT_TRUE(test_support::waitUntil(
     [&timeout_monitor]() { return timeout_monitor.snapshot().failed; }, std::chrono::seconds(2)));
   const auto elapsed = std::chrono::steady_clock::now() - start;
@@ -267,7 +257,6 @@ TEST(PublisherTransportMonitorTest, HandlesInvalidFutureAsStatsUnavailable)
     fastConfig());
 
   monitor.onConnectionStateChanged(livekit::ConnectionState::Connected);
-  monitor.start();
   ASSERT_TRUE(test_support::waitUntil([&monitor]() { return monitor.snapshot().failed; }, std::chrono::seconds(2)));
   monitor.stop();
   EXPECT_EQ(monitor.snapshot().state, PublisherTransportHealth::StatsUnavailable);
@@ -298,14 +287,9 @@ TEST(PublisherTransportMonitorTest, DiscardsStaleGenerationProbeResult)
         makeTransportStats(livekit::IceTransportState::Connected, livekit::DtlsTransportState::Connected));
     },
     rclcpp::get_logger("test_publisher_transport_monitor"),
-    fastConfig(
-      std::chrono::milliseconds(10),
-      std::chrono::milliseconds(200),
-      std::chrono::milliseconds(0),
-      std::chrono::milliseconds(5)));
+    fastConfig(std::chrono::milliseconds(10), std::chrono::milliseconds(200), std::chrono::milliseconds(0)));
 
   monitor.onConnectionStateChanged(livekit::ConnectionState::Connected);
-  monitor.start();
   ASSERT_TRUE(
     test_support::waitUntil([&first_probe_started]() { return first_probe_started.load(); }, std::chrono::seconds(2)));
 
@@ -338,7 +322,6 @@ TEST(PublisherTransportMonitorTest, ClearsFailureWhenConnectionLeavesConnected)
     fastConfig());
 
   monitor.onConnectionStateChanged(livekit::ConnectionState::Connected);
-  monitor.start();
   ASSERT_TRUE(test_support::waitUntil([&monitor]() { return monitor.snapshot().failed; }, std::chrono::seconds(2)));
   EXPECT_EQ(monitor.snapshot().state, PublisherTransportHealth::DtlsFailed);
 
@@ -373,14 +356,9 @@ TEST(PublisherTransportMonitorTest, StopsPromptlyWhileProbeIsHung)
       return pending_promises->back().get_future();
     },
     rclcpp::get_logger("test_publisher_transport_monitor"),
-    fastConfig(
-      std::chrono::milliseconds(10),
-      std::chrono::seconds(30),
-      std::chrono::seconds(30),
-      std::chrono::milliseconds(20)));
+    fastConfig(std::chrono::milliseconds(10), std::chrono::seconds(30), std::chrono::seconds(30)));
 
   monitor->onConnectionStateChanged(livekit::ConnectionState::Connected);
-  monitor->start();
   ASSERT_TRUE(test_support::waitUntil([probe_started]() { return probe_started->load(); }, std::chrono::seconds(2)));
 
   ASSERT_TRUE(test_support::finishesWithin(std::chrono::milliseconds(500), [monitor]() { monitor->stop(); }));

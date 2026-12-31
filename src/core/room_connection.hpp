@@ -190,10 +190,7 @@ public:
     const std::string & destination_identity) = 0;
 
   // Starts an async session-stats probe when connected; returns std::nullopt when not connected.
-  virtual std::optional<std::future<livekit::SessionStats>> requestSessionStats()
-  {
-    return std::nullopt;
-  }
+  virtual std::optional<std::future<livekit::SessionStats>> requestSessionStats() = 0;
 };
 
 std::unique_ptr<RoomConnection> createRoomConnection();

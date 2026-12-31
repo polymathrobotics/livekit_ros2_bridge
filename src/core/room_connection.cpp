@@ -624,13 +624,7 @@ public:
       }
     });
 
-    try {
-      return room->getStats();
-    } catch (...) {
-      std::promise<livekit::SessionStats> failed;
-      failed.set_exception(std::current_exception());
-      return failed.get_future();
-    }
+    return room->getStats();
   }
 
 private:

@@ -225,8 +225,7 @@ RuntimeHarness makeRuntimeHarness(
   const rclcpp::NodeOptions & options,
   ConfigureConnectionT configure_room_connection,
   SubscriptionLeaseManager::Clock::duration heartbeat_lease_duration = SubscriptionLeaseManager::kDefaultLeaseDuration,
-  std::chrono::milliseconds worker_stall_threshold = Runtime::kDefaultWorkerStallThreshold,
-  PublisherTransportMonitor::Config publisher_transport_monitor_config = {})
+  const std::function<void(RuntimeConfig &)> & configure_config = {})
 {
   RuntimeHarness harness;
   harness.node = std::make_shared<rclcpp::Node>(nextNodeName("runtime_test_node"), options);
@@ -237,13 +236,11 @@ RuntimeHarness makeRuntimeHarness(
   configure_room_connection(*room_connection);
 
   RuntimeConfig config = loadRuntimeConfig(harness.node->get_node_parameters_interface());
-  harness.runtime = std::make_unique<Runtime>(
-    *harness.node,
-    std::move(room_connection),
-    std::move(config),
-    heartbeat_lease_duration,
-    worker_stall_threshold,
-    publisher_transport_monitor_config);
+  if (configure_config) {
+    configure_config(config);
+  }
+  harness.runtime =
+    std::make_unique<Runtime>(*harness.node, std::move(room_connection), std::move(config), heartbeat_lease_duration);
   return harness;
 }
 
@@ -1226,14 +1223,14 @@ TEST_F(RuntimeTest, RejectsNonPositiveWorkerStallThreshold)
       makeStaticTokenOptions(),
       [](FakeRoomConnection &) {},
       SubscriptionLeaseManager::kDefaultLeaseDuration,
-      std::chrono::milliseconds::zero()),
+      [](RuntimeConfig & config) { config.worker_stall_threshold = std::chrono::milliseconds::zero(); }),
     std::invalid_argument);
   EXPECT_THROW(
     makeRuntimeHarness(
       makeStaticTokenOptions(),
       [](FakeRoomConnection &) {},
       SubscriptionLeaseManager::kDefaultLeaseDuration,
-      std::chrono::milliseconds(-1)),
+      [](RuntimeConfig & config) { config.worker_stall_threshold = std::chrono::milliseconds(-1); }),
     std::invalid_argument);
 }
 
@@ -1257,7 +1254,7 @@ TEST_F(RuntimeTest, DiagnosticsReportWorkerStalledAndRecover)
       };
     },
     SubscriptionLeaseManager::kDefaultLeaseDuration,
-    std::chrono::milliseconds(50));
+    [](RuntimeConfig & config) { config.worker_stall_threshold = std::chrono::milliseconds(50); });
   std::once_flag release_flag;
   const auto release_once = [&]() { std::call_once(release_flag, [&]() { release_worker.set_value(); }); };
   // Declared after harness so the blocked worker is released before ~Runtime() joins it.
@@ -1333,7 +1330,7 @@ TEST_F(RuntimeTest, DiagnosticsReportPruneWorkerStalledAndRecover)
       };
     },
     std::chrono::milliseconds(500),
-    std::chrono::milliseconds(50));
+    [](RuntimeConfig & config) { config.worker_stall_threshold = std::chrono::milliseconds(50); });
   std::once_flag release_flag;
   const auto release_once = [&]() { std::call_once(release_flag, [&]() { release_prune.set_value(); }); };
   // Declared after harness so the blocked prune worker is released before ~Runtime() joins it.
@@ -1396,11 +1393,6 @@ TEST_F(RuntimeTest, DiagnosticsReportPruneWorkerStalledAndRecover)
 TEST_F(RuntimeTest, DiagnosticsReportPublisherTransportFailureAndClear)
 {
   std::atomic<bool> fail_transport{true};
-  PublisherTransportMonitor::Config monitor_config;
-  monitor_config.poll_interval = std::chrono::milliseconds(15);
-  monitor_config.probe_timeout = std::chrono::milliseconds(50);
-  monitor_config.failure_threshold = std::chrono::milliseconds(30);
-  monitor_config.wait_slice = std::chrono::milliseconds(10);
 
   auto harness = makeRuntimeHarness(
     makeStaticTokenOptions(),
@@ -1419,8 +1411,11 @@ TEST_F(RuntimeTest, DiagnosticsReportPublisherTransportFailureAndClear)
       };
     },
     SubscriptionLeaseManager::kDefaultLeaseDuration,
-    Runtime::kDefaultWorkerStallThreshold,
-    monitor_config);
+    [](RuntimeConfig & config) {
+      config.publisher_transport_monitor.poll_interval = std::chrono::milliseconds(15);
+      config.publisher_transport_monitor.probe_timeout = std::chrono::milliseconds(50);
+      config.publisher_transport_monitor.failure_threshold = std::chrono::milliseconds(30);
+    });
 
   std::vector<diagnostic_msgs::msg::DiagnosticArray> received;
   auto subscription = harness.node->create_subscription<diagnostic_msgs::msg::DiagnosticArray>(

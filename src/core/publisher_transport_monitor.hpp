@@ -56,7 +56,6 @@ public:
     std::chrono::milliseconds poll_interval{std::chrono::seconds(10)};
     std::chrono::milliseconds probe_timeout{std::chrono::seconds(5)};
     std::chrono::milliseconds failure_threshold{std::chrono::seconds(30)};
-    std::chrono::milliseconds wait_slice{std::chrono::milliseconds(100)};
   };
 
   struct Snapshot
@@ -78,7 +77,6 @@ public:
   PublisherTransportMonitor(PublisherTransportMonitor &&) = delete;
   PublisherTransportMonitor & operator=(PublisherTransportMonitor &&) = delete;
 
-  void start();
   void stop();
   void onConnectionStateChanged(livekit::ConnectionState state);
   Snapshot snapshot() const;
@@ -91,7 +89,6 @@ private:
     bool resolved = true;
   };
 
-  std::optional<std::future<livekit::SessionStats>> invokeProbe() const;
   ProbeResult waitForProbeResult(std::future<livekit::SessionStats> & future, std::uint64_t generation);
   void clearFailureLocked();
   void run();
@@ -102,9 +99,6 @@ private:
 
   mutable std::mutex mutex_;
   std::condition_variable wake_;
-  std::condition_variable stopped_;
-  bool started_ = false;
-  bool stopping_ = false;
   bool stop_requested_ = false;
   bool connected_ = false;
   std::uint64_t connection_generation_ = 0;
