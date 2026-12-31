@@ -117,7 +117,7 @@ void TrackPublisher::capture(const livekit::AudioFrame & frame, const CallbackGa
   if (stopped()) {
     return;
   }
-  if (frame.numChannels() <= 0 || frame.samplesPerChannel() <= 0) {
+  if (frame.sampleRate() <= 0 || frame.numChannels() <= 0 || frame.samplesPerChannel() <= 0) {
     return;
   }
   if (

@@ -149,6 +149,8 @@ public:
     if (notifications) {
       notifications->close();
     }
+    dropped_task = {};
+    dropped_on_idle = {};
     if (worker.joinable()) {
       worker.join();
     }

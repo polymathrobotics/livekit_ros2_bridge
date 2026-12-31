@@ -167,6 +167,7 @@ TEST(FrameSenderTest, MoveOnlyPayloadsDestroyImmediatelyOnDropAndOutsideMutexBef
   std::weak_ptr<FrameSender> weak_sender = sender;
 
   ASSERT_TRUE(test_support::finishesWithin(kHangTimeout, [sender, state, weak_sender]() {
+    const ScopeExit close_sender([sender]() { sender->close(); });
     auto entered_future = state->entered.get_future();
     {
       const ScopeExit unblock([state]() { state->unblock(); });
@@ -212,7 +213,6 @@ TEST(FrameSenderTest, MoveOnlyPayloadsDestroyImmediatelyOnDropAndOutsideMutexBef
         return state->events.size() == 2U && !sender->busy();
       },
       kHangTimeout);
-    sender->close();
   }));
 
   EXPECT_TRUE(state->active_accepted.load());
@@ -345,6 +345,7 @@ TEST(FrameSenderTest, ReentrantTrySendFromRestartDropIsAdmittedAndThrowingCallba
   std::weak_ptr<FrameSender> weak_sender = sender;
 
   ASSERT_TRUE(test_support::finishesWithin(kHangTimeout, [sender, state, weak_sender]() {
+    const ScopeExit close_sender([sender]() { sender->close(); });
     auto entered_future = state->entered.get_future();
     {
       const ScopeExit unblock([state]() { state->unblock(); });
@@ -381,7 +382,6 @@ TEST(FrameSenderTest, ReentrantTrySendFromRestartDropIsAdmittedAndThrowingCallba
       sender->trySend([state](CallbackGate &) { state->subsequent_ran = true; }, [](const std::string &) {});
     state->second_wait_ok = test_support::waitUntil(
       [state, sender]() { return state->subsequent_ran.load() && !sender->busy(); }, kHangTimeout);
-    sender->close();
   }));
 
   EXPECT_TRUE(state->active_accepted.load());
@@ -461,6 +461,8 @@ TEST(FrameSenderTest, CloseSuppressesPendingRestartDropAndClearsBusy)
   auto released = release->get_future().share();
   auto release_once = std::make_shared<std::atomic<bool>>(false);
   auto restart_drop_called = std::make_shared<std::atomic<bool>>(false);
+  auto on_idle_dropped = std::make_shared<std::promise<void>>();
+  auto on_idle_dropped_future = on_idle_dropped->get_future();
   const auto unblock_send = [release, release_once]() {
     if (!release_once->exchange(true)) {
       release->set_value();
@@ -478,11 +480,19 @@ TEST(FrameSenderTest, CloseSuppressesPendingRestartDropAndClearsBusy)
 
   sender->endRun();
   EXPECT_FALSE(sender->trySend(
-    [](CallbackGate &) {}, [](const std::string &) {}, [restart_drop_called]() { *restart_drop_called = true; }));
+    [](CallbackGate &) {},
+    [](const std::string &) {},
+    [restart_drop_called,
+     sentinel = std::shared_ptr<void>(nullptr, [on_idle_dropped](void *) { on_idle_dropped->set_value(); })]() {
+      (void)sentinel;
+      *restart_drop_called = true;
+    }));
+  EXPECT_EQ(on_idle_dropped_future.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
 
   test_support::DetachedTask close_task([sender]() { sender->close(); });
   ASSERT_TRUE(close_task.waitForStart(kHangTimeout));
-  EXPECT_FALSE(close_task.waitFor(std::chrono::milliseconds(50)));
+  ASSERT_EQ(on_idle_dropped_future.wait_for(kHangTimeout), std::future_status::ready);
+  EXPECT_FALSE(close_task.ready());
   unblock_send();
   ASSERT_TRUE(close_task.waitFor(std::chrono::seconds(2)));
   close_task.get();

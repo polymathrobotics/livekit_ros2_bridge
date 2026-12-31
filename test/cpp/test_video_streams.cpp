@@ -802,17 +802,14 @@ GstElementPtr startWithAppSrc(GStreamerStream & stream)
 
 TEST_F(StreamTest, PassthroughRetiresAPendingPublishBeforeStopOrRestart)
 {
-  struct PublishState
+  struct PublishSync
   {
-    FakeRoomConnection connection;
     std::promise<void> publishing;
     std::promise<void> release;
     std::shared_future<void> released = release.get_future().share();
     std::atomic<bool> release_once{false};
     std::atomic<int> requests{0};
     std::atomic<int> feedback_reads{0};
-    std::optional<TrackPublisher> publisher;
-    PipelineCallbacks callbacks;
 
     void unblock()
     {
@@ -820,6 +817,14 @@ TEST_F(StreamTest, PassthroughRetiresAPendingPublishBeforeStopOrRestart)
         release.set_value();
       }
     }
+  };
+
+  struct PublishState
+  {
+    std::shared_ptr<PublishSync> sync = std::make_shared<PublishSync>();
+    FakeRoomConnection connection;
+    std::optional<TrackPublisher> publisher;
+    PipelineCallbacks callbacks;
   };
 
   enum class Action
@@ -831,61 +836,50 @@ TEST_F(StreamTest, PassthroughRetiresAPendingPublishBeforeStopOrRestart)
   for (const auto action : {Action::Stop, Action::Restart, Action::RestartThenStop}) {
     SCOPED_TRACE(static_cast<int>(action));
     auto state = std::make_shared<PublishState>();
-    const ScopeExit ensure_unblocked([state]() { state->unblock(); });
-    state->connection.state->publish_video_track_hook = [weak_state =
-                                                           std::weak_ptr<PublishState>(state)](const auto &) {
-      const auto locked = weak_state.lock();
-      if (!locked) {
-        return;
-      }
-      locked->publishing.set_value();
-      EXPECT_EQ(locked->released.wait_for(kHangTimeout), std::future_status::ready);
+    auto sync = state->sync;
+    const ScopeExit ensure_unblocked([sync]() { sync->unblock(); });
+    state->connection.state->publish_video_track_hook = [sync](const auto &) {
+      sync->publishing.set_value();
+      EXPECT_EQ(sync->released.wait_for(kHangTimeout), std::future_status::ready);
     };
     const bool expect_request = action == Action::Restart;
-    state->publisher.emplace(
-      state->connection, makePassthroughSpec(kH264AppSrc), [state_ptr = state.get()](const auto &) {
-        ++state_ptr->feedback_reads;
-        return livekit::EncodedVideoSource::Feedback{};
-      });
-    state->callbacks = TrackPublisherTestAccess::encodedCallbacks(
-      *state->publisher, [weak_state = std::weak_ptr<PublishState>(state)]() {
-        if (const auto locked = weak_state.lock()) {
-          ++locked->requests;
-        }
-      });
+    state->publisher.emplace(state->connection, makePassthroughSpec(kH264AppSrc), [sync](const auto &) {
+      ++sync->feedback_reads;
+      return livekit::EncodedVideoSource::Feedback{};
+    });
+    state->callbacks = TrackPublisherTestAccess::encodedCallbacks(*state->publisher, [sync]() { ++sync->requests; });
 
     state->callbacks.on_encoded_frame(makeEncodedFrame(true), false);
-    ASSERT_EQ(state->publishing.get_future().wait_for(kHangTimeout), std::future_status::ready);
+    ASSERT_EQ(sync->publishing.get_future().wait_for(kHangTimeout), std::future_status::ready);
     ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(2), [state]() { state->callbacks.on_stopped(); }));
     if (action != Action::Stop) {
       state->publisher->awaitKeyFrame();
       // The replacement sends only this delta until the bridge asks for a keyframe.
       state->callbacks.on_encoded_frame(makeEncodedFrame(false), false);
-      EXPECT_EQ(state->requests.load(), 0);
+      EXPECT_EQ(sync->requests.load(), 0);
       if (action == Action::RestartThenStop) {
         ASSERT_TRUE(
           test_support::finishesWithin(std::chrono::seconds(2), [state]() { state->callbacks.on_stopped(); }));
       }
     }
-    state->unblock();
+    sync->unblock();
 
     ASSERT_TRUE(test_support::waitUntil([&]() {
-      return TrackPublisherTestAccess::senderIdle(*state->publisher) &&
-             (!expect_request || state->requests.load() != 0);
+      return TrackPublisherTestAccess::senderIdle(*state->publisher) && (!expect_request || sync->requests.load() != 0);
     }));
     if (expect_request) {
-      EXPECT_EQ(state->feedback_reads.load(), 0);
-      EXPECT_EQ(state->requests.load(), 1);
+      EXPECT_EQ(sync->feedback_reads.load(), 0);
+      EXPECT_EQ(sync->requests.load(), 1);
       state->callbacks.on_encoded_frame(makeEncodedFrame(true), false);
-      EXPECT_TRUE(test_support::waitUntil([&]() { return state->feedback_reads.load() == 1; }));
+      EXPECT_TRUE(test_support::waitUntil([&]() { return sync->feedback_reads.load() == 1; }));
     }
     state->callbacks = {};
     state->publisher.reset();
 
     if (!expect_request) {
-      EXPECT_EQ(state->feedback_reads.load(), 0);
+      EXPECT_EQ(sync->feedback_reads.load(), 0);
     }
-    EXPECT_EQ(state->requests.load(), expect_request ? 1 : 0);
+    EXPECT_EQ(sync->requests.load(), expect_request ? 1 : 0);
   }
 }
 
