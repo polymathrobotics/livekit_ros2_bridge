@@ -491,6 +491,9 @@ void GStreamerPipeline::stop()
     (void)gst_element_get_state(pipeline_.get(), nullptr, nullptr, GST_CLOCK_TIME_NONE);
   }
   stopCallbacksAndWait();
+  if (callbacks_.on_stopped) {
+    callbacks_.on_stopped();
+  }
 
   appsrc_.reset();
   pipeline_.reset();
@@ -544,7 +547,7 @@ GstFlowReturn GStreamerPipeline::onSample(GstAppSink * sink)
   }
 
   try {
-    callbacks_.on_frame(frame, timestamp_us);
+    callbacks_.on_frame(std::move(frame), timestamp_us);
     return GST_FLOW_OK;
   } catch (const std::exception & exc) {
     callbacks_.on_capture_failed(exc.what());

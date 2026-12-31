@@ -14,6 +14,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -24,12 +25,23 @@
 #include "audio/track_publisher.hpp"
 #include "gtest/gtest.h"
 #include "livekit/audio_frame.h"
+#include "support/detached_task.hpp"
 #include "support/fake_room_connection.hpp"
 #include "support/ros_test_support.hpp"
 #include "support/scoped_log_capture.hpp"
+#include "utils/callback_gate.hpp"
 
 namespace livekit_ros2_bridge::audio
 {
+
+struct TrackPublisherTestAccess
+{
+  static void capture(TrackPublisher & publisher, const livekit::AudioFrame & frame, const CallbackGate * run)
+  {
+    publisher.capture(frame, run);
+  }
+};
+
 namespace
 {
 
@@ -95,6 +107,75 @@ TEST(AudioTrackPublisherTest, ExpiryStopsPublishAndCaptureUntilRenewal)
   publisher.capture(makeFrame());
   EXPECT_EQ(logs.countLines({"audio_stream_frame_captured"}), 1U);
   EXPECT_EQ(connection.state->published_audio_track_names.size(), 1U);
+}
+
+TEST(AudioTrackPublisherTest, ExpiryInterruptsAMultiSecondAudioBuffer)
+{
+  using Clock = std::chrono::steady_clock;
+  test_support::ScopedLogCapture logs;
+  ForwardingLease lease;
+  const auto capture_until_expiry = [lease]() mutable {
+    FakeRoomConnection connection;
+    TrackPublisher publisher(
+      connection,
+      makeSpec("other_audio:long", "lkros.audio.other.long"),
+      TrackPublisher::kDefaultPublishRetryInterval,
+      lease);
+    // Start the lease at publication so setup time cannot use up the capture window.
+    connection.state->publish_audio_track_hook = [lease](const std::string &) mutable {
+      lease.setExpiry(Clock::now() + std::chrono::milliseconds(300));
+    };
+
+    publisher.capture(makeFrame(48000, 2, 3 * 48000));
+  };
+  ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(2), capture_until_expiry));
+  EXPECT_TRUE(lease.expired()) << "Capture dropped the buffer before expiry.";
+  EXPECT_EQ(logs.countLines({"audio_stream_capture_failed_drop"}), 0U);
+  EXPECT_EQ(logs.countLines({"audio_stream_frame_captured"}), 0U);
+}
+
+TEST(AudioTrackPublisherTest, ClosingCallbackGateInterruptsAMultiSecondAudioBuffer)
+{
+  test_support::ScopedLogCapture logs;
+  auto run = std::make_shared<CallbackGate>();
+  auto published = std::make_shared<std::promise<void>>();
+  auto published_future = published->get_future();
+
+  const test_support::DetachedTask capture_task([run, published]() {
+    FakeRoomConnection connection;
+    TrackPublisher publisher(connection, makeSpec("other_audio:gate_closed", "lkros.audio.other.gate_closed"));
+    connection.state->publish_audio_track_hook = [published](const std::string &) { published->set_value(); };
+
+    TrackPublisherTestAccess::capture(publisher, makeFrame(48000, 2, 3 * 48000), run.get());
+  });
+
+  ASSERT_EQ(published_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  EXPECT_FALSE(capture_task.ready());
+  run->close();
+  ASSERT_TRUE(capture_task.waitFor(std::chrono::seconds(2))) << "Capture did not stop when callback gate closed.";
+  capture_task.get();
+  EXPECT_EQ(logs.countLines({"audio_stream_capture_failed_drop"}), 0U);
+  EXPECT_EQ(logs.countLines({"audio_stream_frame_captured"}), 0U);
+}
+
+TEST(AudioTrackPublisherTest, InvalidOrUndersizedAudioFrameIsDroppedBeforePublish)
+{
+  test_support::ScopedLogCapture logs;
+  FakeRoomConnection connection;
+  TrackPublisher publisher(connection, makeSpec("other_audio:invalid", "lkros.audio.other.invalid"));
+
+  // Default-constructed frame has non-positive dimensions.
+  publisher.capture(livekit::AudioFrame{});
+  EXPECT_TRUE(connection.state->published_audio_track_names.empty());
+  EXPECT_EQ(logs.countLines({"audio_stream_capture_failed_drop"}), 0U);
+
+  // Buffer smaller than num_channels * samples_per_channel logs a drop without publishing.
+  livekit::AudioFrame undersized = makeFrame(48000, 2, 480);
+  undersized.data().resize(10);
+  publisher.capture(undersized);
+  EXPECT_TRUE(connection.state->published_audio_track_names.empty());
+  EXPECT_EQ(logs.countLines({"audio_stream_capture_failed_drop"}), 1U);
 }
 
 TEST(AudioTrackPublisherTest, PublishOptionsFlowThroughToRoomConnection)

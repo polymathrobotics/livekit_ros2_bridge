@@ -14,6 +14,7 @@
 
 #include "audio/track_publisher.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -39,6 +40,9 @@ const auto kLogger = rclcpp::get_logger("livekit_ros2_bridge.audio_track_publish
 // deliberate exception for a GStreamer producer. A capture tie-up is recovered by
 // dropping frames (see capture()), never by tearing down the pipeline.
 constexpr int kAudioSourceQueueSizeMs = 100;
+static_assert(
+  kAudioSourceQueueSizeMs >= 10 && kAudioSourceQueueSizeMs % 10 == 0,
+  "kAudioSourceQueueSizeMs must be a positive multiple of 10 ms");
 constexpr auto kFailureLogInterval = std::chrono::seconds(1);
 
 void tryUnpublish(RoomConnection & connection, const std::shared_ptr<livekit::LocalAudioTrack> & track) noexcept
@@ -84,19 +88,43 @@ TrackPublisher::~TrackPublisher()
 PipelineCallbacks TrackPublisher::makePipelineCallbacks(
   std::function<bool()> is_shutdown, std::function<void(const std::string & reason)> on_failed)
 {
-  return PipelineCallbacks{
-    std::move(is_shutdown),
-    [this](const livekit::AudioFrame & frame) { capture(frame); },
-    [this](const std::string & error) { onSampleUnpackFailed(error); },
-    [this](const std::string & error) { onCaptureFailed(error); },
-    std::move(on_failed),
+  PipelineCallbacks callbacks;
+  callbacks.is_shutdown = std::move(is_shutdown);
+  callbacks.on_capture_failed = [this](const std::string & error) { onCaptureFailed(error); };
+  std::function<void(const std::string &)> on_async_failed = [this, on_failed](const std::string & error) {
+    on_failed(error);
+    onCaptureFailed(error);
   };
+  callbacks.on_frame = [this, on_async_failed = std::move(on_async_failed)](livekit::AudioFrame frame) {
+    if (!lease_.expired()) {
+      sender_.trySend([this, frame = std::move(frame)](CallbackGate & run) { capture(frame, &run); }, on_async_failed);
+    }
+  };
+  callbacks.on_unpack_failed = [this](const std::string & error) { onSampleUnpackFailed(error); };
+  callbacks.on_failed = std::move(on_failed);
+  callbacks.on_stopped = [this]() { sender_.endRun(); };
+  return callbacks;
 }
 
 void TrackPublisher::capture(const livekit::AudioFrame & frame)
 {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (closed_ || lease_.expired()) {
+  capture(frame, nullptr);
+}
+
+void TrackPublisher::capture(const livekit::AudioFrame & frame, const CallbackGate * run)
+{
+  const auto stopped = [&]() { return closed_ || lease_.expired() || (run != nullptr && run->isClosed()); };
+  if (stopped()) {
+    return;
+  }
+  if (frame.sampleRate() <= 0 || frame.numChannels() <= 0 || frame.samplesPerChannel() <= 0) {
+    return;
+  }
+  if (
+    static_cast<std::size_t>(frame.samplesPerChannel()) >
+    frame.data().size() / static_cast<std::size_t>(frame.numChannels()))
+  {
+    logTransientFailure("audio_stream_capture_failed_drop", "audio frame buffer smaller than declared dimensions");
     return;
   }
 
@@ -121,6 +149,9 @@ void TrackPublisher::capture(const livekit::AudioFrame & frame)
     try {
       auto source =
         std::make_shared<livekit::AudioSource>(frame.sampleRate(), frame.numChannels(), kAudioSourceQueueSizeMs);
+      if (stopped()) {
+        return;
+      }
       auto track = connection_.publishAudioTrack(spec_.track_name, source, spec_.publish_options);
       source_ = std::move(source);
       track_ = std::move(track);
@@ -130,22 +161,40 @@ void TrackPublisher::capture(const livekit::AudioFrame & frame)
       logTransientFailure("audio_stream_publish_failed_retry", exc.what());
       return;
     }
+  }
 
-    // Publishing can block past the deadline.
-    if (lease_.expired()) {
-      return;
-    }
+  if (stopped()) {
+    return;
   }
 
   try {
-    source_->captureFrame(frame);
+    // The SDK drains large buffers one queue at a time. Submit those slices separately
+    // so expiry or shutdown can interrupt a long sample. A timeout can leave a send pending.
+    const int samples_per_10ms = std::max(1, frame.sampleRate() / 100);
+    const int slice_size = samples_per_10ms * (kAudioSourceQueueSizeMs / 10);
+    for (int offset = 0; offset < frame.samplesPerChannel();) {
+      if (stopped()) {
+        return;
+      }
+      const int count = std::min(slice_size, frame.samplesPerChannel() - offset);
+      if (count == frame.samplesPerChannel()) {
+        source_->captureFrame(frame, 0);
+      } else {
+        const auto channels = static_cast<std::ptrdiff_t>(frame.numChannels());
+        const auto first = frame.data().begin() + offset * channels;
+        const auto last = first + count * channels;
+        source_->captureFrame({{first, last}, frame.sampleRate(), frame.numChannels(), count}, 0);
+      }
+      offset += count;
+    }
   } catch (const std::exception & exc) {
-    // captureFrame can time out when the LiveKit sink is backpressured; drop this
-    // frame but keep the pipeline and track alive rather than failing the stream.
     logTransientFailure("audio_stream_capture_failed_drop", exc.what());
     return;
   }
 
+  if (stopped()) {
+    return;
+  }
   if (!captured_frame_logged_) {
     LogEvent(kLogger, "audio_stream_frame_captured")
       .fieldOr("stream_key", spec_.stream_key)
@@ -174,34 +223,16 @@ void TrackPublisher::logTransientFailure(const char * event_name, const std::str
 
 void TrackPublisher::close()
 {
-  // Stop streams outside mutex_; their callbacks can re-enter this publisher.
-  std::unique_ptr<GStreamerStream> gstreamer_stream;
-  std::shared_ptr<livekit::AudioSource> source;
-  std::shared_ptr<livekit::LocalAudioTrack> track;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (closed_) {
-      return;
-    }
-
-    captured_frame_logged_ = false;
-    closed_ = true;
-    gstreamer_stream = std::move(gstreamer_stream_);
-    source = std::move(source_);
-    track = std::move(track_);
+  closed_ = true;
+  if (gstreamer_stream_ != nullptr) {
+    gstreamer_stream_->close();
   }
-
-  if (gstreamer_stream != nullptr) {
-    gstreamer_stream->close();
-  }
-  tryUnpublish(connection_, track);
-  track.reset();
-  source.reset();
+  sender_.close();
+  tryUnpublish(connection_, std::exchange(track_, nullptr));
 }
 
 void TrackPublisher::onSampleUnpackFailed(const std::string & error)
 {
-  std::lock_guard<std::mutex> lock(mutex_);
   if (closed_) {
     return;
   }
@@ -214,7 +245,6 @@ void TrackPublisher::onSampleUnpackFailed(const std::string & error)
 
 void TrackPublisher::onCaptureFailed(const std::string & error)
 {
-  std::lock_guard<std::mutex> lock(mutex_);
   if (closed_) {
     return;
   }
@@ -227,7 +257,6 @@ void TrackPublisher::onCaptureFailed(const std::string & error)
 
 void TrackPublisher::onRestartFailed(const std::string & error)
 {
-  std::lock_guard<std::mutex> lock(mutex_);
   if (closed_) {
     return;
   }
