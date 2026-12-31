@@ -28,9 +28,11 @@
 #include "gtest/gtest.h"
 #include "livekit/encoded_video_source.h"
 #include "livekit/video_frame.h"
+#include "rcutils/logging.h"
 #include "support/fake_room_connection.hpp"
 #include "support/ros_test_support.hpp"
 #include "support/scoped_log_capture.hpp"
+#include "utils/scope_exit.hpp"
 #include "video/gstreamer_pipeline.hpp"
 #include "video/track_publisher.hpp"
 
@@ -161,6 +163,31 @@ TEST(TrackPublisherTest, RepublishesOnSizeChangeAndUnpublishesOnDestruction)
       "publish_video_track:lkros.video.camera.lifecycle",
       "unpublish_video_track:lkros.video.camera.lifecycle",
     }));
+}
+
+TEST(TrackPublisherTest, ExpiryStopsRawFramesDuringPublishAndResizeUntilRenewal)
+{
+  test_support::ScopedLogCapture logs;
+  FakeRoomConnection connection;
+  ForwardingLease lease;
+  TrackPublisher publisher(connection, makeSpec("stream:expiry", "lkros.video.expiry"), nullptr, nullptr, lease);
+  const auto expire = [&](const std::string &) { lease.setExpiry(std::chrono::steady_clock::now()); };
+  connection.state->publish_video_track_hook = expire;
+  publisher.capture(makeFrame(2, 2), 1000);
+  ASSERT_EQ(connection.state->publishedVideoTrackCount(), 1U);
+  publisher.capture(makeFrame(2, 2), 2000);
+  publisher.capture(makeFrame(4, 4), 2500);
+
+  lease.setExpiry(std::chrono::steady_clock::time_point::max());
+  publisher.capture(makeFrame(2, 2), 3000);
+  EXPECT_EQ(logs.fieldValues({"video_stream_frame_captured"}, "timestamp_us"), std::vector<std::string>{"3000"});
+
+  // A resize may block unpublishing the old track. Check again before publishing its replacement.
+  connection.state->unpublish_video_track_hook = expire;
+  publisher.capture(makeFrame(4, 4), 4000);
+  EXPECT_EQ(connection.state->unpublished_video_track_names, std::vector<std::string>{"lkros.video.expiry"});
+  EXPECT_TRUE(lease.expired());
+  EXPECT_EQ(connection.state->publishedVideoTrackCount(), 1U);
 }
 
 TEST(TrackPublisherTest, EnablesUserTimestampFrameMetadataForPublishedVideo)
@@ -328,6 +355,66 @@ TEST(TrackPublisherTest, PassthroughPublishesEncodedSourceOnFirstKeyFrame)
   EXPECT_EQ(
     logs.fieldValues({"video_stream_passthrough_waiting_for_key_frame", "stream_key=stream:passthrough"}, "count"),
     std::vector<std::string>{"1"});
+}
+
+TEST(TrackPublisherTest, PassthroughWaitsForAFreshKeyFrameAfterLeaseRenewal)
+{
+  FakeRoomConnection connection;
+  ForwardingLease lease;
+  TrackPublisher publisher(
+    connection, makePassthroughSpec("stream:expiry", "lkros.video.expiry"), nullptr, nullptr, lease);
+  int requests = 0;
+  const auto request_key_frame = [&]() { ++requests; };
+  lease.setExpiry(std::chrono::steady_clock::now());
+  EXPECT_FALSE(publisher.captureEncoded(makeEncodedFrame(true, 64, 48), request_key_frame));
+  EXPECT_EQ(connection.state->publishedVideoTrackCount(), 0U);
+
+  lease.setExpiry(std::chrono::steady_clock::time_point::max());
+  connection.state->publish_video_track_hook = [&](const std::string &) {
+    lease.setExpiry(std::chrono::steady_clock::now());
+  };
+  EXPECT_FALSE(publisher.captureEncoded(makeEncodedFrame(true, 64, 48), request_key_frame));
+  ASSERT_EQ(connection.state->publishedVideoTrackCount(), 1U);
+
+  lease.setExpiry(std::chrono::steady_clock::time_point::max());
+  EXPECT_TRUE(publisher.captureEncoded(makeEncodedFrame(true, 64, 48), request_key_frame));
+  lease.setExpiry(std::chrono::steady_clock::now());
+  EXPECT_FALSE(publisher.captureEncoded(makeEncodedFrame(false, 64, 48), request_key_frame));
+  EXPECT_EQ(requests, 0);
+
+  lease.setExpiry(std::chrono::steady_clock::time_point::max());
+  EXPECT_FALSE(publisher.captureEncoded(makeEncodedFrame(false, 64, 48), request_key_frame));
+  EXPECT_EQ(requests, 1);
+  EXPECT_TRUE(publisher.captureEncoded(makeEncodedFrame(true, 64, 48), request_key_frame));
+  EXPECT_TRUE(publisher.captureEncoded(makeEncodedFrame(false, 64, 48), request_key_frame));
+  EXPECT_EQ(connection.state->publishedVideoTrackCount(), 1U);
+}
+
+TEST(TrackPublisherTest, PassthroughDropsAKeyFrameWhenTheLeaseExpiresDuringAWarning)
+{
+  FakeRoomConnection connection;
+  // Only a warning on the capture thread should expire this lease.
+  thread_local ForwardingLease lease;
+  TrackPublisher publisher(
+    connection, makePassthroughSpec("stream:expiry", "lkros.video.expiry"), nullptr, nullptr, lease);
+  const auto request_key_frame = []() {};
+  ASSERT_TRUE(publisher.captureEncoded(makeEncodedFrame(true, 64, 48), request_key_frame));
+  {
+    const auto previous = rcutils_logging_get_output_handler();
+    const ScopeExit restore([previous]() { rcutils_logging_set_output_handler(previous); });
+    rcutils_logging_set_output_handler([](auto, int severity, auto, auto, auto, auto) {
+      if (severity == RCUTILS_LOG_SEVERITY_WARN) {
+        lease.setExpiry(ForwardingLease::Clock::now());
+      }
+    });
+    EXPECT_FALSE(
+      publisher.captureEncoded(makeKeyFrameWithoutParameterSets(livekit::VideoCodec::H264), request_key_frame));
+  }
+
+  EXPECT_TRUE(lease.expired());
+  lease.setExpiry(ForwardingLease::Clock::time_point::max());
+  EXPECT_FALSE(publisher.captureEncoded(makeEncodedFrame(false, 64, 48), request_key_frame));
+  EXPECT_TRUE(publisher.captureEncoded(makeEncodedFrame(true, 64, 48), request_key_frame));
 }
 
 TEST(TrackPublisherTest, PassthroughPublishesWithTheCodecOfTheFirstKeyFrame)

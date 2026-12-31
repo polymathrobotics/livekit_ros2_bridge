@@ -26,6 +26,7 @@
 #include "livekit/audio_frame.h"
 #include "support/fake_room_connection.hpp"
 #include "support/ros_test_support.hpp"
+#include "support/scoped_log_capture.hpp"
 
 namespace livekit_ros2_bridge::audio
 {
@@ -64,6 +65,36 @@ TEST(AudioTrackPublisherTest, FirstFramePublishesAndDestructionUnpublishes)
       "publish_audio_track:lkros.audio.other.lifecycle",
       "unpublish_audio_track:lkros.audio.other.lifecycle",
     }));
+}
+
+TEST(AudioTrackPublisherTest, ExpiryStopsPublishAndCaptureUntilRenewal)
+{
+  test_support::ScopedLogCapture logs;
+  FakeRoomConnection connection;
+  ForwardingLease lease;
+  TrackPublisher publisher(
+    connection,
+    makeSpec("other_audio:expiry", "lkros.audio.other.expiry"),
+    TrackPublisher::kDefaultPublishRetryInterval,
+    lease);
+  lease.setExpiry(std::chrono::steady_clock::now());
+  publisher.capture(makeFrame());
+  EXPECT_TRUE(connection.state->published_audio_track_names.empty());
+
+  // Simulate the lease expiring while LiveKit is publishing the track.
+  connection.state->publish_audio_track_hook = [&](const std::string &) {
+    lease.setExpiry(std::chrono::steady_clock::now());
+  };
+  lease.setExpiry(std::chrono::steady_clock::time_point::max());
+  publisher.capture(makeFrame());
+  ASSERT_EQ(connection.state->published_audio_track_names.size(), 1U);
+  publisher.capture(makeFrame());
+  EXPECT_EQ(logs.countLines({"audio_stream_frame_captured"}), 0U);
+
+  lease.setExpiry(std::chrono::steady_clock::time_point::max());
+  publisher.capture(makeFrame());
+  EXPECT_EQ(logs.countLines({"audio_stream_frame_captured"}), 1U);
+  EXPECT_EQ(connection.state->published_audio_track_names.size(), 1U);
 }
 
 TEST(AudioTrackPublisherTest, PublishOptionsFlowThroughToRoomConnection)

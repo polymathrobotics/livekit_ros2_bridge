@@ -18,6 +18,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -25,6 +26,7 @@
 #include <vector>
 
 #include "core/data_track_publisher.hpp"
+#include "core/forwarding_lease.hpp"
 #include "gtest/gtest.h"
 #include "rosidl_runtime_cpp/traits.hpp"
 #include "sensor_msgs/msg/battery_state.hpp"
@@ -63,7 +65,10 @@ const char * batteryStateInterfaceType()
 }
 
 std::shared_ptr<DataTrackPublisher> createDataTrackPublisher(
-  rclcpp::Node & node, FakeRoomConnection & room_connection, const std::string & ros_topic)
+  rclcpp::Node & node,
+  FakeRoomConnection & room_connection,
+  const std::string & ros_topic,
+  const ForwardingLease & lease = {})
 {
   return std::make_shared<DataTrackPublisher>(
     ros_topic,
@@ -71,7 +76,8 @@ std::shared_ptr<DataTrackPublisher> createDataTrackPublisher(
     node.get_node_topics_interface(),
     node.get_node_graph_interface(),
     room_connection,
-    nullptr);
+    nullptr,
+    lease);
 }
 
 template <typename PublisherT, typename MessageT>
@@ -443,7 +449,7 @@ TEST(DataTrackPublisherTest, CachedMessageAbsentForVolatileTopic)
   EXPECT_FALSE(track_publisher->cachedMessage().has_value());
 }
 
-TEST(DataTrackPublisherTest, CachedMessagePopulatedForTransientLocalTopic)
+TEST(DataTrackPublisherTest, ExpiredLeaseUpdatesTransientCacheWithoutThrottlingRenewedTrack)
 {
   ScopedRclcppInit init;
   auto node = std::make_shared<rclcpp::Node>("data_track_publisher_transient_local_snapshot_test");
@@ -458,18 +464,25 @@ TEST(DataTrackPublisherTest, CachedMessagePopulatedForTransientLocalTopic)
   executor.add_node(node);
   ASSERT_TRUE(waitForTopicType(executor, node, topic, batteryStateInterfaceType()));
 
-  auto track_publisher = createDataTrackPublisher(*node, room_connection, topic);
+  ForwardingLease lease;
+  lease.setExpiry(ForwardingLease::Clock::now());
+  auto track_publisher = createDataTrackPublisher(*node, room_connection, topic, lease);
+  track_publisher->setIntervalMs(10000);
   track_publisher->publish();
   const auto message = makeBatteryState();
 
-  ASSERT_TRUE(
-    publishUntil(executor, publisher, message, [&]() { return track_publisher->cachedMessage().has_value(); }));
-
-  const auto snapshot = track_publisher->cachedMessage();
-  ASSERT_TRUE(snapshot.has_value());
+  std::optional<CachedMessage> snapshot;
+  ASSERT_TRUE(publishUntil(executor, publisher, message, [&]() {
+    snapshot = track_publisher->cachedMessage();
+    return snapshot.has_value();
+  }));
+  EXPECT_TRUE(room_connection.state->pushed_data_track_frames.empty());
   EXPECT_EQ(snapshot->name, topic);
   ASSERT_NE(snapshot->cdr, nullptr);
   EXPECT_FALSE(snapshot->cdr->empty());
+
+  lease.setExpiry(ForwardingLease::Clock::time_point::max());
+  EXPECT_TRUE(publishUntilFrameCount(executor, publisher, message, room_connection, 1U));
 }
 
 TEST(DataTrackPublisherTest, ThrottledMessageStillUpdatesCacheForTransientLocalTopic)

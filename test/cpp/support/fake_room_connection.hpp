@@ -197,6 +197,12 @@ public:
     return state->unpublished_data_track_names;
   }
 
+  std::vector<std::string> publishedAudioTrackNames() const
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return state->published_audio_track_names;
+  }
+
   void publishData(
     const std::vector<std::uint8_t> & payload,
     bool reliable,
