@@ -183,15 +183,39 @@ rclcpp_components_register_node(${PROJECT_NAME}
   EXECUTABLE ${PROJECT_NAME}_node
 )
 
+add_library(livekit_ros2_bridge_watchdog_lib STATIC
+  src/watchdog/bridge_watchdog.cpp
+)
+set_target_properties(livekit_ros2_bridge_watchdog_lib PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(livekit_ros2_bridge_watchdog_lib PUBLIC
+  "${livekit_ros2_bridge_private_include_dir}"
+)
+target_link_libraries(livekit_ros2_bridge_watchdog_lib PUBLIC
+  ${diagnostic_msgs_TARGETS}
+)
+
+add_executable(${PROJECT_NAME}_watchdog
+  src/watchdog/watchdog_main.cpp
+)
+target_link_libraries(${PROJECT_NAME}_watchdog PRIVATE
+  livekit_ros2_bridge_watchdog_lib
+  magic_enum::magic_enum
+  rclcpp::rclcpp
+)
+
 target_include_directories(${PROJECT_NAME} PUBLIC
   "$<BUILD_INTERFACE:${livekit_ros2_bridge_public_include_dir}>"
   "$<INSTALL_INTERFACE:include>"
 )
 install(DIRECTORY include/ DESTINATION include)
+install(DIRECTORY launch DESTINATION share/${PROJECT_NAME})
 install(TARGETS ${PROJECT_NAME}
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
   RUNTIME DESTINATION bin
+)
+install(TARGETS ${PROJECT_NAME}_watchdog
+  DESTINATION lib/${PROJECT_NAME}
 )
 
 if(BUILD_TESTING)
@@ -216,6 +240,13 @@ if(BUILD_TESTING)
 
   livekit_ros2_bridge_add_test(test_access_policy test/cpp/test_access_policy.cpp)
   livekit_ros2_bridge_add_test(test_base64 test/cpp/test_base64.cpp)
+  ament_add_gtest(test_bridge_watchdog test/cpp/test_bridge_watchdog.cpp)
+  target_include_directories(test_bridge_watchdog PRIVATE
+    "${livekit_ros2_bridge_private_include_dir}"
+  )
+  target_link_libraries(test_bridge_watchdog
+    livekit_ros2_bridge_watchdog_lib
+  )
   livekit_ros2_bridge_add_test(test_callback_gate test/cpp/test_callback_gate.cpp)
   livekit_ros2_bridge_add_test(test_connection_watchdog test/cpp/test_connection_watchdog.cpp)
   livekit_ros2_bridge_add_test(test_publisher_transport_monitor test/cpp/test_publisher_transport_monitor.cpp)
