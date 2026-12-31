@@ -329,13 +329,20 @@ TEST_F(RuntimeTest, PublishesConnectionStateDiagnosticsOnStateChange)
   const auto & status = received.back().status.front();
   EXPECT_EQ("livekit_ros2_bridge: connection", status.name);
   EXPECT_EQ("Connected", status.message);
+  EXPECT_EQ(diagnosticValue(status, "connection_state"), "Connected");
+  EXPECT_EQ(diagnosticValue(status, "health_state"), "healthy");
+  EXPECT_EQ(diagnosticValue(status, "publisher_transport_state"), "ok");
+  EXPECT_EQ(diagnosticValue(status, "max_worker_age_seconds"), "0.00");
 
   harness.fake_room_connection->emitDisconnected();
 
   ASSERT_TRUE(spinUntil(executor, [&received]() {
     return diagnostic_msgs::msg::DiagnosticStatus::ERROR == received.back().status.front().level;
   }));
-  EXPECT_EQ("Disconnected", received.back().status.front().message);
+  const auto & disconnected_status = received.back().status.front();
+  EXPECT_EQ("Disconnected", disconnected_status.message);
+  EXPECT_EQ(diagnosticValue(disconnected_status, "connection_state"), "Disconnected");
+  EXPECT_EQ(diagnosticValue(disconnected_status, "health_state"), "healthy");
 }
 
 TEST_F(RuntimeTest, WatchdogDoesNotExitAfterInitialConnectSucceeds)
@@ -1210,31 +1217,6 @@ TEST_F(RuntimeTest, AudioOutputEnabledShutdownUnregistersRpcsBeforeRoomStop)
   harness.runtime.reset();
 
   expectRpcUnregistersBeforeStop(*harness.state);
-}
-
-TEST_F(RuntimeTest, HealthyDiagnosticsIncludeHealthFields)
-{
-  auto harness = makeRuntimeHarness(makeStaticTokenOptions());
-  std::vector<diagnostic_msgs::msg::DiagnosticArray> received;
-  auto subscription = harness.node->create_subscription<diagnostic_msgs::msg::DiagnosticArray>(
-    "/diagnostics", 10, [&received](diagnostic_msgs::msg::DiagnosticArray::ConstSharedPtr message) {
-      received.push_back(*message);
-    });
-  rclcpp::executors::SingleThreadedExecutor executor;
-  executor.add_node(harness.node);
-
-  harness.fake_room_connection->emitConnected();
-
-  ASSERT_TRUE(spinUntil(executor, [&received]() {
-    return !received.empty() && !received.back().status.empty() &&
-           received.back().status.front().level == diagnostic_msgs::msg::DiagnosticStatus::OK;
-  }));
-  const auto & status = received.back().status.front();
-  EXPECT_EQ(status.message, "Connected");
-  EXPECT_EQ(diagnosticValue(status, "connection_state"), "Connected");
-  EXPECT_EQ(diagnosticValue(status, "health_state"), "healthy");
-  EXPECT_EQ(diagnosticValue(status, "publisher_transport_state"), "ok");
-  EXPECT_TRUE(diagnosticValue(status, "max_worker_age_seconds").has_value());
 }
 
 TEST_F(RuntimeTest, RejectsNonPositiveWorkerStallThreshold)

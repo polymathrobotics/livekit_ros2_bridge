@@ -28,18 +28,23 @@ watchdog_output=$(timeout 10 ros2 run livekit_ros2_bridge livekit_ros2_bridge_wa
   -p check_period_seconds:=1 2>&1)
 watchdog_exit=$?
 
-if ((watchdog_exit == 0)); then
-  echo "[FAIL] watchdog exited 0 with no matching diagnostics"
-  echo "${watchdog_output}"
-  exit 1
-fi
 if ((watchdog_exit == 124)); then
   echo "[FAIL] watchdog timed out waiting to trip"
   echo "${watchdog_output}"
   exit 1
 fi
+if ((watchdog_exit != 1)); then
+  echo "[FAIL] watchdog exited ${watchdog_exit} (expected 1) with no matching diagnostics"
+  echo "${watchdog_output}"
+  exit 1
+fi
 if [[ "${watchdog_output}" != *"event=bridge_watchdog_trip"* ]]; then
   echo "[FAIL] watchdog exited ${watchdog_exit} without event=bridge_watchdog_trip"
+  echo "${watchdog_output}"
+  exit 1
+fi
+if [[ "${watchdog_output}" != *"reason=diagnostics_startup_timeout"* ]]; then
+  echo "[FAIL] watchdog exited ${watchdog_exit} without reason=diagnostics_startup_timeout"
   echo "${watchdog_output}"
   exit 1
 fi
