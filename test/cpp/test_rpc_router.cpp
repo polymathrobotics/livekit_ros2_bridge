@@ -31,6 +31,7 @@
 #include "core/subscription_lease_manager.hpp"
 #include "gtest/gtest.h"
 #include "livekit/local_participant.h"
+#include "livekit/room_delegate.h"
 #include "livekit/rpc_error.h"
 #include "nlohmann/json.hpp"
 #include "protocol/cdr.hpp"
@@ -466,6 +467,52 @@ TEST_F(RpcRouterTest, SavedHandlerRejectsCallsAfterShutdownAndRouterDestruction)
   // Reuse the storage so a stale handler cannot accidentally enter a new router's open gate.
   harness.emplace();
   expectRpcError(invoke_saved, protocol::kInternalRpcCode, "Bridge is shutting down.");
+}
+
+TEST_F(RpcRouterTest, ShutdownCancelsBlockedRegistrationAndRejectsTheRetainedHandler)
+{
+  std::promise<void> entered;
+  std::promise<void> release;
+  std::promise<void> finished;
+  auto resume = release.get_future();
+  livekit::LocalParticipant::RpcHandler retained;
+  const auto connection =
+    createRoomConnection([&](livekit::Room & room, livekit::RoomDelegate & delegate, const LiveKitConfig &) {
+      delegate.onConnectionStateChanged(room, {livekit::ConnectionState::Connected});
+      return [&](const std::string &, livekit::LocalParticipant::RpcHandler handler) {
+        ASSERT_FALSE(retained) << "Registration continued after shutdown";
+        retained = std::move(handler);
+        finished.set_value_at_thread_exit();
+        entered.set_value();
+        // Bound a regression that holds the room lock while we try to unregister below.
+        EXPECT_EQ(resume.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+      };
+    });
+
+  auto node = std::make_shared<rclcpp::Node>(nextNodeName("rpc_router_shutdown_node"));
+  RosServiceCaller caller(
+    node->get_node_base_interface(), node->get_node_graph_interface(), node->get_node_waitables_interface());
+  SubscriptionLeaseManager lease_manager(
+    node->get_node_parameters_interface(),
+    node->get_node_topics_interface(),
+    node->get_node_graph_interface(),
+    *connection,
+    AccessPolicy());
+  {
+    RpcRouter router(node->get_node_graph_interface(), AccessPolicy(), caller, lease_manager);
+    ASSERT_TRUE(router.registerRpcs(*connection));
+    RoomEventCallbacks callbacks;
+    callbacks.on_state_changed = [](livekit::ConnectionState) { ADD_FAILURE() << "Cancelled room was activated"; };
+    connection->start({}, std::move(callbacks));
+    ASSERT_EQ(entered.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    EXPECT_THROW(connection->publishData({}), std::runtime_error);
+    router.beginShutdown();
+  }
+
+  expectRpcError([&]() { (void)retained({}); }, protocol::kInternalRpcCode, "Bridge is shutting down.");
+  release.set_value();
+  EXPECT_EQ(finished.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  connection->stop();
 }
 
 TEST_F(RpcRouterTest, WaitForHandlersBlocksUntilActiveHandlerCompletes)
