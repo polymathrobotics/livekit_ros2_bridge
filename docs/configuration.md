@@ -60,16 +60,15 @@ Notes:
 
 #### External watchdog
 
-The `livekit_ros2_bridge_watchdog` executable monitors `/diagnostics` from a separate process so it can still force a
-restart if the bridge hangs or stops making progress while `Connected`.
+The `livekit_ros2_bridge_watchdog` executable monitors `/diagnostics` from a separate process and checks health at a
+fixed 1 s cadence so it can still force a restart if the bridge hangs or stops making progress while `Connected`.
 
 | Parameter | Default | Allowed values | Notes |
 | --- | --- | --- | --- |
 | `target_status_name` | `livekit_ros2_bridge: connection` | non-empty string | `DiagnosticStatus.name` to monitor on `/diagnostics` |
-| `startup_grace_seconds` | `30.0` | finite double or int in `(0, 31536000]` | Seconds to wait for the first matching diagnostic after startup |
-| `stale_timeout_seconds` | `15.0` | finite double or int in `(0, 31536000]` | Seconds without a matching diagnostic before exiting non-zero |
-| `unhealthy_timeout_seconds` | `15.0` | finite double or int in `(0, 31536000]` | Seconds a non-`healthy` `health_state` may persist before exiting non-zero |
-| `check_period_seconds` | `1.0` | finite double or int in `(0, 31536000]` | Timer period for evaluating startup, staleness, and health timeouts |
+| `startup_grace_seconds` | `30.0` | finite double or int in `[0.001, 31536000]` | Seconds to wait for the first matching diagnostic after startup |
+| `stale_timeout_seconds` | `15.0` | finite double or int in `[0.001, 31536000]` | Seconds without a matching diagnostic before exiting non-zero |
+| `unhealthy_timeout_seconds` | `15.0` | finite double or int in `[0.001, 31536000]` | Seconds a non-`healthy` `health_state` may persist before exiting non-zero |
 
 Launch both processes together with `launch/livekit_ros2_bridge_with_watchdog.launch.py`, which declares
 `params_file`, `watchdog_startup_grace_seconds`, `watchdog_stale_timeout_seconds`, and

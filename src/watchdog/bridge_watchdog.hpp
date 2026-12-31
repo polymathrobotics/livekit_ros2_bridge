@@ -48,11 +48,16 @@ public:
   std::optional<WatchdogTrip> evaluate(SteadyClock::time_point now) const;
 
 private:
+  struct Unhealthy
+  {
+    SteadyClock::time_point since;
+    std::string reason;
+  };
+
   BridgeWatchdogConfig config_;
   SteadyClock::time_point started_at_;
   std::optional<SteadyClock::time_point> last_seen_;
-  std::optional<SteadyClock::time_point> unhealthy_since_;
-  std::optional<std::string> unhealthy_reason_;
+  std::optional<Unhealthy> unhealthy_;
 };
 
 }  // namespace livekit_ros2_bridge

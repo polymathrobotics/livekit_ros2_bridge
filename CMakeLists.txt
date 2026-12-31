@@ -183,22 +183,15 @@ rclcpp_components_register_node(${PROJECT_NAME}
   EXECUTABLE ${PROJECT_NAME}_node
 )
 
-add_library(livekit_ros2_bridge_watchdog_lib STATIC
-  src/watchdog/bridge_watchdog.cpp
-)
-set_target_properties(livekit_ros2_bridge_watchdog_lib PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_include_directories(livekit_ros2_bridge_watchdog_lib PUBLIC
-  "${livekit_ros2_bridge_private_include_dir}"
-)
-target_link_libraries(livekit_ros2_bridge_watchdog_lib PUBLIC
-  ${diagnostic_msgs_TARGETS}
-)
-
 add_executable(${PROJECT_NAME}_watchdog
+  src/watchdog/bridge_watchdog.cpp
   src/watchdog/watchdog_main.cpp
 )
+target_include_directories(${PROJECT_NAME}_watchdog PRIVATE
+  "${livekit_ros2_bridge_private_include_dir}"
+)
 target_link_libraries(${PROJECT_NAME}_watchdog PRIVATE
-  livekit_ros2_bridge_watchdog_lib
+  ${diagnostic_msgs_TARGETS}
   magic_enum::magic_enum
   rclcpp::rclcpp
 )
@@ -240,12 +233,15 @@ if(BUILD_TESTING)
 
   livekit_ros2_bridge_add_test(test_access_policy test/cpp/test_access_policy.cpp)
   livekit_ros2_bridge_add_test(test_base64 test/cpp/test_base64.cpp)
-  ament_add_gtest(test_bridge_watchdog test/cpp/test_bridge_watchdog.cpp)
+  ament_add_gtest(test_bridge_watchdog
+    test/cpp/test_bridge_watchdog.cpp
+    src/watchdog/bridge_watchdog.cpp
+  )
   target_include_directories(test_bridge_watchdog PRIVATE
     "${livekit_ros2_bridge_private_include_dir}"
   )
   target_link_libraries(test_bridge_watchdog
-    livekit_ros2_bridge_watchdog_lib
+    ${diagnostic_msgs_TARGETS}
   )
   livekit_ros2_bridge_add_test(test_callback_gate test/cpp/test_callback_gate.cpp)
   livekit_ros2_bridge_add_test(test_connection_watchdog test/cpp/test_connection_watchdog.cpp)

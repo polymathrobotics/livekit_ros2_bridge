@@ -74,15 +74,15 @@ void BridgeWatchdogMonitor::onDiagnostic(
   last_seen_ = now;
   const std::string health_state = lookupHealthState(status);
   if (health_state == kHealthyState) {
-    unhealthy_since_.reset();
-    unhealthy_reason_.reset();
+    unhealthy_.reset();
     return;
   }
 
-  if (!unhealthy_since_.has_value()) {
-    unhealthy_since_ = now;
+  if (!unhealthy_.has_value()) {
+    unhealthy_ = Unhealthy{now, health_state};
+  } else {
+    unhealthy_->reason = health_state;
   }
-  unhealthy_reason_ = health_state;
 }
 
 std::optional<WatchdogTrip> BridgeWatchdogMonitor::evaluate(SteadyClock::time_point now) const
@@ -100,10 +100,10 @@ std::optional<WatchdogTrip> BridgeWatchdogMonitor::evaluate(SteadyClock::time_po
     return WatchdogTrip{"diagnostics_stale", elapsedSeconds(stale_elapsed)};
   }
 
-  if (unhealthy_since_.has_value() && unhealthy_reason_.has_value()) {
-    const auto unhealthy_elapsed = now - *unhealthy_since_;
+  if (unhealthy_.has_value()) {
+    const auto unhealthy_elapsed = now - unhealthy_->since;
     if (unhealthy_elapsed >= config_.unhealthy_timeout) {
-      return WatchdogTrip{*unhealthy_reason_, elapsedSeconds(unhealthy_elapsed)};
+      return WatchdogTrip{unhealthy_->reason, elapsedSeconds(unhealthy_elapsed)};
     }
   }
 

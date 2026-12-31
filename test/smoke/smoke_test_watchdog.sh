@@ -24,8 +24,7 @@ watchdog_output=$(timeout 10 ros2 run livekit_ros2_bridge livekit_ros2_bridge_wa
   -p target_status_name:=smoke_test_watchdog_connection \
   -p startup_grace_seconds:=1 \
   -p stale_timeout_seconds:=1 \
-  -p unhealthy_timeout_seconds:=1 \
-  -p check_period_seconds:=1 2>&1)
+  -p unhealthy_timeout_seconds:=1 2>&1)
 watchdog_exit=$?
 
 if ((watchdog_exit == 124)); then
