@@ -40,7 +40,9 @@ const auto kLogger = rclcpp::get_logger("livekit_ros2_bridge.audio_track_publish
 // deliberate exception for a GStreamer producer. A capture tie-up is recovered by
 // dropping frames (see capture()), never by tearing down the pipeline.
 constexpr int kAudioSourceQueueSizeMs = 100;
-static_assert(kAudioSourceQueueSizeMs >= 10, "kAudioSourceQueueSizeMs must cover at least one 10 ms slice");
+static_assert(
+  kAudioSourceQueueSizeMs >= 10 && kAudioSourceQueueSizeMs % 10 == 0,
+  "kAudioSourceQueueSizeMs must be a positive multiple of 10 ms");
 constexpr auto kFailureLogInterval = std::chrono::seconds(1);
 
 void tryUnpublish(RoomConnection & connection, const std::shared_ptr<livekit::LocalAudioTrack> & track) noexcept
@@ -115,6 +117,16 @@ void TrackPublisher::capture(const livekit::AudioFrame & frame, const CallbackGa
   if (stopped()) {
     return;
   }
+  if (frame.numChannels() <= 0 || frame.samplesPerChannel() <= 0) {
+    return;
+  }
+  if (
+    static_cast<std::size_t>(frame.samplesPerChannel()) >
+    frame.data().size() / static_cast<std::size_t>(frame.numChannels()))
+  {
+    logTransientFailure("audio_stream_capture_failed_drop", "audio frame buffer smaller than declared dimensions");
+    return;
+  }
 
   if (source_ == nullptr) {
     // The bridge tail forces mono 48 kHz, so the first sample's caps define the
@@ -154,16 +166,6 @@ void TrackPublisher::capture(const livekit::AudioFrame & frame, const CallbackGa
   if (stopped()) {
     return;
   }
-  if (frame.numChannels() <= 0 || frame.samplesPerChannel() <= 0) {
-    return;
-  }
-  if (
-    static_cast<std::size_t>(frame.samplesPerChannel()) >
-    frame.data().size() / static_cast<std::size_t>(frame.numChannels()))
-  {
-    logTransientFailure("audio_stream_capture_failed_drop", "audio frame buffer smaller than declared dimensions");
-    return;
-  }
 
   try {
     // The SDK drains large buffers one queue at a time. Submit those slices separately
@@ -190,6 +192,9 @@ void TrackPublisher::capture(const livekit::AudioFrame & frame, const CallbackGa
     return;
   }
 
+  if (stopped()) {
+    return;
+  }
   if (!captured_frame_logged_) {
     LogEvent(kLogger, "audio_stream_frame_captured")
       .fieldOr("stream_key", spec_.stream_key)

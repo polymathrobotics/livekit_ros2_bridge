@@ -74,6 +74,7 @@ struct TrackedPayload
 
 TEST(FrameSenderTest, CloseIsIdempotentAndPreventsNewSendsWithoutSending)
 {
+  bool ran = false;
   FrameSender sender;
   EXPECT_FALSE(sender.busy());
 
@@ -81,7 +82,6 @@ TEST(FrameSenderTest, CloseIsIdempotentAndPreventsNewSendsWithoutSending)
   sender.close();
   EXPECT_FALSE(sender.busy());
 
-  bool ran = false;
   EXPECT_FALSE(sender.trySend([&](CallbackGate &) { ran = true; }, [](const std::string &) {}));
   EXPECT_FALSE(ran);
   EXPECT_FALSE(sender.busy());
@@ -93,19 +93,20 @@ TEST(FrameSenderTest, CloseIsIdempotentAndPreventsNewSendsWithoutSending)
 
 TEST(FrameSenderTest, FailedSendDropsSamplesUntilEndRunAndHandlesUnknownExceptionAndNullCallback)
 {
-  FrameSender sender;
   std::mutex errors_mutex;
   std::vector<std::string> errors;
   const auto record_error = [&](const std::string & error) {
     const std::lock_guard<std::mutex> lock(errors_mutex);
     errors.push_back(error);
   };
+  bool dropped_ran = false;
+  std::atomic<bool> recovered{false};
+  FrameSender sender;
 
   ASSERT_TRUE(sender.trySend([](CallbackGate &) { throw 42; }, record_error));
   ASSERT_TRUE(test_support::waitUntil([&]() { return !sender.busy(); }, kHangTimeout));
 
   // Subsequent sends in the same run are dropped until endRun().
-  bool dropped_ran = false;
   EXPECT_FALSE(sender.trySend([&](CallbackGate &) { dropped_ran = true; }, record_error));
   EXPECT_FALSE(dropped_ran);
 
@@ -124,69 +125,105 @@ TEST(FrameSenderTest, FailedSendDropsSamplesUntilEndRunAndHandlesUnknownExceptio
   EXPECT_FALSE(sender.trySend([](CallbackGate &) {}, nullptr));
 
   sender.endRun();
-  std::atomic<bool> recovered{false};
   ASSERT_TRUE(sender.trySend([&](CallbackGate &) { recovered = true; }, record_error));
   ASSERT_TRUE(test_support::waitUntil([&]() { return recovered.load() && !sender.busy(); }, kHangTimeout));
 }
 
 TEST(FrameSenderTest, MoveOnlyPayloadsDestroyImmediatelyOnDropAndOutsideMutexBeforeNotify)
 {
-  FrameSender sender;
-  auto entered = std::make_shared<std::promise<void>>();
-  auto entered_future = entered->get_future();
-  std::promise<void> release;
-  auto released = release.get_future().share();
+  struct State
+  {
+    std::promise<void> entered;
+    std::promise<void> release;
+    std::shared_future<void> released = release.get_future().share();
+    std::atomic<bool> release_once{false};
 
-  std::mutex events_mutex;
-  std::vector<std::string> events;
-  const auto record_event = [&](const std::string & event) {
-    const std::lock_guard<std::mutex> lock(events_mutex);
-    events.push_back(event);
+    std::mutex events_mutex;
+    std::vector<std::string> events;
+    std::atomic<bool> completed_destroyed_unlocked{false};
+    std::atomic<bool> dropped_destroyed{false};
+    std::atomic<bool> active_accepted{false};
+    std::atomic<bool> entered_ok{false};
+    std::atomic<bool> released_ok{false};
+    std::atomic<bool> dropped_rejected{false};
+    std::atomic<bool> wait_ok{false};
+
+    void recordEvent(const std::string & event)
+    {
+      const std::lock_guard<std::mutex> lock(events_mutex);
+      events.push_back(event);
+    }
+
+    void unblock()
+    {
+      if (!release_once.exchange(true)) {
+        release.set_value();
+      }
+    }
   };
 
-  std::atomic<bool> completed_destroyed_unlocked{false};
-  {
-    const ScopeExit unblock([&]() { release.set_value(); });
-    TrackedPayload active([&]() {
-      // Calling busy() acquires mutex_; it would deadlock if destroyed under lock.
-      completed_destroyed_unlocked = sender.busy();
-      record_event("payload_destroyed");
-    });
+  auto state = std::make_shared<State>();
+  auto sender = std::make_shared<FrameSender>();
+  std::weak_ptr<FrameSender> weak_sender = sender;
 
-    ASSERT_TRUE(sender.trySend(
-      [entered, released, payload = std::move(active)](CallbackGate &) mutable {
-        entered->set_value();
-        EXPECT_EQ(released.wait_for(kHangTimeout), std::future_status::ready);
-        (void)payload;
-      },
-      [](const std::string &) {}));
-    ASSERT_EQ(entered_future.wait_for(kHangTimeout), std::future_status::ready);
-
-    // Move to a new run so the rejected send registers on_restart_drop.
-    sender.endRun();
-
-    // Rejected move-only payload must be destroyed immediately on drop, not retained.
-    bool dropped_destroyed = false;
+  ASSERT_TRUE(test_support::finishesWithin(kHangTimeout, [sender, state, weak_sender]() {
+    auto entered_future = state->entered.get_future();
     {
-      TrackedPayload dropped([&]() { dropped_destroyed = true; });
-      EXPECT_FALSE(sender.trySend(
-        [payload = std::move(dropped)](CallbackGate &) mutable { (void)payload; },
-        [](const std::string &) {},
-        [&]() { record_event("notify_called"); }));
+      const ScopeExit unblock([state]() { state->unblock(); });
+      TrackedPayload active([state, weak_sender]() {
+        // Calling busy() acquires mutex_; it would deadlock if destroyed under lock.
+        if (const auto locked = weak_sender.lock()) {
+          state->completed_destroyed_unlocked = locked->busy();
+        }
+        state->recordEvent("payload_destroyed");
+      });
+
+      state->active_accepted = sender->trySend(
+        [state, payload = std::move(active)](CallbackGate &) mutable {
+          state->entered.set_value();
+          state->released_ok = state->released.wait_for(kHangTimeout) == std::future_status::ready;
+          (void)payload;
+        },
+        [](const std::string &) {});
+      if (!state->active_accepted.load()) {
+        return;
+      }
+      state->entered_ok = entered_future.wait_for(kHangTimeout) == std::future_status::ready;
+      if (!state->entered_ok.load()) {
+        return;
+      }
+
+      // Move to a new run so the rejected send registers on_restart_drop.
+      sender->endRun();
+
+      // Rejected move-only payload must be destroyed immediately on drop, not retained.
+      {
+        TrackedPayload dropped([state]() { state->dropped_destroyed = true; });
+        state->dropped_rejected = !sender->trySend(
+          [payload = std::move(dropped)](CallbackGate &) mutable { (void)payload; },
+          [](const std::string &) {},
+          [state]() { state->recordEvent("notify_called"); });
+      }
     }
-    EXPECT_TRUE(dropped_destroyed);
-  }
 
-  ASSERT_TRUE(test_support::waitUntil(
-    [&]() {
-      const std::lock_guard<std::mutex> lock(events_mutex);
-      return events.size() == 2U && !sender.busy();
-    },
-    kHangTimeout));
+    state->wait_ok = test_support::waitUntil(
+      [state, sender]() {
+        const std::lock_guard<std::mutex> lock(state->events_mutex);
+        return state->events.size() == 2U && !sender->busy();
+      },
+      kHangTimeout);
+    sender->close();
+  }));
 
-  EXPECT_TRUE(completed_destroyed_unlocked.load());
-  const std::lock_guard<std::mutex> lock(events_mutex);
-  EXPECT_EQ(events, (std::vector<std::string>{"payload_destroyed", "notify_called"}));
+  EXPECT_TRUE(state->active_accepted.load());
+  EXPECT_TRUE(state->entered_ok.load());
+  EXPECT_TRUE(state->released_ok.load());
+  EXPECT_TRUE(state->dropped_rejected.load());
+  EXPECT_TRUE(state->dropped_destroyed.load());
+  EXPECT_TRUE(state->wait_ok.load());
+  EXPECT_TRUE(state->completed_destroyed_unlocked.load());
+  const std::lock_guard<std::mutex> lock(state->events_mutex);
+  EXPECT_EQ(state->events, (std::vector<std::string>{"payload_destroyed", "notify_called"}));
 }
 
 TEST(FrameSenderTest, EndRunWaitsForActiveFailureAndRestartDropWithoutBlockingOnStuckSend)
@@ -277,51 +314,95 @@ TEST(FrameSenderTest, EndRunWaitsForActiveFailureAndRestartDropWithoutBlockingOn
 
 TEST(FrameSenderTest, ReentrantTrySendFromRestartDropIsAdmittedAndThrowingCallbackDoesNotTerminate)
 {
-  FrameSender sender;
-  auto entered = std::make_shared<std::promise<void>>();
-  auto entered_future = entered->get_future();
-  std::promise<void> release;
-  auto released = release.get_future().share();
-  std::atomic<bool> reentrant_admitted{false};
-  std::atomic<bool> reentrant_ran{false};
-
+  struct State
   {
-    const ScopeExit unblock([&]() { release.set_value(); });
-    ASSERT_TRUE(sender.trySend(
-      [entered, released](CallbackGate &) {
-        entered->set_value();
-        EXPECT_EQ(released.wait_for(kHangTimeout), std::future_status::ready);
-      },
-      [](const std::string &) {}));
-    ASSERT_EQ(entered_future.wait_for(kHangTimeout), std::future_status::ready);
+    std::promise<void> entered;
+    std::promise<void> release;
+    std::shared_future<void> released = release.get_future().share();
+    std::atomic<bool> release_once{false};
 
-    sender.endRun();
-    EXPECT_FALSE(sender.trySend(
-      [](CallbackGate &) {},
-      [](const std::string &) {},
-      [&]() {
-        reentrant_admitted = sender.trySend([&](CallbackGate &) { reentrant_ran = true; }, [](const std::string &) {});
-        throw std::runtime_error("callback failure");
-      }));
-  }
+    std::atomic<bool> active_accepted{false};
+    std::atomic<bool> entered_ok{false};
+    std::atomic<bool> released_ok{false};
+    std::atomic<bool> dropped_rejected{false};
+    std::atomic<bool> reentrant_admitted{false};
+    std::atomic<bool> reentrant_ran{false};
+    std::atomic<bool> first_wait_ok{false};
+    std::atomic<bool> subsequent_accepted{false};
+    std::atomic<bool> subsequent_ran{false};
+    std::atomic<bool> second_wait_ok{false};
 
-  ASSERT_TRUE(test_support::waitUntil([&]() { return reentrant_ran.load() && !sender.busy(); }, kHangTimeout));
-  EXPECT_TRUE(reentrant_admitted.load());
+    void unblock()
+    {
+      if (!release_once.exchange(true)) {
+        release.set_value();
+      }
+    }
+  };
 
-  std::atomic<bool> subsequent_ran{false};
-  ASSERT_TRUE(sender.trySend([&](CallbackGate &) { subsequent_ran = true; }, [](const std::string &) {}));
-  ASSERT_TRUE(test_support::waitUntil([&]() { return subsequent_ran.load() && !sender.busy(); }, kHangTimeout));
+  auto state = std::make_shared<State>();
+  auto sender = std::make_shared<FrameSender>();
+  std::weak_ptr<FrameSender> weak_sender = sender;
+
+  ASSERT_TRUE(test_support::finishesWithin(kHangTimeout, [sender, state, weak_sender]() {
+    auto entered_future = state->entered.get_future();
+    {
+      const ScopeExit unblock([state]() { state->unblock(); });
+      state->active_accepted = sender->trySend(
+        [state](CallbackGate &) {
+          state->entered.set_value();
+          state->released_ok = state->released.wait_for(kHangTimeout) == std::future_status::ready;
+        },
+        [](const std::string &) {});
+      if (!state->active_accepted.load()) {
+        return;
+      }
+      state->entered_ok = entered_future.wait_for(kHangTimeout) == std::future_status::ready;
+      if (!state->entered_ok.load()) {
+        return;
+      }
+
+      sender->endRun();
+      state->dropped_rejected = !sender->trySend(
+        [](CallbackGate &) {},
+        [](const std::string &) {},
+        [state, weak_sender]() {
+          if (const auto locked = weak_sender.lock()) {
+            state->reentrant_admitted =
+              locked->trySend([state](CallbackGate &) { state->reentrant_ran = true; }, [](const std::string &) {});
+          }
+          throw std::runtime_error("callback failure");
+        });
+    }
+
+    state->first_wait_ok = test_support::waitUntil(
+      [state, sender]() { return state->reentrant_ran.load() && !sender->busy(); }, kHangTimeout);
+    state->subsequent_accepted =
+      sender->trySend([state](CallbackGate &) { state->subsequent_ran = true; }, [](const std::string &) {});
+    state->second_wait_ok = test_support::waitUntil(
+      [state, sender]() { return state->subsequent_ran.load() && !sender->busy(); }, kHangTimeout);
+    sender->close();
+  }));
+
+  EXPECT_TRUE(state->active_accepted.load());
+  EXPECT_TRUE(state->entered_ok.load());
+  EXPECT_TRUE(state->released_ok.load());
+  EXPECT_TRUE(state->dropped_rejected.load());
+  EXPECT_TRUE(state->first_wait_ok.load());
+  EXPECT_TRUE(state->reentrant_admitted.load());
+  EXPECT_TRUE(state->subsequent_accepted.load());
+  EXPECT_TRUE(state->second_wait_ok.load());
 }
 
 TEST(FrameSenderTest, MultipleRestartsWhileOldSendIsBlockedNotifyOnlyTheLatestRun)
 {
-  FrameSender sender;
   auto entered = std::make_shared<std::promise<void>>();
   auto entered_future = entered->get_future();
   std::promise<void> release;
   auto released = release.get_future().share();
   std::atomic<int> first_restart_drops{0};
   std::atomic<int> latest_restart_drops{0};
+  FrameSender sender;
 
   {
     const ScopeExit unblock([&]() { release.set_value(); });
@@ -345,37 +426,69 @@ TEST(FrameSenderTest, MultipleRestartsWhileOldSendIsBlockedNotifyOnlyTheLatestRu
   EXPECT_EQ(first_restart_drops.load(), 0);
 }
 
-TEST(FrameSenderTest, CloseInterruptsActiveSendSuppressesCallbacksAndClearsBusy)
+TEST(FrameSenderTest, CloseWithoutEndRunInterruptsActiveSendAndSuppressesFailure)
 {
-  FrameSender sender;
+  auto sender = std::make_shared<FrameSender>();
   auto entered = std::make_shared<std::promise<void>>();
   auto entered_future = entered->get_future();
-  std::atomic<bool> gate_closed_observed{false};
-  std::atomic<bool> on_failed_called{false};
-  std::atomic<bool> restart_drop_called{false};
+  auto gate_closed_observed = std::make_shared<std::atomic<bool>>(false);
+  auto on_failed_called = std::make_shared<std::atomic<bool>>(false);
 
-  ASSERT_TRUE(sender.trySend(
-    [&](CallbackGate & gate) {
+  ASSERT_TRUE(sender->trySend(
+    [entered, gate_closed_observed](CallbackGate & gate) {
       entered->set_value();
       while (!gate.isClosed()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
       }
-      gate_closed_observed = true;
+      *gate_closed_observed = true;
       throw std::runtime_error("interrupted by close");
     },
-    [&](const std::string &) { on_failed_called = true; }));
+    [on_failed_called](const std::string &) { *on_failed_called = true; }));
   ASSERT_EQ(entered_future.wait_for(kHangTimeout), std::future_status::ready);
 
-  // Register a restart drop in a replacement run, then call close() without a final endRun().
-  sender.endRun();
-  EXPECT_FALSE(
-    sender.trySend([](CallbackGate &) {}, [](const std::string &) {}, [&]() { restart_drop_called = true; }));
+  ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(2), [sender]() { sender->close(); }));
+  EXPECT_TRUE(gate_closed_observed->load());
+  EXPECT_FALSE(on_failed_called->load());
+  EXPECT_FALSE(sender->busy());
+}
 
-  ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(2), [&]() { sender.close(); }));
-  EXPECT_TRUE(gate_closed_observed.load());
-  EXPECT_FALSE(on_failed_called.load());
-  EXPECT_FALSE(restart_drop_called.load());
-  EXPECT_FALSE(sender.busy());
+TEST(FrameSenderTest, CloseSuppressesPendingRestartDropAndClearsBusy)
+{
+  auto sender = std::make_shared<FrameSender>();
+  auto entered = std::make_shared<std::promise<void>>();
+  auto entered_future = entered->get_future();
+  auto release = std::make_shared<std::promise<void>>();
+  auto released = release->get_future().share();
+  auto release_once = std::make_shared<std::atomic<bool>>(false);
+  auto restart_drop_called = std::make_shared<std::atomic<bool>>(false);
+  const auto unblock_send = [release, release_once]() {
+    if (!release_once->exchange(true)) {
+      release->set_value();
+    }
+  };
+  const ScopeExit unblock(unblock_send);
+
+  ASSERT_TRUE(sender->trySend(
+    [entered, released](CallbackGate &) {
+      entered->set_value();
+      EXPECT_EQ(released.wait_for(kHangTimeout), std::future_status::ready);
+    },
+    [](const std::string &) {}));
+  ASSERT_EQ(entered_future.wait_for(kHangTimeout), std::future_status::ready);
+
+  sender->endRun();
+  EXPECT_FALSE(sender->trySend(
+    [](CallbackGate &) {}, [](const std::string &) {}, [restart_drop_called]() { *restart_drop_called = true; }));
+
+  test_support::DetachedTask close_task([sender]() { sender->close(); });
+  ASSERT_TRUE(close_task.waitForStart(kHangTimeout));
+  EXPECT_FALSE(close_task.waitFor(std::chrono::milliseconds(50)));
+  unblock_send();
+  ASSERT_TRUE(close_task.waitFor(std::chrono::seconds(2)));
+  close_task.get();
+
+  EXPECT_FALSE(restart_drop_called->load());
+  EXPECT_FALSE(sender->busy());
 }
 
 }  // namespace

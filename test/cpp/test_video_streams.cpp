@@ -802,6 +802,26 @@ GstElementPtr startWithAppSrc(GStreamerStream & stream)
 
 TEST_F(StreamTest, PassthroughRetiresAPendingPublishBeforeStopOrRestart)
 {
+  struct PublishState
+  {
+    FakeRoomConnection connection;
+    std::promise<void> publishing;
+    std::promise<void> release;
+    std::shared_future<void> released = release.get_future().share();
+    std::atomic<bool> release_once{false};
+    std::atomic<int> requests{0};
+    std::atomic<int> feedback_reads{0};
+    std::optional<TrackPublisher> publisher;
+    PipelineCallbacks callbacks;
+
+    void unblock()
+    {
+      if (!release_once.exchange(true)) {
+        release.set_value();
+      }
+    }
+  };
+
   enum class Action
   {
     Stop,
@@ -810,51 +830,62 @@ TEST_F(StreamTest, PassthroughRetiresAPendingPublishBeforeStopOrRestart)
   };
   for (const auto action : {Action::Stop, Action::Restart, Action::RestartThenStop}) {
     SCOPED_TRACE(static_cast<int>(action));
-    FakeRoomConnection connection;
-    std::promise<void> publishing;
-    std::promise<void> release;
-    connection.state->publish_video_track_hook = [&](const auto &) {
-      publishing.set_value();
-      EXPECT_EQ(release.get_future().wait_for(kHangTimeout), std::future_status::ready);
+    auto state = std::make_shared<PublishState>();
+    const ScopeExit ensure_unblocked([state]() { state->unblock(); });
+    state->connection.state->publish_video_track_hook = [weak_state =
+                                                           std::weak_ptr<PublishState>(state)](const auto &) {
+      const auto locked = weak_state.lock();
+      if (!locked) {
+        return;
+      }
+      locked->publishing.set_value();
+      EXPECT_EQ(locked->released.wait_for(kHangTimeout), std::future_status::ready);
     };
-    std::atomic<int> requests{0};
-    std::atomic<int> feedback_reads{0};
     const bool expect_request = action == Action::Restart;
-    {
-      TrackPublisher publisher(connection, makePassthroughSpec(kH264AppSrc), [&](const auto &) {
-        ++feedback_reads;
+    state->publisher.emplace(
+      state->connection, makePassthroughSpec(kH264AppSrc), [state_ptr = state.get()](const auto &) {
+        ++state_ptr->feedback_reads;
         return livekit::EncodedVideoSource::Feedback{};
       });
-      const auto callbacks = TrackPublisherTestAccess::encodedCallbacks(publisher, [&]() { ++requests; });
-      {
-        const ScopeExit unblock([&]() { release.set_value(); });
-        callbacks.on_encoded_frame(makeEncodedFrame(true), false);
-        ASSERT_EQ(publishing.get_future().wait_for(kHangTimeout), std::future_status::ready);
-        ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(2), [&]() { callbacks.on_stopped(); }));
-        if (action != Action::Stop) {
-          publisher.awaitKeyFrame();
-          // The replacement sends only this delta until the bridge asks for a keyframe.
-          callbacks.on_encoded_frame(makeEncodedFrame(false), false);
-          EXPECT_EQ(requests.load(), 0);
-          if (action == Action::RestartThenStop) {
-            ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(2), [&]() { callbacks.on_stopped(); }));
-          }
+    state->callbacks = TrackPublisherTestAccess::encodedCallbacks(
+      *state->publisher, [weak_state = std::weak_ptr<PublishState>(state)]() {
+        if (const auto locked = weak_state.lock()) {
+          ++locked->requests;
         }
-      }
-      ASSERT_TRUE(test_support::waitUntil([&]() {
-        return TrackPublisherTestAccess::senderIdle(publisher) && (!expect_request || requests.load() != 0);
-      }));
-      if (expect_request) {
-        EXPECT_EQ(feedback_reads.load(), 0);
-        EXPECT_EQ(requests.load(), 1);
-        callbacks.on_encoded_frame(makeEncodedFrame(true), false);
-        EXPECT_TRUE(test_support::waitUntil([&]() { return feedback_reads.load() == 1; }));
+      });
+
+    state->callbacks.on_encoded_frame(makeEncodedFrame(true), false);
+    ASSERT_EQ(state->publishing.get_future().wait_for(kHangTimeout), std::future_status::ready);
+    ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(2), [state]() { state->callbacks.on_stopped(); }));
+    if (action != Action::Stop) {
+      state->publisher->awaitKeyFrame();
+      // The replacement sends only this delta until the bridge asks for a keyframe.
+      state->callbacks.on_encoded_frame(makeEncodedFrame(false), false);
+      EXPECT_EQ(state->requests.load(), 0);
+      if (action == Action::RestartThenStop) {
+        ASSERT_TRUE(
+          test_support::finishesWithin(std::chrono::seconds(2), [state]() { state->callbacks.on_stopped(); }));
       }
     }
+    state->unblock();
+
+    ASSERT_TRUE(test_support::waitUntil([&]() {
+      return TrackPublisherTestAccess::senderIdle(*state->publisher) &&
+             (!expect_request || state->requests.load() != 0);
+    }));
+    if (expect_request) {
+      EXPECT_EQ(state->feedback_reads.load(), 0);
+      EXPECT_EQ(state->requests.load(), 1);
+      state->callbacks.on_encoded_frame(makeEncodedFrame(true), false);
+      EXPECT_TRUE(test_support::waitUntil([&]() { return state->feedback_reads.load() == 1; }));
+    }
+    state->callbacks = {};
+    state->publisher.reset();
+
     if (!expect_request) {
-      EXPECT_EQ(feedback_reads.load(), 0);
+      EXPECT_EQ(state->feedback_reads.load(), 0);
     }
-    EXPECT_EQ(requests.load(), expect_request ? 1 : 0);
+    EXPECT_EQ(state->requests.load(), expect_request ? 1 : 0);
   }
 }
 
@@ -903,6 +934,7 @@ TEST_F(StreamTest, PassthroughLeaseExpiryAndRenewalDoesNotLogDiscontinuityAndWai
   FakeRoomConnection connection;
   ForwardingLease lease;
   std::atomic<int> feedback_reads{0};
+  std::atomic<int> requests{0};
   TrackPublisher publisher(
     connection,
     makePassthroughSpec(kH264AppSrc),
@@ -912,7 +944,6 @@ TEST_F(StreamTest, PassthroughLeaseExpiryAndRenewalDoesNotLogDiscontinuityAndWai
     },
     nullptr,
     lease);
-  std::atomic<int> requests{0};
   const auto callbacks = TrackPublisherTestAccess::encodedCallbacks(publisher, [&]() { ++requests; });
 
   // Publish and send a keyframe while active.
@@ -941,14 +972,16 @@ TEST_F(StreamTest, PassthroughLeaseExpiryAndRenewalDoesNotLogDiscontinuityAndWai
 
 TEST_F(StreamTest, PassthroughRetiredOrClosedSendFailureDoesNotLogOrStall)
 {
-  auto now = std::chrono::steady_clock::time_point{};
-  const auto clock = [&]() { return now; };
   {
     SCOPED_TRACE("retired run");
-    test_support::ScopedLogCapture logs;
+    auto now = std::chrono::steady_clock::time_point{};
+    const auto clock = [&]() { return now; };
     FakeRoomConnection connection;
     TrackPublisher publisher(connection, makePassthroughSpec(kH264AppSrc), nullptr, clock);
     ASSERT_TRUE(publisher.captureEncoded(makeEncodedFrame(true), []() {}));
+    // Arm awaiting_since_ at now == 0 without touching send_failed_log_throttle_.
+    ASSERT_FALSE(publisher.captureEncoded(makeEncodedFrame(false), []() {}, true));
+    test_support::ScopedLogCapture logs;
     publisher.awaitKeyFrame();
     now += std::chrono::seconds(60);
 
@@ -962,10 +995,14 @@ TEST_F(StreamTest, PassthroughRetiredOrClosedSendFailureDoesNotLogOrStall)
   }
   {
     SCOPED_TRACE("closed publisher");
-    test_support::ScopedLogCapture logs;
+    auto now = std::chrono::steady_clock::time_point{};
+    const auto clock = [&]() { return now; };
     FakeRoomConnection connection;
     TrackPublisher publisher(connection, makePassthroughSpec(kH264AppSrc), nullptr, clock);
     ASSERT_TRUE(publisher.captureEncoded(makeEncodedFrame(true), []() {}));
+    // Arm awaiting_since_ at now == 0 without touching send_failed_log_throttle_.
+    ASSERT_FALSE(publisher.captureEncoded(makeEncodedFrame(false), []() {}, true));
+    test_support::ScopedLogCapture logs;
     TrackPublisherTestAccess::close(publisher);
     now += std::chrono::seconds(60);
 

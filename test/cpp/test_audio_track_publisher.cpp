@@ -151,11 +151,31 @@ TEST(AudioTrackPublisherTest, ClosingCallbackGateInterruptsAMultiSecondAudioBuff
 
   ASSERT_EQ(published_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
   std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  EXPECT_FALSE(capture_task.ready());
   run->close();
   ASSERT_TRUE(capture_task.waitFor(std::chrono::seconds(2))) << "Capture did not stop when callback gate closed.";
   capture_task.get();
   EXPECT_EQ(logs.countLines({"audio_stream_capture_failed_drop"}), 0U);
   EXPECT_EQ(logs.countLines({"audio_stream_frame_captured"}), 0U);
+}
+
+TEST(AudioTrackPublisherTest, InvalidOrUndersizedAudioFrameIsDroppedBeforePublish)
+{
+  test_support::ScopedLogCapture logs;
+  FakeRoomConnection connection;
+  TrackPublisher publisher(connection, makeSpec("other_audio:invalid", "lkros.audio.other.invalid"));
+
+  // Default-constructed frame has non-positive dimensions.
+  publisher.capture(livekit::AudioFrame{});
+  EXPECT_TRUE(connection.state->published_audio_track_names.empty());
+  EXPECT_EQ(logs.countLines({"audio_stream_capture_failed_drop"}), 0U);
+
+  // Buffer smaller than num_channels * samples_per_channel logs a drop without publishing.
+  livekit::AudioFrame undersized = makeFrame(48000, 2, 480);
+  undersized.data().resize(10);
+  publisher.capture(undersized);
+  EXPECT_TRUE(connection.state->published_audio_track_names.empty());
+  EXPECT_EQ(logs.countLines({"audio_stream_capture_failed_drop"}), 1U);
 }
 
 TEST(AudioTrackPublisherTest, PublishOptionsFlowThroughToRoomConnection)
