@@ -27,12 +27,13 @@ namespace
 
 constexpr char kHealthStateKey[] = "health_state";
 constexpr char kHealthyState[] = "healthy";
+constexpr char kUnknownHealthState[] = "unknown_health_state";
 
 std::string lookupHealthState(const diagnostic_msgs::msg::DiagnosticStatus & status)
 {
   for (const auto & pair : status.values) {
     if (pair.key == kHealthStateKey) {
-      return pair.value;
+      return pair.value.empty() ? kUnknownHealthState : pair.value;
     }
   }
   return kHealthyState;

@@ -15,6 +15,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include <memory>
@@ -22,6 +23,7 @@
 #include <string>
 
 #include "diagnostic_msgs/msg/diagnostic_array.hpp"
+#include "rcl_interfaces/msg/parameter_descriptor.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "utils/log_event.hpp"
 #include "watchdog/bridge_watchdog.hpp"
@@ -29,10 +31,30 @@
 namespace
 {
 
+constexpr double kMaxTimeoutSeconds = 86400.0 * 365.0;
+
+double declareSecondsParameter(rclcpp::Node & node, const char * param_name, double default_value)
+{
+  rcl_interfaces::msg::ParameterDescriptor descriptor;
+  descriptor.dynamic_typing = true;
+  const rclcpp::ParameterValue value =
+    node.declare_parameter(param_name, rclcpp::ParameterValue(default_value), descriptor);
+  switch (value.get_type()) {
+    case rclcpp::ParameterType::PARAMETER_DOUBLE:
+      return value.get<double>();
+    case rclcpp::ParameterType::PARAMETER_INTEGER:
+      return static_cast<double>(value.get<std::int64_t>());
+    default:
+      throw std::invalid_argument(std::string(param_name) + " must be a double or integer.");
+  }
+}
+
 std::chrono::milliseconds millisecondsFromSeconds(const char * param_name, double seconds)
 {
-  if (!std::isfinite(seconds) || seconds <= 0.0) {
-    throw std::invalid_argument(std::string(param_name) + " must be a finite positive number.");
+  if (!std::isfinite(seconds) || seconds <= 0.0 || seconds > kMaxTimeoutSeconds) {
+    throw std::invalid_argument(
+      std::string(param_name) + " must be a finite positive number up to " + std::to_string(kMaxTimeoutSeconds) +
+      " seconds.");
   }
   const auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::duration<double>(seconds));
   if (duration <= std::chrono::milliseconds::zero()) {
@@ -51,25 +73,18 @@ int main(int argc, char ** argv)
 
   livekit_ros2_bridge::BridgeWatchdogConfig config;
   std::chrono::milliseconds check_period{1000};
+  std::unique_ptr<livekit_ros2_bridge::BridgeWatchdogMonitor> monitor;
   try {
     config.target_status_name =
       node->declare_parameter<std::string>("target_status_name", "livekit_ros2_bridge: connection");
     config.startup_grace =
-      millisecondsFromSeconds("startup_grace_seconds", node->declare_parameter<double>("startup_grace_seconds", 30.0));
+      millisecondsFromSeconds("startup_grace_seconds", declareSecondsParameter(*node, "startup_grace_seconds", 30.0));
     config.stale_timeout =
-      millisecondsFromSeconds("stale_timeout_seconds", node->declare_parameter<double>("stale_timeout_seconds", 15.0));
+      millisecondsFromSeconds("stale_timeout_seconds", declareSecondsParameter(*node, "stale_timeout_seconds", 15.0));
     config.unhealthy_timeout = millisecondsFromSeconds(
-      "unhealthy_timeout_seconds", node->declare_parameter<double>("unhealthy_timeout_seconds", 15.0));
+      "unhealthy_timeout_seconds", declareSecondsParameter(*node, "unhealthy_timeout_seconds", 15.0));
     check_period =
-      millisecondsFromSeconds("check_period_seconds", node->declare_parameter<double>("check_period_seconds", 1.0));
-  } catch (const std::exception & exc) {
-    livekit_ros2_bridge::LogEvent(logger, "bridge_watchdog_config_invalid").fieldQuoted("error", exc.what()).error();
-    rclcpp::shutdown();
-    return EXIT_FAILURE;
-  }
-
-  std::unique_ptr<livekit_ros2_bridge::BridgeWatchdogMonitor> monitor;
-  try {
+      millisecondsFromSeconds("check_period_seconds", declareSecondsParameter(*node, "check_period_seconds", 1.0));
     monitor = std::make_unique<livekit_ros2_bridge::BridgeWatchdogMonitor>(
       config, livekit_ros2_bridge::BridgeWatchdogMonitor::SteadyClock::now());
   } catch (const std::exception & exc) {

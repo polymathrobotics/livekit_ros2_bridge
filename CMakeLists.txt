@@ -370,6 +370,13 @@ if(BUILD_TESTING)
     WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
     TIMEOUT 60
   )
+  ament_add_test(
+    smoke_test_${PROJECT_NAME}_watchdog
+    GENERATE_RESULT_FOR_RETURN_CODE_ZERO
+    COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/test/smoke/smoke_test_watchdog.sh"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+    TIMEOUT 30
+  )
 endif()
 
 ament_package()

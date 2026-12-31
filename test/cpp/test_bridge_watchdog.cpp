@@ -135,6 +135,22 @@ TEST(BridgeWatchdogTest, TreatsMissingHealthStateAsHealthyForBackwardsCompatibil
   EXPECT_FALSE(monitor.evaluate(t0 + std::chrono::seconds(15)).has_value());
 }
 
+TEST(BridgeWatchdogTest, NormalizesEmptyHealthStateToUnknownHealthState)
+{
+  const auto t0 = BridgeWatchdogMonitor::SteadyClock::time_point{};
+  BridgeWatchdogMonitor monitor(makeConfig(), t0);
+
+  monitor.onDiagnostic(
+    makeStatus(kTargetStatusName, diagnostic_msgs::msg::DiagnosticStatus::ERROR, "Connected", ""),
+    t0 + std::chrono::seconds(1));
+  EXPECT_FALSE(monitor.evaluate(t0 + std::chrono::seconds(10)).has_value());
+
+  const auto trip = monitor.evaluate(t0 + std::chrono::seconds(11));
+  ASSERT_TRUE(trip.has_value());
+  EXPECT_EQ(trip->reason, "unknown_health_state");
+  EXPECT_DOUBLE_EQ(trip->elapsed_seconds, 10.0);
+}
+
 TEST(BridgeWatchdogTest, TripsOnSustainedUnhealthyStatesAndClearsOnRecovery)
 {
   const auto t0 = BridgeWatchdogMonitor::SteadyClock::time_point{};
