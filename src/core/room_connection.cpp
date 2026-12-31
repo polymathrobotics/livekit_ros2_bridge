@@ -14,10 +14,13 @@
 
 #include "core/room_connection.hpp"
 
+#include <array>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -44,6 +47,7 @@
 #include "rclcpp/logging.hpp"
 #include "utils/log_event.hpp"
 #include "utils/scope_exit.hpp"
+#include "utils/try_start_task.hpp"
 
 namespace livekit_ros2_bridge
 {
@@ -141,8 +145,9 @@ std::shared_ptr<livekit::RemoteTrackPublication> findRemotePublication(
 class SdkRoomConnection final : public RoomConnection, private livekit::RoomDelegate
 {
 public:
-  explicit SdkRoomConnection(ConnectRoom connect_room = connectSdkRoom)
+  explicit SdkRoomConnection(ConnectRoom connect_room = connectSdkRoom, SendByteStream send_byte_stream = {})
   : connect_room_(std::move(connect_room))
+  , send_byte_stream_(std::move(send_byte_stream))
   {
     if (!connect_room_) {
       throw std::invalid_argument("Room connection callback must not be empty.");
@@ -197,24 +202,43 @@ public:
     // Join outside mutex_; the connection task may reacquire it before exit.
     task.join();
 
-    detachRoom();
-
-    bool shutdown_sdk = false;
-    {
-      RoomEventCallbacks callbacks;
-      std::lock_guard<std::mutex> clear_lock(mutex_);
-      callbacks = std::move(callbacks_);
-      shutdown_sdk = sdk_initialized_;
-      sdk_initialized_ = false;
-    }
-    if (shutdown_sdk) {
-      try {
-        livekit::shutdown();
-      } catch (...) {
-        LogEvent(kLogger, "sdk_shutdown_failed").fieldException("error", std::current_exception()).error();
+    // Disconnect first to close admission and unblock writers waiting on the data channel; this
+    // cleanup runs after detachRoom() even if detachRoom() throws.
+    const ScopeExit teardown([this]() {
+      // Close admission in case detachRoom() threw early, then move out pending echo writers so
+      // concurrent callers reject immediately while we join them with the room and SDK still alive.
+      std::array<std::future<void>, kMaxConcurrentByteStreams> tasks;
+      {
+        std::lock_guard<std::mutex> lock(byte_stream_tasks_mutex_);
+        byte_stream_room_generation_ = 0;
+        tasks = std::move(byte_stream_tasks_);
       }
-    }
-    detached_room_.reset();
+      tasks = {};
+
+      bool should_shutdown = false;
+      {
+        RoomEventCallbacks callbacks;
+        std::lock_guard<std::mutex> clear_lock(mutex_);
+        callbacks = std::move(callbacks_);
+        should_shutdown = sdk_initialized_;
+        sdk_initialized_ = false;
+      }
+      if (should_shutdown) {
+        try {
+          livekit::shutdown();
+        } catch (...) {
+          try {
+            LogEvent(kLogger, "sdk_shutdown_failed").fieldException("error", std::current_exception()).error();
+          } catch (...) {
+          }
+        }
+      }
+
+      // Destroy the detached room only after livekit::shutdown() has drained SDK listeners.
+      detached_room_.reset();
+    });
+
+    detachRoom();
   }
 
   bool registerRpc(const std::string & method, livekit::LocalParticipant::RpcHandler handler) override
@@ -537,26 +561,30 @@ public:
       throw std::invalid_argument("Byte-stream payload is required.");
     }
 
-    const auto ref = participantRef();
-    if (ref.participant == nullptr) {
-      throw std::runtime_error(kLocalParticipantUnavailable);
+    std::shared_ptr<livekit::Room> room;
+    std::uint64_t room_generation = 0;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (stopping_ || state_ == livekit::ConnectionState::Disconnected || !canSendByteStreamLocked()) {
+        throw std::runtime_error(kLocalParticipantUnavailable);
+      }
+      room = room_;
+      room_generation = room_generation_;
     }
 
-    // STOPGAP — converge with the broader uncancellable-blocking-.get() sweep.
-    //
-    // The writer constructor, write(), and close() are uncancellable blocking SDK calls that a
-    // stalled client can hang indefinitely. Running them on an RPC-handler or SDK-callback thread
-    // would wedge live data relay and callbacks, so they run on a detached thread holding the room.
-    //
-    // This is a deliberately localized fix; fold it into the systemic blocking-call sweep.
-    // Do not move write()/close() back onto an RPC-handler or SDK-callback thread.
-    std::thread([room = ref.room, topic, name, content_type, payload, destination_identity]() {
-      // One backstop for the whole body: the ByteStreamWriter constructor, the write, and both
-      // close() calls are uncancellable FFI that throw (per the SDK header) on transfer errors and
-      // teardown races. An exception escaping a detached thread calls std::terminate() and aborts
-      // the process, so nothing is allowed past this boundary, and every failure is logged
-      // here exactly once.
+    auto send = [room = std::move(room),
+                 sender = send_byte_stream_,
+                 topic,
+                 name,
+                 content_type,
+                 payload = std::move(payload),
+                 destination_identity]() {
       try {
+        if (sender) {
+          sender(room, topic, name, content_type, payload, destination_identity);
+          return;
+        }
+
         auto participant = lockedLocalParticipant(room);
         if (participant == nullptr) {
           LogEvent(kLogger, "byte_stream_send_skipped")
@@ -587,7 +615,18 @@ public:
           .fieldException("error", std::current_exception())
           .warn();
       }
-    }).detach();
+    };
+
+    // Serialize admission with detachRoom() without holding mutex_ across task join/spawn. The
+    // writer can block indefinitely, so run it outside the RPC handler and keep the SDK alive
+    // until it returns.
+    std::lock_guard<std::mutex> lock(byte_stream_tasks_mutex_);
+    if (byte_stream_room_generation_ == 0U || byte_stream_room_generation_ != room_generation) {
+      throw std::runtime_error(kLocalParticipantUnavailable);
+    }
+    if (!tryStartTask(byte_stream_tasks_, std::move(send))) {
+      throw std::runtime_error("Too many byte-stream sends in flight.");
+    }
   }
 
 private:
@@ -595,6 +634,12 @@ private:
   static std::shared_ptr<livekit::LocalParticipant> lockedLocalParticipant(const std::shared_ptr<livekit::Room> & room)
   {
     return room == nullptr ? std::shared_ptr<livekit::LocalParticipant>{} : room->localParticipant().lock();
+  }
+
+  // Requires mutex_ to be held.
+  bool canSendByteStreamLocked() const
+  {
+    return send_byte_stream_ ? room_ != nullptr : lockedLocalParticipant(room_) != nullptr;
   }
 
   ParticipantRef participantRef() const
@@ -865,7 +910,16 @@ private:
         return false;
       }
     }
-    ++room_generation_;
+    const std::uint64_t generation = ++room_generation_;
+    lock.unlock();
+    {
+      std::lock_guard<std::mutex> byte_stream_lock(byte_stream_tasks_mutex_);
+      byte_stream_room_generation_ = generation;
+    }
+    lock.lock();
+    if (cancel_connect_) {
+      return false;
+    }
     room_ = room;
     return true;
   }
@@ -887,15 +941,23 @@ private:
       state_ = livekit::ConnectionState::Disconnected;
     }
 
+    {
+      std::lock_guard<std::mutex> lock(byte_stream_tasks_mutex_);
+      byte_stream_room_generation_ = 0;
+    }
+
     if (room != nullptr) {
       // If end-of-stream cleanup already claimed the room, disconnect() is a no-op even while
       // the SDK listener is still using it. Keep the room until SDK shutdown drains listeners.
       detached_room_ = std::move(room);
-      detached_room_->setDelegate(nullptr);
       try {
+        detached_room_->setDelegate(nullptr);
         (void)detached_room_->disconnect();
       } catch (...) {
-        LogEvent(kLogger, "room_disconnect_failed").fieldException("error", std::current_exception()).warn();
+        try {
+          LogEvent(kLogger, "room_disconnect_failed").fieldException("error", std::current_exception()).warn();
+        } catch (...) {
+        }
       }
     }
   }
@@ -1204,8 +1266,14 @@ private:
   }
 
   const ConnectRoom connect_room_;
+  const SendByteStream send_byte_stream_;
   mutable std::mutex mutex_;
   std::thread connect_task_;
+  static constexpr std::size_t kMaxConcurrentByteStreams = 16;
+  // Never held at the same time as mutex_.
+  std::mutex byte_stream_tasks_mutex_;
+  std::uint64_t byte_stream_room_generation_ = 0;
+  std::array<std::future<void>, kMaxConcurrentByteStreams> byte_stream_tasks_;
 
   // Set only after all startup RPCs have registered successfully.
   std::shared_ptr<livekit::Room> room_;
@@ -1245,9 +1313,9 @@ std::unique_ptr<RoomConnection> createRoomConnection()
   return std::make_unique<SdkRoomConnection>();
 }
 
-std::unique_ptr<RoomConnection> createRoomConnection(ConnectRoom connect_room)
+std::unique_ptr<RoomConnection> createRoomConnection(ConnectRoom connect_room, SendByteStream send_byte_stream)
 {
-  return std::make_unique<SdkRoomConnection>(std::move(connect_room));
+  return std::make_unique<SdkRoomConnection>(std::move(connect_room), std::move(send_byte_stream));
 }
 
 }  // namespace livekit_ros2_bridge

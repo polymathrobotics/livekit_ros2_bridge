@@ -174,11 +174,9 @@ public:
   // `topic` is the fixed stream topic (e.g. lkros.echo.once); `name` is the per-delivery label the
   // recipient reads to route the stream (e.g. the requested ROS topic). `payload` is a shared,
   // immutable buffer (typically aliased from the publisher's cached last message), so dispatch never
-  // copies the bytes. Non-blocking: the actual SDK write runs on a detached thread, so a slow/hung
-  // client never blocks the caller. See the implementation for the threading rationale.
-  // Each call spawns one detached sender; sends are not rate-limited, so callers are responsible for
-  // any throttling. Throws synchronously if the payload is null or the local participant is
-  // unavailable; a transfer failure after handoff is logged by the sender, not thrown.
+  // copies the bytes. Dispatch starts a send immediately or throws if the payload is null,
+  // the participant is unavailable, or all sends are busy. The sender logs transfer failures.
+  // stop() disconnects the room to interrupt transfers, then joins senders before SDK shutdown.
   virtual void sendByteStream(
     const std::string & topic,
     const std::string & name,
@@ -190,10 +188,18 @@ public:
 std::unique_ptr<RoomConnection> createRoomConnection();
 
 // A successful connect returns the local participant's registration function. An empty function
-// signals connection failure. Keeping the two blocking SDK operations here lets tests drive room
-// events and registration independently without a LiveKit server.
+// signals connection failure. Keeping these blocking SDK operations injectable lets tests drive
+// room events, RPC registration, and byte-stream sends (defaulting to livekit::ByteStreamWriter)
+// without a LiveKit server.
 using RegisterRpcMethod = std::function<void(const std::string &, livekit::LocalParticipant::RpcHandler)>;
 using ConnectRoom = std::function<RegisterRpcMethod(livekit::Room &, livekit::RoomDelegate &, const LiveKitConfig &)>;
-std::unique_ptr<RoomConnection> createRoomConnection(ConnectRoom connect_room);
+using SendByteStream = std::function<void(
+  const std::shared_ptr<livekit::Room> &,
+  const std::string & topic,
+  const std::string & name,
+  const std::string & content_type,
+  std::shared_ptr<const std::vector<std::uint8_t>> payload,
+  const std::string & destination_identity)>;
+std::unique_ptr<RoomConnection> createRoomConnection(ConnectRoom connect_room, SendByteStream send_byte_stream = {});
 
 }  // namespace livekit_ros2_bridge

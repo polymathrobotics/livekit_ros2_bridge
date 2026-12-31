@@ -267,6 +267,7 @@ if(BUILD_TESTING)
   livekit_ros2_bridge_add_test(test_room_connection test/cpp/test_room_connection.cpp)
   livekit_ros2_bridge_add_test(test_runtime_config test/cpp/test_runtime_config.cpp)
   livekit_ros2_bridge_add_test(test_scope_exit test/cpp/test_scope_exit.cpp)
+  livekit_ros2_bridge_add_test(test_try_start_task test/cpp/test_try_start_task.cpp)
   livekit_ros2_bridge_add_test(
     test_service_call_payloads
     test/cpp/test_service_call_payloads.cpp

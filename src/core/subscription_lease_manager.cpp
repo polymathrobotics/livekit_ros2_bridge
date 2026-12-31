@@ -568,7 +568,7 @@ EchoOnceResult SubscriptionLeaseManager::echoCachedMessage(
   }
 
   try {
-    // The send is non-blocking (fire-and-forget on a detached thread), so a later transfer failure
+    // The send is non-blocking, so a later transfer failure
     // is logged inside the sender, not surfaced here. We report Sent the moment the cached bytes are
     // handed off. `name` carries the resolved ROS topic so the client's one handler can route it.
     room_connection_.sendByteStream(
@@ -578,8 +578,9 @@ EchoOnceResult SubscriptionLeaseManager::echoCachedMessage(
       snapshot->cdr,
       requester_identity);
   } catch (const std::exception & exc) {
-    // The dispatch failed synchronously (e.g. the room dropped between lookup and send). Report None
-    // so the client's retry loop tries again rather than assuming a delivery that never left.
+    // The dispatch failed synchronously (e.g. the room dropped between lookup and send, or all
+    // concurrent echo slots were busy). Report None so the client's retry loop tries again rather
+    // than assuming a delivery that never left.
     if (const std::size_t pending = echo_once_send_failed_throttle_.record(); pending > 0U) {
       LogEvent(kLogger, "echo_once_send_failed")
         .field("resource", snapshot->name)
