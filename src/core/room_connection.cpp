@@ -18,8 +18,10 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -588,6 +590,26 @@ public:
           .warn();
       }
     }).detach();
+  }
+
+  std::optional<std::future<livekit::SessionStats>> requestSessionStats() override
+  {
+    std::shared_ptr<livekit::Room> room;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (stopping_ || state_ != livekit::ConnectionState::Connected || room_ == nullptr) {
+        return std::nullopt;
+      }
+      room = room_;
+    }
+
+    try {
+      return room->getStats();
+    } catch (...) {
+      std::promise<livekit::SessionStats> failed;
+      failed.set_exception(std::current_exception());
+      return failed.get_future();
+    }
   }
 
 private:

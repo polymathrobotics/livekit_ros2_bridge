@@ -14,13 +14,17 @@
 
 #include "core/runtime.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <future>
+#include <iomanip>
+#include <locale>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -34,6 +38,7 @@
 #include "rclcpp/create_timer.hpp"
 #include "ros_interfaces/topic_creation.hpp"
 #include "utils/log_event.hpp"
+#include "utils/scope_exit.hpp"
 
 namespace livekit_ros2_bridge
 {
@@ -43,6 +48,28 @@ namespace
 
 constexpr auto kDiagnosticsPeriod = std::chrono::milliseconds(1000);
 constexpr auto kPruneInterval = std::chrono::seconds(1);
+
+std::int64_t steadyNowNs()
+{
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+    .count();
+}
+
+std::string formatSeconds(double seconds)
+{
+  std::ostringstream stream;
+  stream.imbue(std::locale::classic());
+  stream << std::fixed << std::setprecision(2) << seconds;
+  return stream.str();
+}
+
+diagnostic_msgs::msg::KeyValue makeKeyValue(std::string key, std::string value)
+{
+  diagnostic_msgs::msg::KeyValue pair;
+  pair.key = std::move(key);
+  pair.value = std::move(value);
+  return pair;
+}
 
 template <typename StreamConfig>
 std::vector<std::string> otherSourceIds(const StreamConfig & config)
@@ -83,7 +110,9 @@ Runtime::Runtime(
   Runtime::NodeInterfaces interfaces,
   std::unique_ptr<RoomConnection> connection,
   RuntimeConfig config,
-  SubscriptionLeaseManager::Clock::duration heartbeat_lease_duration)
+  SubscriptionLeaseManager::Clock::duration heartbeat_lease_duration,
+  std::chrono::milliseconds worker_stall_threshold,
+  PublisherTransportMonitor::Config publisher_transport_monitor_config)
 : clock_(interfaces.get_node_clock_interface()->get_clock())
 , logger_(interfaces.get_node_logging_interface()->get_logger())
 , config_(std::move(config))
@@ -112,6 +141,9 @@ Runtime::Runtime(
     subscription_lease_manager_,
     makeCapabilityFeatures(config_))
 , watchdog_(config_.watchdog, logger_)
+, worker_stall_threshold_(worker_stall_threshold)
+, publisher_transport_monitor_(
+    [this]() { return room_connection_->requestSessionStats(); }, logger_, publisher_transport_monitor_config)
 {
   try {
     start(interfaces);
@@ -156,6 +188,7 @@ void Runtime::start(NodeInterfaces interfaces)
     throw std::runtime_error("Failed to register required RPC methods");
   }
 
+  publisher_transport_monitor_.start();
   room_connection_->start(config_.livekit, makeRoomCallbacks());
 }
 
@@ -169,6 +202,7 @@ void Runtime::shutdown()
   callback_gate_->close();
   // Recovery callbacks are closed. Teardown can block past the watchdog deadline.
   watchdog_.stop();
+  publisher_transport_monitor_.stop();
   rpc_router_.beginShutdown();
   subscription_lease_manager_.beginShutdown();
   LogEvent(logger_, "node_shutdown_start").info();
@@ -302,11 +336,18 @@ void Runtime::startPrune()
     return;
   }
   if (subscription_lease_manager_.needsPrune()) {
-    prune_task_ = std::async(std::launch::async, [this]() {
-      runGuardedCallback(prune_failed_throttle_, "subscription_prune_failed", [this]() {
-        subscription_lease_manager_.pruneExpiredLeases();
+    prune_started_ns_.store(steadyNowNs(), std::memory_order_release);
+    try {
+      prune_task_ = std::async(std::launch::async, [this]() {
+        ScopeExit clear_started([this]() { prune_started_ns_.store(0, std::memory_order_release); });
+        runGuardedCallback(prune_failed_throttle_, "subscription_prune_failed", [this]() {
+          subscription_lease_manager_.pruneExpiredLeases();
+        });
       });
-    });
+    } catch (...) {
+      prune_started_ns_.store(0, std::memory_order_release);
+      throw;
+    }
   }
 }
 
@@ -315,13 +356,21 @@ void Runtime::startPrune()
 void Runtime::startHeartbeat(SubscriptionLeaseManager::AcceptedHeartbeat heartbeat)
 {
   std::lock_guard<std::mutex> lock(heartbeat_tasks_mutex_);
-  for (auto & task : heartbeat_tasks_) {
+  for (std::size_t i = 0; i < heartbeat_tasks_.size(); ++i) {
+    auto & task = heartbeat_tasks_[i];
     if (!task.valid() || task.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-      task = std::async(std::launch::async, [this, heartbeat = std::move(heartbeat)]() mutable {
-        runGuardedCallback(packet_handler_failed_throttle_, "livekit_packet_handler_failed", [this, &heartbeat]() {
-          subscription_lease_manager_.completeHeartbeat(std::move(heartbeat));
+      heartbeat_started_ns_[i].store(steadyNowNs(), std::memory_order_release);
+      try {
+        task = std::async(std::launch::async, [this, i, heartbeat = std::move(heartbeat)]() mutable {
+          ScopeExit clear_started([this, i]() { heartbeat_started_ns_[i].store(0, std::memory_order_release); });
+          runGuardedCallback(packet_handler_failed_throttle_, "livekit_packet_handler_failed", [this, &heartbeat]() {
+            subscription_lease_manager_.completeHeartbeat(std::move(heartbeat));
+          });
         });
-      });
+      } catch (...) {
+        heartbeat_started_ns_[i].store(0, std::memory_order_release);
+        throw;
+      }
       return;
     }
   }
@@ -337,25 +386,64 @@ void Runtime::startHeartbeat(SubscriptionLeaseManager::AcceptedHeartbeat heartbe
 void Runtime::onConnectionStateChanged(livekit::ConnectionState state)
 {
   watchdog_.onStateChanged(state);
+  publisher_transport_monitor_.onConnectionStateChanged(state);
   connection_state_ = state;
   LogEvent(logger_, "connection_state_changed").fieldEnum("state", state).info();
   publishDiagnostics();
 }
 
+std::chrono::nanoseconds Runtime::maxWorkerAge() const
+{
+  const std::int64_t now_ns = steadyNowNs();
+  std::int64_t max_age_ns = 0;
+  const auto consider = [now_ns, &max_age_ns](const std::atomic<std::int64_t> & started_ns) {
+    const std::int64_t start = started_ns.load(std::memory_order_acquire);
+    if (start > 0 && now_ns > start) {
+      max_age_ns = std::max(max_age_ns, now_ns - start);
+    }
+  };
+  consider(prune_started_ns_);
+  for (const auto & started_ns : heartbeat_started_ns_) {
+    consider(started_ns);
+  }
+  return std::chrono::nanoseconds(max_age_ns);
+}
+
 void Runtime::publishDiagnostics()
 {
   const auto state = connection_state_.load();
+  const auto max_worker_age = maxWorkerAge();
+  const auto transport = publisher_transport_monitor_.snapshot();
+  const std::string connection_state_name(magic_enum::enum_name(state));
 
+  std::string health_state = "healthy";
   diagnostic_msgs::msg::DiagnosticStatus status;
-  status.level = diagnosticLevel(state);
   status.name = "livekit_ros2_bridge: connection";
-  status.message = std::string(magic_enum::enum_name(state));
   status.hardware_id = "livekit";
+  if (state == livekit::ConnectionState::Connected) {
+    if (max_worker_age >= worker_stall_threshold_) {
+      status.level = diagnostic_msgs::msg::DiagnosticStatus::ERROR;
+      status.message = "Connected (worker stalled)";
+      health_state = "worker_stalled";
+    } else if (transport.failed) {
+      status.level = diagnostic_msgs::msg::DiagnosticStatus::ERROR;
+      status.message = "Connected (publisher transport failed)";
+      health_state = "publisher_transport_failed";
+    } else {
+      status.level = diagnostic_msgs::msg::DiagnosticStatus::OK;
+      status.message = "Connected";
+    }
+  } else {
+    status.level = diagnosticLevel(state);
+    status.message = connection_state_name;
+  }
 
-  diagnostic_msgs::msg::KeyValue connection_state;
-  connection_state.key = "connection_state";
-  connection_state.value = status.message;
-  status.values.push_back(std::move(connection_state));
+  status.values.push_back(makeKeyValue("connection_state", connection_state_name));
+  status.values.push_back(makeKeyValue("health_state", std::move(health_state)));
+  status.values.push_back(
+    makeKeyValue("max_worker_age_seconds", formatSeconds(std::chrono::duration<double>(max_worker_age).count())));
+  status.values.push_back(
+    makeKeyValue("publisher_transport_state", std::string(publisherTransportHealthName(transport.state))));
 
   diagnostic_msgs::msg::DiagnosticArray array;
   array.header.stamp = clock_->now();

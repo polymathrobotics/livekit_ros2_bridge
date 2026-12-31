@@ -139,6 +139,7 @@ add_library(${PROJECT_NAME} SHARED
   src/core/access_policy.cpp
   src/core/connection_watchdog.cpp
   src/core/data_track_publisher.cpp
+  src/core/publisher_transport_monitor.cpp
   src/core/room_connection.cpp
   src/core/ros_service_caller.cpp
   src/core/ros_topic_publisher.cpp
@@ -217,6 +218,7 @@ if(BUILD_TESTING)
   livekit_ros2_bridge_add_test(test_base64 test/cpp/test_base64.cpp)
   livekit_ros2_bridge_add_test(test_callback_gate test/cpp/test_callback_gate.cpp)
   livekit_ros2_bridge_add_test(test_connection_watchdog test/cpp/test_connection_watchdog.cpp)
+  livekit_ros2_bridge_add_test(test_publisher_transport_monitor test/cpp/test_publisher_transport_monitor.cpp)
   livekit_ros2_bridge_add_test(
     test_echo_once_payloads
     test/cpp/test_echo_once_payloads.cpp

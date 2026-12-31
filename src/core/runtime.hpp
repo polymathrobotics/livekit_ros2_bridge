@@ -17,12 +17,14 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <future>
 #include <memory>
 #include <mutex>
 #include <string>
 
 #include "core/connection_watchdog.hpp"
+#include "core/publisher_transport_monitor.hpp"
 #include "core/room_connection.hpp"
 #include "core/ros_service_caller.hpp"
 #include "core/ros_topic_publisher.hpp"
@@ -68,12 +70,16 @@ public:
     rclcpp::node_interfaces::NodeTopicsInterface,
     rclcpp::node_interfaces::NodeWaitablesInterface>;
 
+  static constexpr auto kDefaultWorkerStallThreshold = std::chrono::seconds(20);
+
   Runtime(
     NodeInterfaces interfaces,
     std::unique_ptr<RoomConnection> connection,
     RuntimeConfig config,
     SubscriptionLeaseManager::Clock::duration heartbeat_lease_duration =
-      SubscriptionLeaseManager::kDefaultLeaseDuration);
+      SubscriptionLeaseManager::kDefaultLeaseDuration,
+    std::chrono::milliseconds worker_stall_threshold = kDefaultWorkerStallThreshold,
+    PublisherTransportMonitor::Config publisher_transport_monitor_config = {});
   ~Runtime();
 
   Runtime(const Runtime &) = delete;
@@ -88,6 +94,7 @@ private:
   void startPrune();
   void startHeartbeat(SubscriptionLeaseManager::AcceptedHeartbeat heartbeat);
   void onConnectionStateChanged(livekit::ConnectionState state);
+  std::chrono::nanoseconds maxWorkerAge() const;
   void publishDiagnostics();
   RoomEventCallbacks makeRoomCallbacks();
   template <typename Callback>
@@ -107,6 +114,8 @@ private:
   std::unique_ptr<audio::AudioOutputManager> audio_output_manager_;
   RpcRouter rpc_router_;
   ConnectionWatchdog watchdog_;
+  std::chrono::milliseconds worker_stall_threshold_;
+  PublisherTransportMonitor publisher_transport_monitor_;
   std::atomic<livekit::ConnectionState> connection_state_{livekit::ConnectionState::Disconnected};
   rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diagnostics_publisher_;
   rclcpp::TimerBase::SharedPtr diagnostics_timer_;
@@ -114,8 +123,10 @@ private:
 
   std::mutex heartbeat_tasks_mutex_;
   std::array<std::future<void>, 64> heartbeat_tasks_;
+  std::array<std::atomic<std::int64_t>, 64> heartbeat_started_ns_{};
   // Only the mutually exclusive timer callback accesses this until shutdown drains the callback gate.
   std::future<void> prune_task_;
+  std::atomic<std::int64_t> prune_started_ns_{0};
 
   // Packets arrive on LiveKit SDK delegate threads, which the bridge cannot assume are serialized.
   EventThrottle unsupported_topic_throttle_{kLogThrottle};
