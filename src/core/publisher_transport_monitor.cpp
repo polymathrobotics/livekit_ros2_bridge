@@ -21,6 +21,7 @@
 #include <variant>
 
 #include "utils/log_event.hpp"
+#include "utils/scope_exit.hpp"
 
 namespace livekit_ros2_bridge
 {
@@ -85,25 +86,34 @@ PublisherTransportMonitor::~PublisherTransportMonitor()
 void PublisherTransportMonitor::start()
 {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (started_ || stop_requested_ || !probe_) {
+  if (started_ || stopping_ || stop_requested_ || !probe_) {
     return;
   }
-  started_ = true;
   thread_ = std::thread([this]() { run(); });
+  started_ = true;
 }
 
 void PublisherTransportMonitor::stop()
 {
   std::thread thread;
   {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (!thread_.joinable()) {
+      stop_requested_ = true;
+      stopped_.wait(lock, [this]() { return !stopping_; });
+      return;
+    }
+    stopping_ = true;
     stop_requested_ = true;
     thread = std::move(thread_);
   }
+  ScopeExit finish_stop([this]() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    stopping_ = false;
+    stopped_.notify_all();
+  });
   wake_.notify_all();
-  if (thread.joinable()) {
-    thread.join();
-  }
+  thread.join();
 }
 
 void PublisherTransportMonitor::onConnectionStateChanged(livekit::ConnectionState state)
@@ -128,9 +138,6 @@ PublisherTransportMonitor::Snapshot PublisherTransportMonitor::snapshot() const
   Snapshot result;
   result.failed = failed_;
   result.state = health_;
-  if (failed_since_.has_value()) {
-    result.failed_seconds = std::max(0.0, std::chrono::duration<double>(SteadyClock::now() - *failed_since_).count());
-  }
   return result;
 }
 
@@ -145,39 +152,41 @@ std::optional<std::future<livekit::SessionStats>> PublisherTransportMonitor::inv
   }
 }
 
-PublisherTransportHealth PublisherTransportMonitor::waitForProbeResult(
+PublisherTransportMonitor::ProbeResult PublisherTransportMonitor::waitForProbeResult(
   std::future<livekit::SessionStats> & future, std::uint64_t generation)
 {
+  if (!future.valid()) {
+    return {PublisherTransportHealth::StatsUnavailable, "invalid_future", true};
+  }
+
   const auto deadline = SteadyClock::now() + config_.probe_timeout;
   while (true) {
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (stop_requested_ || !connected_ || generation != connection_generation_) {
-        return PublisherTransportHealth::Ok;
-      }
-    }
-
-    if (future.wait_for(std::chrono::milliseconds::zero()) == std::future_status::ready) {
-      try {
-        return classifyPublisherTransport(future.get());
-      } catch (...) {
-        return PublisherTransportHealth::StatsUnavailable;
+        return {PublisherTransportHealth::Ok, {}, true};
       }
     }
 
     const auto now = SteadyClock::now();
-    if (now >= deadline) {
-      return PublisherTransportHealth::StatsUnavailable;
-    }
+    const auto remaining =
+      now >= deadline
+        ? std::chrono::milliseconds::zero()
+        : std::max(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now), std::chrono::milliseconds(1));
+    const auto wait_for = std::min(config_.wait_slice, remaining);
 
-    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
-    const auto wait_for = std::min(config_.wait_slice, std::max(remaining, std::chrono::milliseconds(1)));
     if (future.wait_for(wait_for) == std::future_status::ready) {
       try {
-        return classifyPublisherTransport(future.get());
+        return {classifyPublisherTransport(future.get()), {}, true};
+      } catch (const std::exception & exc) {
+        return {PublisherTransportHealth::StatsUnavailable, exc.what(), true};
       } catch (...) {
-        return PublisherTransportHealth::StatsUnavailable;
+        return {PublisherTransportHealth::StatsUnavailable, "unknown_exception", true};
       }
+    }
+
+    if (now >= deadline) {
+      return {PublisherTransportHealth::StatsUnavailable, "probe_timeout", false};
     }
   }
 }
@@ -191,8 +200,20 @@ void PublisherTransportMonitor::clearFailureLocked()
 
 void PublisherTransportMonitor::run()
 {
+  // Retain an unresolved future within the same connection generation so timeouts do not pile up
+  // overlapping room->getStats() FFI requests.
+  std::optional<std::future<livekit::SessionStats>> pending_future;
+  std::uint64_t pending_generation = 0;
+
   std::unique_lock<std::mutex> lock(mutex_);
   while (!stop_requested_) {
+    if (!connected_) {
+      pending_future.reset();
+      clearFailureLocked();
+      wake_.wait(lock, [this]() { return stop_requested_ || connected_; });
+      continue;
+    }
+
     const std::uint64_t wait_generation = connection_generation_;
     wake_.wait_for(lock, config_.poll_interval, [this, wait_generation]() {
       return stop_requested_ || connection_generation_ != wait_generation;
@@ -201,30 +222,44 @@ void PublisherTransportMonitor::run()
       break;
     }
     if (!connected_) {
+      pending_future.reset();
       clearFailureLocked();
       continue;
     }
     if (connection_generation_ != wait_generation) {
+      pending_future.reset();
       // Restart poll_interval cleanly after entering Connected so startup/reconnect is not rushed.
       continue;
     }
 
     const std::uint64_t generation = connection_generation_;
-    lock.unlock();
+    if (pending_future.has_value() && pending_generation != generation) {
+      pending_future.reset();
+    }
 
-    auto maybe_future = invokeProbe();
-    if (!maybe_future.has_value()) {
+    if (!pending_future.has_value()) {
+      lock.unlock();
+      auto maybe_future = invokeProbe();
       lock.lock();
       if (stop_requested_) {
         break;
       }
-      if (connected_ && generation == connection_generation_) {
-        clearFailureLocked();
+      if (!connected_ || generation != connection_generation_) {
+        continue;
       }
-      continue;
+      if (!maybe_future.has_value()) {
+        clearFailureLocked();
+        continue;
+      }
+      pending_future = std::move(maybe_future);
+      pending_generation = generation;
     }
 
-    const auto health = waitForProbeResult(*maybe_future, generation);
+    lock.unlock();
+    const auto result = waitForProbeResult(*pending_future, generation);
+    if (result.resolved) {
+      pending_future.reset();
+    }
 
     bool log_unhealthy = false;
     bool log_recovered = false;
@@ -235,11 +270,12 @@ void PublisherTransportMonitor::run()
       break;
     }
     if (!connected_ || generation != connection_generation_) {
+      pending_future.reset();
       continue;
     }
 
     const auto now = SteadyClock::now();
-    if (health == PublisherTransportHealth::Ok) {
+    if (result.health == PublisherTransportHealth::Ok) {
       if (failed_ && failed_since_.has_value()) {
         log_recovered = true;
         duration_seconds = std::max(0.0, std::chrono::duration<double>(now - *failed_since_).count());
@@ -249,7 +285,7 @@ void PublisherTransportMonitor::run()
       if (!failed_since_.has_value()) {
         failed_since_ = now;
       }
-      health_ = health;
+      health_ = result.health;
       const auto failed_elapsed = now - *failed_since_;
       if (!failed_ && failed_elapsed >= config_.failure_threshold) {
         failed_ = true;
@@ -262,8 +298,9 @@ void PublisherTransportMonitor::run()
       lock.unlock();
       if (log_unhealthy) {
         LogEvent(logger_, "publisher_transport_unhealthy")
-          .field("state", publisherTransportHealthName(health))
+          .field("state", publisherTransportHealthName(result.health))
           .field("failed_duration_seconds", duration_seconds)
+          .fieldIfNotEmpty("detail", result.detail)
           .error();
       } else {
         LogEvent(logger_, "publisher_transport_recovered").field("failed_duration_seconds", duration_seconds).info();

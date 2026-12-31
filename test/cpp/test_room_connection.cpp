@@ -562,5 +562,24 @@ TEST(RoomConnectionRemoteTrackTest, SubscribeAndSnapshotRefuseOutsideARoomEvent)
   EXPECT_TRUE(connection->remoteTrackSnapshot().empty());
 }
 
+TEST(RoomConnectionStatsTest, ReturnsNulloptBeforeConnectWhileDisconnectedAndAfterStop)
+{
+  std::promise<void> activated;
+  const auto connection = createRoomConnection([&](livekit::Room &, livekit::RoomDelegate &, const LiveKitConfig &) {
+    activated.set_value_at_thread_exit();
+    return [](const std::string &, livekit::LocalParticipant::RpcHandler) {};
+  });
+
+  EXPECT_FALSE(connection->requestSessionStats().has_value());
+
+  connection->start({}, {});
+  ASSERT_EQ(activated.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  // RPC activation succeeded, but the SDK has not reported Connected yet.
+  EXPECT_FALSE(connection->requestSessionStats().has_value());
+
+  connection->stop();
+  EXPECT_FALSE(connection->requestSessionStats().has_value());
+}
+
 }  // namespace
 }  // namespace livekit_ros2_bridge

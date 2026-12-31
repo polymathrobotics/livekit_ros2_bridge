@@ -21,6 +21,7 @@
 #include <future>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -62,7 +63,6 @@ public:
   {
     bool failed = false;
     PublisherTransportHealth state = PublisherTransportHealth::Ok;
-    double failed_seconds = 0.0;
   };
 
   PublisherTransportMonitor(ProbeFn probe, rclcpp::Logger logger, Config config);
@@ -84,8 +84,15 @@ public:
   Snapshot snapshot() const;
 
 private:
+  struct ProbeResult
+  {
+    PublisherTransportHealth health = PublisherTransportHealth::Ok;
+    std::string detail;
+    bool resolved = true;
+  };
+
   std::optional<std::future<livekit::SessionStats>> invokeProbe() const;
-  PublisherTransportHealth waitForProbeResult(std::future<livekit::SessionStats> & future, std::uint64_t generation);
+  ProbeResult waitForProbeResult(std::future<livekit::SessionStats> & future, std::uint64_t generation);
   void clearFailureLocked();
   void run();
 
@@ -95,7 +102,9 @@ private:
 
   mutable std::mutex mutex_;
   std::condition_variable wake_;
+  std::condition_variable stopped_;
   bool started_ = false;
+  bool stopping_ = false;
   bool stop_requested_ = false;
   bool connected_ = false;
   std::uint64_t connection_generation_ = 0;
