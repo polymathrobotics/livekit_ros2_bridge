@@ -32,6 +32,7 @@
 #include "diagnostic_msgs/msg/diagnostic_array.hpp"
 #include "livekit/room_event_types.h"
 #include "rclcpp/clock.hpp"
+#include "rclcpp/context.hpp"
 #include "rclcpp/logger.hpp"
 #include "rclcpp/node_interfaces/node_base_interface.hpp"
 #include "rclcpp/node_interfaces/node_clock_interface.hpp"
@@ -95,6 +96,7 @@ private:
 
   static constexpr auto kLogThrottle = std::chrono::seconds(5);
 
+  rclcpp::Context::SharedPtr context_;
   rclcpp::Clock::SharedPtr clock_;
   rclcpp::Logger logger_;
   RuntimeConfig config_;

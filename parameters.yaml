@@ -21,7 +21,10 @@ livekit_ros2_bridge:
       enabled:
         type: bool
         default_value: true
-        description: Shut down the bridge when it stays unhealthy longer than the configured recovery timeout.
+        description: >-
+          Exit the entire process if connectivity recovery times out or if
+          bridge teardown takes more than five seconds once its ROS context
+          has shut down.
       recovery_timeout_seconds:
         type: double
         default_value: 75.0

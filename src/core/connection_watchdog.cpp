@@ -15,6 +15,7 @@
 #include "core/connection_watchdog.hpp"
 
 #include <cstdlib>
+#include <future>
 #include <utility>
 
 #include "utils/log_event.hpp"
@@ -25,6 +26,7 @@ namespace livekit_ros2_bridge
 namespace
 {
 
+constexpr auto kShutdownTimeout = std::chrono::seconds(5);
 constexpr auto kExitDelay = std::chrono::milliseconds(100);
 constexpr std::string_view kStartupPendingReason = "startup_connect_pending";
 
@@ -45,6 +47,16 @@ ConnectionWatchdog::ConnectionWatchdog(RuntimeConfig::Watchdog config, rclcpp::L
 ConnectionWatchdog::~ConnectionWatchdog()
 {
   stop();
+}
+
+void ConnectionWatchdog::beginShutdown(rclcpp::Context::SharedPtr context)
+{
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    shutdown_context_ = std::move(context);
+    outage_.reset();
+  }
+  wake_.notify_all();
 }
 
 void ConnectionWatchdog::stop()
@@ -105,7 +117,7 @@ bool ConnectionWatchdog::startOutageTimer()
   const auto now = SteadyClock::now();
   const bool started = [&]() {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (stop_requested_ || outage_.has_value()) {
+    if (stop_requested_ || shutdown_context_ || outage_.has_value()) {
       // Do not extend outage deadlines; reconnect failure may never emit a terminal event.
       return false;
     }
@@ -146,30 +158,50 @@ void ConnectionWatchdog::startOutage(livekit::ConnectionState state)
 void ConnectionWatchdog::run()
 {
   std::unique_lock<std::mutex> lock(mutex_);
-  while (!stop_requested_) {
+  while (!stop_requested_ && !shutdown_context_) {
     if (!outage_.has_value()) {
-      wake_.wait(lock, [this]() { return stop_requested_ || outage_.has_value(); });
+      wake_.wait(lock);
       continue;
     }
 
     const auto deadline = outage_->deadline;
     (void)wake_.wait_until(lock, deadline);
 
-    if (stop_requested_ || !outage_.has_value() || SteadyClock::now() < outage_->deadline) {
-      continue;
+    if (outage_.has_value() && SteadyClock::now() >= outage_->deadline) {
+      outage_.reset();
+      break;
     }
-
-    outage_.reset();
-    lock.unlock();
-
-    LogEvent(logger_, "connection_watchdog_shutdown")
-      .field("shutdown_reason", "recovery_timeout")
-      .field("recovery_timeout_seconds", config_.recovery_timeout.count() / 1000.0)
-      .error();
-
-    std::this_thread::sleep_for(kExitDelay);
-    std::_Exit(EXIT_FAILURE);
   }
+
+  // A component can unload while the rest of its container is still running.
+  // Only a ROS shutdown starts the deadline, even if it arrives during teardown.
+  if (shutdown_context_) {
+    while (!stop_requested_ && shutdown_context_->is_valid()) {
+      wake_.wait_for(lock, std::chrono::milliseconds(100));
+    }
+    wake_.wait_for(lock, kShutdownTimeout, [this]() { return stop_requested_; });
+  }
+  if (stop_requested_) {
+    return;
+  }
+
+  const bool recovery_timeout = !shutdown_context_;
+  lock.unlock();
+  // A stalled log sink must not delay exit indefinitely. Keep the future alive
+  // through _Exit because destroying it would join the logging thread.
+  std::future<void> log;
+  try {
+    log = std::async(std::launch::async, [this, recovery_timeout]() {
+      LogEvent(logger_, "connection_watchdog_shutdown")
+        .field("shutdown_reason", recovery_timeout ? "recovery_timeout" : "shutdown_timeout")
+        .fieldIf(recovery_timeout, "recovery_timeout_seconds", config_.recovery_timeout.count() / 1000.0)
+        .error();
+    });
+    (void)log.wait_for(kExitDelay);
+  } catch (...) {
+    // Exit even if the logging thread could not start.
+  }
+  std::_Exit(EXIT_FAILURE);
 }
 
 }  // namespace livekit_ros2_bridge

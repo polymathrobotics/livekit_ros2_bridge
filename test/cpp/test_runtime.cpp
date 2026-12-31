@@ -12,15 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -37,6 +41,9 @@
 #include "protocol/cdr.hpp"
 #include "protocol/constants.hpp"
 #include "rclcpp/serialization.hpp"
+#include "rclcpp/version.h"
+#include "rcutils/logging.h"
+#include "ros_interfaces/entity_lifecycle.hpp"
 #include "sensor_msgs/msg/battery_state.hpp"
 #include "sensor_msgs/msg/image.hpp"
 #include "std_srvs/srv/set_bool.hpp"
@@ -62,6 +69,8 @@ constexpr char kBatteryCommandTopic[] = "/runtime/battery/cmd";
 constexpr float kWarmupVoltage = -1.0F;
 constexpr auto kHealthyConnectionObservationWindow = std::chrono::milliseconds(1200);
 constexpr auto kWatchdogObservationWindow = std::chrono::seconds(2);
+constexpr auto kShutdownGracePeriod = std::chrono::seconds(5);
+constexpr auto kSlowShutdownDuration = kShutdownGracePeriod + std::chrono::seconds(2);
 constexpr auto kRuntimeTestPollInterval = std::chrono::milliseconds(20);
 constexpr int kRuntimeScenarioCompleted = EXIT_SUCCESS;
 constexpr int kRuntimeScenarioTimedOutWithoutWatchdog = 64;
@@ -259,6 +268,31 @@ RuntimeHarness makeRuntimeHarness(const rclcpp::NodeOptions & options)
   std::_Exit(exit_code_after_observation);
 }
 
+// EXPECT_EXIT matches stderr, regardless of the configured ROS console sink and format.
+void logMessagesToStderr()
+{
+  rcutils_logging_set_output_handler(
+    [](auto, auto, auto, auto, auto format, auto args) { ::vdprintf(STDERR_FILENO, format, *args); });
+}
+
+[[noreturn]] void runSlowRoomStopAfterRosShutdown(rclcpp::NodeOptions options)
+{
+  // Keep the default context alive so only the node's context can trigger the deadline.
+  auto context = std::make_shared<rclcpp::Context>();
+  context->init(0, nullptr);
+  options.context(context);
+  auto harness = makeRuntimeHarness(options);
+  harness.fake_room_connection->emitConnected();
+  harness.state->stop_hook = [context](FakeRoomConnection &) {
+    context->shutdown("slow room stop");
+    std::this_thread::sleep_for(kSlowShutdownDuration);
+  };
+  ::alarm(10);
+  logMessagesToStderr();
+  harness.runtime.reset();
+  std::_Exit(!context->is_valid() && rclcpp::ok() ? kRuntimeScenarioCompleted : EXIT_FAILURE);
+}
+
 }  // namespace
 
 class RuntimeTest : public test_support::RclcppTestSuite
@@ -449,11 +483,74 @@ TEST_F(RuntimeTest, ShutdownPreventsPendingWatchdogExitDuringSlowRpcUnregistrati
       bool delayed_unregister = false;
       harness.state->unregister_rpc_hook = [&](const std::string &) {
         if (!std::exchange(delayed_unregister, true)) {
-          std::this_thread::sleep_for(kHealthyConnectionObservationWindow);
+          std::this_thread::sleep_for(kSlowShutdownDuration);
         }
       };
+      ::alarm(10);
       harness.runtime.reset();
-      std::_Exit(delayed_unregister ? kRuntimeScenarioCompleted : EXIT_FAILURE);
+      std::_Exit(delayed_unregister && rclcpp::ok() ? kRuntimeScenarioCompleted : EXIT_FAILURE);
+    },
+    ::testing::ExitedWithCode(kRuntimeScenarioCompleted),
+    ".*");
+}
+
+TEST_F(RuntimeTest, WatchdogAllowsPromptCleanupWhenRosShutsDownBeforeTeardown)
+{
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  EXPECT_EXIT(
+    {
+      auto harness = makeRuntimeHarness(makeStaticTokenOptions());
+      ::alarm(10);
+      rclcpp::shutdown();
+      const auto started_at = std::chrono::steady_clock::now();
+      harness.runtime.reset();
+      const auto elapsed = std::chrono::steady_clock::now() - started_at;
+      std::_Exit(elapsed < kShutdownGracePeriod ? kRuntimeScenarioCompleted : EXIT_FAILURE);
+    },
+    ::testing::ExitedWithCode(kRuntimeScenarioCompleted),
+    ".*");
+}
+
+TEST_F(RuntimeTest, WatchdogBoundsRoomStopAfterRosShutdown)
+{
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  EXPECT_EXIT(
+    runSlowRoomStopAfterRosShutdown(makeStaticTokenOptions()),
+    ::testing::ExitedWithCode(EXIT_FAILURE),
+    "shutdown_reason=shutdown_timeout");
+}
+
+#if RCLCPP_VERSION_GTE(28, 0, 0)
+TEST_F(RuntimeTest, WatchdogBoundsDiagnosticsPublisherReleaseAfterRosShutdown)
+{
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  EXPECT_EXIT(
+    {
+      auto harness = makeRuntimeHarness(makeStaticTokenOptions());
+      harness.fake_room_connection->emitConnected();
+      ::alarm(10);
+      rclcpp::shutdown();
+      logMessagesToStderr();
+      // Simulate another context holding the lifecycle lock while the runtime
+      // releases its only publisher, /diagnostics.
+      std::lock_guard<std::mutex> lock(ros_interfaces::entity_lifecycle_mutex);
+      std::thread teardown([&]() { harness.runtime.reset(); });
+      teardown.join();
+      std::_Exit(kRuntimeScenarioCompleted);
+    },
+    ::testing::ExitedWithCode(EXIT_FAILURE),
+    "shutdown_reason=shutdown_timeout");
+}
+#endif
+
+TEST_F(RuntimeTest, DisabledWatchdogAllowsSlowRoomStopAfterRosShutdown)
+{
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  EXPECT_EXIT(
+    {
+      auto options = makeStaticTokenOptions();
+      options.append_parameter_override("health.watchdog.enabled", false);
+      runSlowRoomStopAfterRosShutdown(options);
     },
     ::testing::ExitedWithCode(kRuntimeScenarioCompleted),
     ".*");

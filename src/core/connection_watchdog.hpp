@@ -23,6 +23,7 @@
 
 #include "core/runtime_config.hpp"
 #include "livekit/room_event_types.h"
+#include "rclcpp/context.hpp"
 #include "rclcpp/logger.hpp"
 
 namespace livekit_ros2_bridge
@@ -42,6 +43,7 @@ public:
   ConnectionWatchdog & operator=(ConnectionWatchdog &&) = delete;
 
   void onStateChanged(livekit::ConnectionState state);
+  void beginShutdown(rclcpp::Context::SharedPtr context);
   void stop();
 
 private:
@@ -65,6 +67,7 @@ private:
   std::condition_variable wake_;
   bool stop_requested_ = false;
   std::optional<Outage> outage_;
+  rclcpp::Context::SharedPtr shutdown_context_;
   std::thread thread_;
 };
 

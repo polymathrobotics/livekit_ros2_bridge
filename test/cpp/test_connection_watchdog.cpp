@@ -12,15 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <unistd.h>
+
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <mutex>
 #include <thread>
 
 #include "core/runtime_config.hpp"
 #include "gtest/gtest.h"
 #include "livekit/room_event_types.h"
+#include "rclcpp/context.hpp"
 #include "rclcpp/logger.hpp"
+#include "rcutils/logging.h"
 #include "support/scoped_log_capture.hpp"
 
 #define private public
@@ -34,12 +40,12 @@ namespace
 {
 
 constexpr auto kRecoveryTimeout = std::chrono::milliseconds(300);
-constexpr auto kWatchdogObservationWindow = std::chrono::seconds(2);
 constexpr auto kWatchdogThreadStartGrace = std::chrono::milliseconds(60);
 constexpr auto kRestartedOutageExtension = std::chrono::milliseconds(700);
 constexpr auto kStopAfterOriginalDeadline = std::chrono::milliseconds(250);
 constexpr int kMissingOutageExitCode = 66;
 constexpr int kWatchdogScenarioTimedOutWithoutExit = 67;
+constexpr int kPrematureShutdownExitCode = 68;
 
 RuntimeConfig::Watchdog makeWatchdogConfig()
 {
@@ -57,15 +63,47 @@ TEST(ConnectionWatchdogTest, ExitsWhenReconnectOutageOutlivesBlockedCaller)
 
   EXPECT_EXIT(
     {
+      ::alarm(3);
       ConnectionWatchdog watchdog(makeWatchdogConfig(), rclcpp::get_logger("test_connection_watchdog"));
       watchdog.onStateChanged(livekit::ConnectionState::Connected);
+      rcutils_logging_set_output_handler([](auto, int severity, auto, auto, auto format, auto args) {
+        ::vdprintf(STDERR_FILENO, format, *args);
+        if (severity == RCUTILS_LOG_SEVERITY_ERROR) {
+          ::pause();
+        }
+      });
       watchdog.onStateChanged(livekit::ConnectionState::Reconnecting);
 
-      std::this_thread::sleep_for(kWatchdogObservationWindow);
+      ::pause();
       std::_Exit(kWatchdogScenarioTimedOutWithoutExit);
     },
     ::testing::ExitedWithCode(EXIT_FAILURE),
-    ".*");
+    "shutdown_reason=recovery_timeout recovery_timeout_seconds=0[.]3");
+}
+
+TEST(ConnectionWatchdogTest, ExitsWhenShutdownLoggingBlocks)
+{
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+
+  EXPECT_EXIT(
+    {
+      ::alarm(7);
+      ConnectionWatchdog watchdog(makeWatchdogConfig(), rclcpp::get_logger("test_connection_watchdog"));
+      const auto context = std::make_shared<rclcpp::Context>();
+      static const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      rcutils_logging_set_output_handler([](auto, auto, auto, auto, auto format, auto args) {
+        if (std::chrono::steady_clock::now() < deadline) {
+          std::_Exit(kPrematureShutdownExitCode);
+        }
+        ::vdprintf(STDERR_FILENO, format, *args);
+        ::pause();
+      });
+      watchdog.beginShutdown(context);
+      ::pause();
+      std::_Exit(kWatchdogScenarioTimedOutWithoutExit);
+    },
+    ::testing::ExitedWithCode(EXIT_FAILURE),
+    "shutdown_reason=shutdown_timeout");
 }
 
 TEST(ConnectionWatchdogTest, IgnoresLateReconnectAfterStop)
