@@ -14,11 +14,11 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <string>
 
 #include "audio/stream_spec.hpp"
@@ -26,7 +26,9 @@
 #include "core/room_connection.hpp"
 #include "livekit/audio_frame.h"
 #include "livekit/audio_source.h"
+#include "utils/callback_gate.hpp"
 #include "utils/event_throttle.hpp"
+#include "utils/frame_sender.hpp"
 
 namespace livekit_ros2_bridge::audio
 {
@@ -65,7 +67,7 @@ public:
   // First frame publishes; the AudioSource is created lazily from the first
   // sample's caps. The bridge tail forces mono 48 kHz, so no republish path
   // is needed on rate or channel change.
-  void capture(const livekit::AudioFrame & frame);
+  void capture(const livekit::AudioFrame & frame, const CallbackGate * run = nullptr);
 
 private:
   friend class GStreamerStream;
@@ -78,7 +80,7 @@ private:
   PipelineCallbacks makePipelineCallbacks(
     std::function<bool()> is_shutdown, std::function<void(const std::string & reason)> on_failed);
 
-  // Logs a transient LiveKit failure at most once per interval. Caller holds mutex_.
+  // Logs a transient LiveKit failure at most once per interval. Called only from capture().
   void logTransientFailure(const char * event_name, const std::string & error);
 
   void close();
@@ -89,9 +91,9 @@ private:
   StreamSpec spec_;
   ForwardingLease lease_;
 
-  // Guards stream handles, publication state, and late callbacks racing with close().
-  mutable std::mutex mutex_;
-  bool closed_ = false;
+  // Serializes capture() off the appsink thread; close() joins it before tryUnpublish().
+  utils::FrameSender sender_;
+  std::atomic<bool> closed_{false};
   bool captured_frame_logged_ = false;
   // Backoff before the next (re)publish attempt after a LiveKit publish failure. Keeps a
   // dead room from turning a healthy pipeline into a per-frame publish storm.
