@@ -33,6 +33,15 @@
 
 namespace livekit_ros2_bridge::audio
 {
+
+struct TrackPublisherTestAccess
+{
+  static void capture(TrackPublisher & publisher, const livekit::AudioFrame & frame, const CallbackGate * run)
+  {
+    publisher.capture(frame, run);
+  }
+};
+
 namespace
 {
 
@@ -137,7 +146,7 @@ TEST(AudioTrackPublisherTest, ClosingCallbackGateInterruptsAMultiSecondAudioBuff
     TrackPublisher publisher(connection, makeSpec("other_audio:gate_closed", "lkros.audio.other.gate_closed"));
     connection.state->publish_audio_track_hook = [published](const std::string &) { published->set_value(); };
 
-    publisher.capture(makeFrame(48000, 2, 3 * 48000), run.get());
+    TrackPublisherTestAccess::capture(publisher, makeFrame(48000, 2, 3 * 48000), run.get());
   });
 
   ASSERT_EQ(published_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);

@@ -235,6 +235,7 @@ if(BUILD_TESTING)
     nlohmann_json::nlohmann_json
   )
   livekit_ros2_bridge_add_test(test_event_throttle test/cpp/test_event_throttle.cpp)
+  livekit_ros2_bridge_add_test(test_frame_sender test/cpp/test_frame_sender.cpp)
   livekit_ros2_bridge_add_test(
     test_gstreamer_resources
     test/cpp/test_gstreamer_resources.cpp

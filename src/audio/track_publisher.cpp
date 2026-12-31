@@ -40,6 +40,7 @@ const auto kLogger = rclcpp::get_logger("livekit_ros2_bridge.audio_track_publish
 // deliberate exception for a GStreamer producer. A capture tie-up is recovered by
 // dropping frames (see capture()), never by tearing down the pipeline.
 constexpr int kAudioSourceQueueSizeMs = 100;
+static_assert(kAudioSourceQueueSizeMs >= 10, "kAudioSourceQueueSizeMs must cover at least one 10 ms slice");
 constexpr auto kFailureLogInterval = std::chrono::seconds(1);
 
 void tryUnpublish(RoomConnection & connection, const std::shared_ptr<livekit::LocalAudioTrack> & track) noexcept
@@ -103,6 +104,11 @@ PipelineCallbacks TrackPublisher::makePipelineCallbacks(
   return callbacks;
 }
 
+void TrackPublisher::capture(const livekit::AudioFrame & frame)
+{
+  capture(frame, nullptr);
+}
+
 void TrackPublisher::capture(const livekit::AudioFrame & frame, const CallbackGate * run)
 {
   const auto stopped = [&]() { return closed_ || lease_.expired() || (run != nullptr && run->isClosed()); };
@@ -143,6 +149,20 @@ void TrackPublisher::capture(const livekit::AudioFrame & frame, const CallbackGa
       logTransientFailure("audio_stream_publish_failed_retry", exc.what());
       return;
     }
+  }
+
+  if (stopped()) {
+    return;
+  }
+  if (frame.numChannels() <= 0 || frame.samplesPerChannel() <= 0) {
+    return;
+  }
+  if (
+    static_cast<std::size_t>(frame.samplesPerChannel()) >
+    frame.data().size() / static_cast<std::size_t>(frame.numChannels()))
+  {
+    logTransientFailure("audio_stream_capture_failed_drop", "audio frame buffer smaller than declared dimensions");
+    return;
   }
 
   try {

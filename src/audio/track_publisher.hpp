@@ -26,7 +26,6 @@
 #include "core/room_connection.hpp"
 #include "livekit/audio_frame.h"
 #include "livekit/audio_source.h"
-#include "utils/callback_gate.hpp"
 #include "utils/event_throttle.hpp"
 #include "utils/frame_sender.hpp"
 
@@ -67,10 +66,14 @@ public:
   // First frame publishes; the AudioSource is created lazily from the first
   // sample's caps. The bridge tail forces mono 48 kHz, so no republish path
   // is needed on rate or channel change.
-  void capture(const livekit::AudioFrame & frame, const CallbackGate * run = nullptr);
+  // Direct calls are not thread-safe; GStreamerStream serializes calls through FrameSender.
+  void capture(const livekit::AudioFrame & frame);
 
 private:
   friend class GStreamerStream;
+  friend struct TrackPublisherTestAccess;
+
+  void capture(const livekit::AudioFrame & frame, const CallbackGate * run);
 
   // May be invoked from GStreamer or LiveKit worker threads after close() starts.
   void onSampleUnpackFailed(const std::string & error);

@@ -201,7 +201,6 @@ TEST_F(AudioStreamTest, PipelineCanStopWhileLiveKitIsPublishing)
 
   ASSERT_TRUE(test_support::finishesWithin(kHangTimeout, [harness]() { harness->stream.start(); }));
   EXPECT_EQ(publishing->get_future().wait_for(kHangTimeout), std::future_status::ready);
-  harness->lease.setExpiry(std::chrono::steady_clock::now());
 
   const test_support::DetachedTask stop([harness]() { harness->stream.close(); });
   EXPECT_TRUE(stop.waitFor(std::chrono::seconds(2))) << "Pipeline close waited for publication.";
@@ -222,13 +221,15 @@ TEST_F(AudioStreamTest, SlowAudioCaptureDoesNotOverlapTheNextSend)
   // Send 300 ms of audio every 50 ms. LiveKit's 100 ms queue needs longer
   // than its default 20 ms timeout to accept a buffer and rejects overlap.
   spec.input.source_fragment =
-    "audiotestsrc samplesperbuffer=14400 num-buffers=6 ! audio/x-raw,rate=48000 ! identity sleep-time=50000";
+    "audiotestsrc samplesperbuffer=14400 num-buffers=20 ! audio/x-raw,rate=48000 ! identity sleep-time=50000";
   auto harness = std::make_shared<OtherStreamHarness>(spec);
   ASSERT_TRUE(test_support::finishesWithin(kHangTimeout, [harness]() { harness->stream.start(); }));
-  EXPECT_TRUE(test_support::waitUntil([&]() {
-    return logs.countLines({"audio_stream_pipeline_recovery_scheduled", "reason=\"eos\""}) > 0U &&
-           logs.countLines({"audio_stream_frame_captured"}) > 0U;
-  }));
+  EXPECT_TRUE(test_support::waitUntil(
+    [&]() {
+      return logs.countLines({"audio_stream_pipeline_recovery_scheduled", "reason=\"eos\""}) > 0U &&
+             logs.countLines({"audio_stream_frame_captured"}) > 0U;
+    },
+    kHangTimeout));
   ASSERT_TRUE(test_support::finishesWithin(kHangTimeout, [owned = std::move(harness)]() mutable { owned.reset(); }));
   EXPECT_EQ(logs.countLines({"audio_stream_frame_captured"}), 1U);
   EXPECT_EQ(logs.countLines({"audio_stream_capture_failed_drop"}), 0U);

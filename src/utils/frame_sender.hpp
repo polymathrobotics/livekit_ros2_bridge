@@ -84,7 +84,9 @@ public:
       const auto fail = [&](const std::string & error) {
         gate->run([&]() {
           gate->close();
-          on_failed(error);
+          if (on_failed) {
+            on_failed(error);
+          }
         });
       };
       try {
@@ -125,6 +127,7 @@ public:
   void close()
   {
     std::thread worker;
+    std::shared_ptr<CallbackGate> notifications;
     std::packaged_task<void()> dropped_task;
     std::function<void()> dropped_on_idle;
     {
@@ -134,13 +137,23 @@ public:
       }
       closed_ = true;
       dropped_task = std::move(task_);
+      if (dropped_task.valid()) {
+        sending_ = false;
+      }
       dropped_on_idle = std::exchange(on_idle_, {});
+      // Keep notifications_ intact so a concurrent endRun() can still closeAndWait().
+      notifications = notifications_;
       condition_.notify_all();
       worker = std::move(worker_);
+    }
+    if (notifications) {
+      notifications->close();
     }
     if (worker.joinable()) {
       worker.join();
     }
+    const std::lock_guard<std::mutex> lock(mutex_);
+    sending_ = false;
   }
 
 private:
@@ -155,13 +168,18 @@ private:
       auto task = std::move(task_);
       lock.unlock();
       task();
+      task = {};
       // Admit the response before asking the source for it.
       lock.lock();
       sending_ = false;
       auto notify = std::exchange(on_idle_, {});
       lock.unlock();
       if (notify) {
-        notify();
+        try {
+          notify();
+        } catch (...) {
+        }
+        notify = {};
       }
       lock.lock();
     }

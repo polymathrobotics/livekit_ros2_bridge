@@ -624,12 +624,16 @@ TEST(TrackPublisherTest, PassthroughRestartDuringFirstPublishRequestsAKeyFrameOn
       EXPECT_EQ(resume.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
     };
 
-    auto first = std::async(std::launch::async, [&]() {
-      return publisher.captureEncoded(makeEncodedFrame(true, 64, 48), []() { ADD_FAILURE() << "Retired run"; });
-    });
-    EXPECT_EQ(publishing.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
-    publisher.awaitKeyFrame();
-    resume.set_value();
+    std::future<bool> first;
+    {
+      const ScopeExit unblock([&]() { resume.set_value(); });
+      first = std::async(std::launch::async, [&]() {
+        return publisher.captureEncoded(makeEncodedFrame(true, 64, 48), []() { ADD_FAILURE() << "Retired run"; });
+      });
+      ASSERT_EQ(publishing.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+      publisher.awaitKeyFrame();
+    }
+    ASSERT_EQ(first.wait_for(std::chrono::seconds(5)), std::future_status::ready);
     EXPECT_FALSE(first.get());
 
     int requests = 0;

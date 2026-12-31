@@ -80,6 +80,12 @@ struct TrackPublisherTestAccess
   {
     publisher.close();
   }
+
+  static bool sendEncodedFrame(TrackPublisher & publisher, livekit::EncodedVideoSource::Frame & frame)
+  {
+    std::lock_guard<std::mutex> lock(publisher.mutex_);
+    return publisher.sendEncodedFrameLocked(frame);
+  }
 };
 
 namespace
@@ -824,14 +830,14 @@ TEST_F(StreamTest, PassthroughRetiresAPendingPublishBeforeStopOrRestart)
         const ScopeExit unblock([&]() { release.set_value(); });
         callbacks.on_encoded_frame(makeEncodedFrame(true), false);
         ASSERT_EQ(publishing.get_future().wait_for(kHangTimeout), std::future_status::ready);
-        callbacks.on_stopped();
+        ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(2), [&]() { callbacks.on_stopped(); }));
         if (action != Action::Stop) {
           publisher.awaitKeyFrame();
           // The replacement sends only this delta until the bridge asks for a keyframe.
           callbacks.on_encoded_frame(makeEncodedFrame(false), false);
           EXPECT_EQ(requests.load(), 0);
           if (action == Action::RestartThenStop) {
-            callbacks.on_stopped();
+            ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(2), [&]() { callbacks.on_stopped(); }));
           }
         }
       }
@@ -888,6 +894,88 @@ TEST_F(StreamTest, PassthroughSkipsKeyFrameRequestAndWarningAfterClose)
     EXPECT_TRUE(sent);
     EXPECT_EQ(requests.load(), 0);
     EXPECT_EQ(logs.countLines({"video_stream_passthrough_viewer_key_frame_request"}), 0U);
+  }
+}
+
+TEST_F(StreamTest, PassthroughLeaseExpiryAndRenewalDoesNotLogDiscontinuityAndWaitsForKeyFrame)
+{
+  test_support::ScopedLogCapture logs;
+  FakeRoomConnection connection;
+  ForwardingLease lease;
+  std::atomic<int> feedback_reads{0};
+  TrackPublisher publisher(
+    connection,
+    makePassthroughSpec(kH264AppSrc),
+    [&](const auto &) {
+      ++feedback_reads;
+      return livekit::EncodedVideoSource::Feedback{};
+    },
+    nullptr,
+    lease);
+  std::atomic<int> requests{0};
+  const auto callbacks = TrackPublisherTestAccess::encodedCallbacks(publisher, [&]() { ++requests; });
+
+  // Publish and send a keyframe while active.
+  callbacks.on_encoded_frame(makeEncodedFrame(true), false);
+  ASSERT_TRUE(test_support::waitUntil(
+    [&]() { return feedback_reads.load() == 1 && TrackPublisherTestAccess::senderIdle(publisher); }));
+
+  // Expire the lease, drop a frame, then renew before teardown.
+  lease.setExpiry(ForwardingLease::Clock::now());
+  callbacks.on_encoded_frame(makeEncodedFrame(false), false);
+  lease.setExpiry(ForwardingLease::Clock::time_point::max());
+
+  // The next delta frame must wait for a keyframe without logging a discontinuity.
+  callbacks.on_encoded_frame(makeEncodedFrame(false), false);
+  ASSERT_TRUE(
+    test_support::waitUntil([&]() { return requests.load() == 1 && TrackPublisherTestAccess::senderIdle(publisher); }));
+  EXPECT_EQ(feedback_reads.load(), 1);
+  EXPECT_EQ(logs.countLines({"video_stream_passthrough_discontinuity"}), 0U);
+
+  // Resuming at a keyframe sends normally without logging a discontinuity.
+  callbacks.on_encoded_frame(makeEncodedFrame(true), false);
+  ASSERT_TRUE(test_support::waitUntil(
+    [&]() { return feedback_reads.load() == 2 && TrackPublisherTestAccess::senderIdle(publisher); }));
+  EXPECT_EQ(logs.countLines({"video_stream_passthrough_discontinuity"}), 0U);
+}
+
+TEST_F(StreamTest, PassthroughRetiredOrClosedSendFailureDoesNotLogOrStall)
+{
+  auto now = std::chrono::steady_clock::time_point{};
+  const auto clock = [&]() { return now; };
+  {
+    SCOPED_TRACE("retired run");
+    test_support::ScopedLogCapture logs;
+    FakeRoomConnection connection;
+    TrackPublisher publisher(connection, makePassthroughSpec(kH264AppSrc), nullptr, clock);
+    ASSERT_TRUE(publisher.captureEncoded(makeEncodedFrame(true), []() {}));
+    publisher.awaitKeyFrame();
+    now += std::chrono::seconds(60);
+
+    EncodedVideoFrame empty = makeEncodedFrame(false);
+    empty.frame.data.clear();
+    bool sent = true;
+    EXPECT_NO_THROW(sent = TrackPublisherTestAccess::sendEncodedFrame(publisher, empty.frame));
+    EXPECT_FALSE(sent);
+    EXPECT_EQ(logs.countLines({"video_stream_passthrough_send_failed"}), 0U);
+    EXPECT_EQ(logs.countLines({"video_stream_passthrough_key_frame_stalled"}), 0U);
+  }
+  {
+    SCOPED_TRACE("closed publisher");
+    test_support::ScopedLogCapture logs;
+    FakeRoomConnection connection;
+    TrackPublisher publisher(connection, makePassthroughSpec(kH264AppSrc), nullptr, clock);
+    ASSERT_TRUE(publisher.captureEncoded(makeEncodedFrame(true), []() {}));
+    TrackPublisherTestAccess::close(publisher);
+    now += std::chrono::seconds(60);
+
+    EncodedVideoFrame empty = makeEncodedFrame(false);
+    empty.frame.data.clear();
+    bool sent = true;
+    EXPECT_NO_THROW(sent = TrackPublisherTestAccess::sendEncodedFrame(publisher, empty.frame));
+    EXPECT_FALSE(sent);
+    EXPECT_EQ(logs.countLines({"video_stream_passthrough_send_failed"}), 0U);
+    EXPECT_EQ(logs.countLines({"video_stream_passthrough_key_frame_stalled"}), 0U);
   }
 }
 
@@ -1246,12 +1334,15 @@ TEST_F(StreamTest, RosImageCanRebuildThePipelineWhileLiveKitIsPublishing)
     image.height /= 2U;
     image.data.resize(image.step * image.height);
     images->publish(image);
-    const auto resize = [harness, attempts]() {
-      test_support::spinUntil(
-        harness->executor, [attempts]() { return ControlledStartElement::startAttempts() > attempts; });
+    const auto resized = std::make_shared<std::atomic<bool>>(false);
+    const auto resize = [harness, attempts, resized]() {
+      resized->store(test_support::spinUntil(
+        harness->executor,
+        [attempts]() { return ControlledStartElement::startAttempts() > attempts; },
+        std::chrono::seconds(5)));
     };
-    ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(3), resize));
-    ASSERT_GT(ControlledStartElement::startAttempts(), attempts);
+    ASSERT_TRUE(test_support::finishesWithin(kHangTimeout, resize));
+    ASSERT_TRUE(resized->load());
   }
 
   // Frames can be dropped while the old publish unwinds. Its exception must

@@ -132,6 +132,8 @@ private:
   void onRestartFailed(const std::string & error);
   void onAppsrcPushFailed(const std::string & error);
 
+  std::function<void(const std::string &)> makeSendFailureCallback(
+    const std::function<void(const std::string & reason)> & on_failed);
   PipelineCallbacks makePipelineCallbacks(
     std::function<bool()> is_shutdown, std::function<void(const std::string & reason)> on_failed);
   PipelineCallbacks makeEncodedPipelineCallbacks(
@@ -140,6 +142,7 @@ private:
     std::function<void(const std::string & reason, const std::string & offered_caps)> on_caps_mismatch,
     std::function<void()> request_key_frame);
 
+  void advancePipelineGeneration();
   void close();
 
   void capture(const livekit::VideoFrame & frame, std::int64_t timestamp_us, std::uint64_t generation);
@@ -147,9 +150,10 @@ private:
     EncodedVideoFrame encoded,
     const std::function<void()> & request_key_frame,
     bool discontinuous,
-    std::uint64_t generation);
+    std::uint64_t generation,
+    bool lease_dropped = false);
   bool prepareEncodedCaptureLocked(livekit::VideoCodec codec, std::uint64_t generation);
-  bool captureEncodedLocked(EncodedVideoFrame encoded, bool discontinuous);
+  bool captureEncodedLocked(EncodedVideoFrame encoded, bool discontinuous, bool lease_dropped = false);
   void logWaitingForFirstKeyFrameLocked();
   bool sendEncodedFrameLocked(livekit::EncodedVideoSource::Frame & frame);
   void awaitKeyFrameLocked(bool new_run = false);
