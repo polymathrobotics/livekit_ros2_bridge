@@ -9,6 +9,7 @@ If a change affects LiveKit connection settings, access rules, QoS override matc
 - [Reference](#reference)
   - [LiveKit auth](#livekit-auth)
   - [Watchdog](#watchdog)
+    - [External watchdog](#external-watchdog)
   - [Diagnostics](#diagnostics)
   - [Service calls](#service-calls)
   - [Access rules](#access-rules)
@@ -57,18 +58,54 @@ Notes:
 - when the recovery timeout expires, the bridge logs the failure, shuts down, and exits non-zero
 - the default 75-second timeout keeps recovery bounded while the SDK owns reconnect
 
+#### External watchdog
+
+The `livekit_ros2_bridge_watchdog` executable monitors `/diagnostics` from a separate process so it can still force a
+restart if the bridge hangs or stops making progress while `Connected`.
+
+| Parameter | Default | Allowed values | Notes |
+| --- | --- | --- | --- |
+| `target_status_name` | `livekit_ros2_bridge: connection` | non-empty string | `DiagnosticStatus.name` to monitor on `/diagnostics` |
+| `startup_grace_seconds` | `30.0` | finite double or int in `(0, 31536000]` | Seconds to wait for the first matching diagnostic after startup |
+| `stale_timeout_seconds` | `15.0` | finite double or int in `(0, 31536000]` | Seconds without a matching diagnostic before exiting non-zero |
+| `unhealthy_timeout_seconds` | `15.0` | finite double or int in `(0, 31536000]` | Seconds a non-`healthy` `health_state` may persist before exiting non-zero |
+| `check_period_seconds` | `1.0` | finite double or int in `(0, 31536000]` | Timer period for evaluating startup, staleness, and health timeouts |
+
+Launch both processes together with `launch/livekit_ros2_bridge_with_watchdog.launch.py`, which declares
+`params_file`, `watchdog_startup_grace_seconds`, `watchdog_stale_timeout_seconds`, and
+`watchdog_unhealthy_timeout_seconds`. When the watchdog trips, it logs `bridge_watchdog_trip` and exits non-zero.
+Because emitting `Shutdown()` causes `ros2 launch` to exit `0` even when the watchdog exits non-zero, systemd and
+container supervisors wrapping this launch file must use `Restart=always` (`Restart=on-failure` will not restart
+after a watchdog trip).
+
 ### Diagnostics
 
-The bridge publishes its connection state on `/diagnostics` once per second and on every change.
-The status is named `livekit_ros2_bridge: connection` and carries a `connection_state` key.
+The bridge publishes its connection and health state on `/diagnostics` once per second and on every change.
+The status is named `livekit_ros2_bridge: connection` and carries the following keys:
+
+| Key | Values | Notes |
+| --- | --- | --- |
+| `connection_state` | `Connected`, `Reconnecting`, `Disconnected` | Current LiveKit room connection state |
+| `health_state` | `healthy`, `worker_stalled`, `publisher_transport_failed` | Overall health while `Connected`; stays `healthy` in disconnected states |
+| `max_worker_age_seconds` | decimal seconds | Age of the oldest active heartbeat or prune worker task |
+| `publisher_transport_state` | `ok`, `ice_failed`, `dtls_failed`, `stats_unavailable` | Latest publisher transport probe result |
 
 | State | Level |
 | --- | --- |
-| `Connected` | `OK` |
+| `Connected` (`health_state=healthy`) | `OK` |
+| `Connected` (degraded `health_state`) | `ERROR` |
 | `Reconnecting` | `WARN` |
 | `Disconnected` | `ERROR` |
 
-Each change also logs a `connection_state_changed` event with the new `state`.
+Disconnected and reconnecting states keep `health_state=healthy` because recovery during those states is owned by the
+internal `ConnectionWatchdog`.
+
+Related log events:
+
+- `connection_state_changed`: logged on every connection state change with the new `state`
+- `worker_stalled` / `worker_recovered`: logged when active worker age crosses or clears the stall threshold
+- `publisher_transport_unhealthy` / `publisher_transport_recovered`: logged when the publisher transport monitor enters or clears failure
+- `bridge_watchdog_trip`: logged by `livekit_ros2_bridge_watchdog` when it exits due to startup timeout, stale diagnostics, or a sustained unhealthy `health_state`
 
 ### Service calls
 
