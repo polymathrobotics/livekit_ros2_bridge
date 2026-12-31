@@ -40,7 +40,7 @@ template <std::size_t Size, typename Task>
       // the task or launching the thread throws.
       task = {};
       // Destroy the task inside std::async's stored state before the future becomes ready, even if it
-      // has const captures or a deleted/suppressed move constructor. Take the optional by rvalue
+      // has const captures or a suppressed move constructor. Take the optional by rvalue
       // reference so reset() clears the stored optional directly (moving a std::optional leaves its
       // source engaged).
       task = std::async(

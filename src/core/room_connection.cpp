@@ -210,7 +210,7 @@ public:
       std::array<std::future<void>, kMaxConcurrentByteStreams> tasks;
       {
         std::lock_guard<std::mutex> lock(byte_stream_tasks_mutex_);
-        byte_streams_open_ = false;
+        byte_stream_room_generation_ = 0;
         tasks = std::move(byte_stream_tasks_);
       }
       tasks = {};
@@ -562,12 +562,14 @@ public:
     }
 
     std::shared_ptr<livekit::Room> room;
+    std::uint64_t room_generation = 0;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (stopping_ || state_ == livekit::ConnectionState::Disconnected || !canSendByteStreamLocked()) {
         throw std::runtime_error(kLocalParticipantUnavailable);
       }
       room = room_;
+      room_generation = room_generation_;
     }
 
     auto send = [room = std::move(room),
@@ -619,7 +621,7 @@ public:
     // writer can block indefinitely, so run it outside the RPC handler and keep the SDK alive
     // until it returns.
     std::lock_guard<std::mutex> lock(byte_stream_tasks_mutex_);
-    if (!byte_streams_open_) {
+    if (byte_stream_room_generation_ == 0U || byte_stream_room_generation_ != room_generation) {
       throw std::runtime_error(kLocalParticipantUnavailable);
     }
     if (!tryStartTask(byte_stream_tasks_, std::move(send))) {
@@ -908,18 +910,16 @@ private:
         return false;
       }
     }
-    if (!cancel_connect_) {
-      lock.unlock();
-      {
-        std::lock_guard<std::mutex> byte_stream_lock(byte_stream_tasks_mutex_);
-        byte_streams_open_ = true;
-      }
-      lock.lock();
+    const std::uint64_t generation = ++room_generation_;
+    lock.unlock();
+    {
+      std::lock_guard<std::mutex> byte_stream_lock(byte_stream_tasks_mutex_);
+      byte_stream_room_generation_ = generation;
     }
+    lock.lock();
     if (cancel_connect_) {
       return false;
     }
-    ++room_generation_;
     room_ = room;
     return true;
   }
@@ -943,18 +943,21 @@ private:
 
     {
       std::lock_guard<std::mutex> lock(byte_stream_tasks_mutex_);
-      byte_streams_open_ = false;
+      byte_stream_room_generation_ = 0;
     }
 
     if (room != nullptr) {
       // If end-of-stream cleanup already claimed the room, disconnect() is a no-op even while
       // the SDK listener is still using it. Keep the room until SDK shutdown drains listeners.
       detached_room_ = std::move(room);
-      detached_room_->setDelegate(nullptr);
       try {
+        detached_room_->setDelegate(nullptr);
         (void)detached_room_->disconnect();
       } catch (...) {
-        LogEvent(kLogger, "room_disconnect_failed").fieldException("error", std::current_exception()).warn();
+        try {
+          LogEvent(kLogger, "room_disconnect_failed").fieldException("error", std::current_exception()).warn();
+        } catch (...) {
+        }
       }
     }
   }
@@ -1269,7 +1272,7 @@ private:
   static constexpr std::size_t kMaxConcurrentByteStreams = 16;
   // Never held at the same time as mutex_.
   std::mutex byte_stream_tasks_mutex_;
-  bool byte_streams_open_ = false;
+  std::uint64_t byte_stream_room_generation_ = 0;
   std::array<std::future<void>, kMaxConcurrentByteStreams> byte_stream_tasks_;
 
   // Set only after all startup RPCs have registered successfully.

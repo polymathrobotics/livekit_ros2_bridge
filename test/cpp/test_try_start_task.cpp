@@ -62,6 +62,8 @@ TEST(TryStartTaskTest, ReleasesCapturedPayloadBeforeSlotReuse)
 
 TEST(TryStartTaskTest, ScansMultipleSlotsRejectsWhenFullAndReusesCompletedSlot)
 {
+  std::array<std::future<void>, 2> tasks;
+
   std::promise<void> started_0;
   auto started_0_future = started_0.get_future();
   std::promise<void> release_0;
@@ -71,8 +73,6 @@ TEST(TryStartTaskTest, ScansMultipleSlotsRejectsWhenFullAndReusesCompletedSlot)
   auto started_1_future = started_1.get_future();
   std::promise<void> release_1;
   auto release_1_future = release_1.get_future();
-
-  std::array<std::future<void>, 2> tasks;
   ASSERT_TRUE(tryStartTask(tasks, [started = std::move(started_0), release = std::move(release_0_future)]() mutable {
     started.set_value();
     EXPECT_EQ(release.wait_for(std::chrono::seconds(5)), std::future_status::ready);
@@ -95,7 +95,7 @@ TEST(TryStartTaskTest, ScansMultipleSlotsRejectsWhenFullAndReusesCompletedSlot)
   auto reused_future = reused.get_future();
   ASSERT_TRUE(tryStartTask(tasks, [reused = std::move(reused)]() mutable { reused.set_value(); }));
   ASSERT_EQ(reused_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-  // Slot 0 is still occupied; wait until slot 1 finishes if needed, then verify it can be reused again.
+  // Confirm slot 1 finishes while slot 0 is still blocked.
   ASSERT_EQ(tasks[1].wait_for(std::chrono::seconds(2)), std::future_status::ready);
   EXPECT_EQ(tasks[0].wait_for(std::chrono::seconds(0)), std::future_status::timeout);
 

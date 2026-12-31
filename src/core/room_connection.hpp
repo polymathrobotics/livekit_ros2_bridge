@@ -188,8 +188,9 @@ public:
 std::unique_ptr<RoomConnection> createRoomConnection();
 
 // A successful connect returns the local participant's registration function. An empty function
-// signals connection failure. Keeping the two blocking SDK operations here lets tests drive room
-// events and registration independently without a LiveKit server.
+// signals connection failure. Keeping these blocking SDK operations injectable lets tests drive
+// room events, RPC registration, and byte-stream sends (defaulting to livekit::ByteStreamWriter)
+// without a LiveKit server.
 using RegisterRpcMethod = std::function<void(const std::string &, livekit::LocalParticipant::RpcHandler)>;
 using ConnectRoom = std::function<RegisterRpcMethod(livekit::Room &, livekit::RoomDelegate &, const LiveKitConfig &)>;
 using SendByteStream = std::function<void(
