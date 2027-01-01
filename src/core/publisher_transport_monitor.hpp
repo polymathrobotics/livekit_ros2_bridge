@@ -77,11 +77,18 @@ public:
   PublisherTransportMonitor(PublisherTransportMonitor &&) = delete;
   PublisherTransportMonitor & operator=(PublisherTransportMonitor &&) = delete;
 
+  // Stops and joins the background thread; idempotent for sequential calls (not safe for concurrent callers).
   void stop();
   void onConnectionStateChanged(livekit::ConnectionState state);
   Snapshot snapshot() const;
 
 private:
+  struct PendingProbe
+  {
+    std::future<livekit::SessionStats> future;
+    std::uint64_t generation = 0;
+  };
+
   struct ProbeResult
   {
     PublisherTransportHealth health = PublisherTransportHealth::Ok;
@@ -89,6 +96,7 @@ private:
     bool resolved = true;
   };
 
+  static void releasePendingProbeUnlocked(std::unique_lock<std::mutex> & lock, PendingProbe & pending);
   ProbeResult waitForProbeResult(std::future<livekit::SessionStats> & future, std::uint64_t generation);
   void clearFailureLocked();
   void run();

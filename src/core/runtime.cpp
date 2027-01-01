@@ -92,6 +92,23 @@ CapabilityFeatures makeCapabilityFeatures(const RuntimeConfig & config)
   return features;
 }
 
+RuntimeConfig validateRuntimeConfig(RuntimeConfig config)
+{
+  if (config.worker_stall_threshold <= std::chrono::milliseconds::zero()) {
+    throw std::invalid_argument("Runtime worker_stall_threshold must be positive.");
+  }
+  if (config.publisher_transport_monitor.poll_interval <= std::chrono::milliseconds::zero()) {
+    throw std::invalid_argument("Publisher transport monitor poll_interval must be positive.");
+  }
+  if (config.publisher_transport_monitor.probe_timeout <= std::chrono::milliseconds::zero()) {
+    throw std::invalid_argument("Publisher transport monitor probe_timeout must be positive.");
+  }
+  if (config.publisher_transport_monitor.failure_threshold < std::chrono::milliseconds::zero()) {
+    throw std::invalid_argument("Publisher transport monitor failure_threshold must be non-negative.");
+  }
+  return config;
+}
+
 uint8_t diagnosticLevel(livekit::ConnectionState state)
 {
   switch (state) {
@@ -114,7 +131,7 @@ Runtime::Runtime(
   SubscriptionLeaseManager::Clock::duration heartbeat_lease_duration)
 : clock_(interfaces.get_node_clock_interface()->get_clock())
 , logger_(interfaces.get_node_logging_interface()->get_logger())
-, config_(std::move(config))
+, config_(validateRuntimeConfig(std::move(config)))
 , room_connection_(std::move(connection))
 , ros_topic_publisher_(
     interfaces.get_node_topics_interface(), interfaces.get_node_graph_interface(), config_.access_policy)
@@ -139,13 +156,10 @@ Runtime::Runtime(
     ros_service_caller_,
     subscription_lease_manager_,
     makeCapabilityFeatures(config_))
-, watchdog_(config_.watchdog, logger_)
 , publisher_transport_monitor_(
     [this]() { return room_connection_->requestSessionStats(); }, logger_, config_.publisher_transport_monitor)
+, watchdog_(config_.watchdog, logger_)
 {
-  if (config_.worker_stall_threshold <= std::chrono::milliseconds::zero()) {
-    throw std::invalid_argument("Runtime worker_stall_threshold must be positive.");
-  }
   try {
     start(interfaces);
   } catch (...) {
@@ -334,6 +348,7 @@ void Runtime::onUserPacketReceived(const livekit::UserDataPacketEvent & event)
 template <typename Callback>
 void Runtime::launchWorker(WorkerSlot & slot, Callback && callback)
 {
+  slot.task = {};
   slot.started_ns.store(steadyNowNs(), std::memory_order_relaxed);
   try {
     slot.task = std::async(std::launch::async, [&slot, callback = std::forward<Callback>(callback)]() mutable {
@@ -388,10 +403,11 @@ void Runtime::startHeartbeat(SubscriptionLeaseManager::AcceptedHeartbeat heartbe
 void Runtime::onConnectionStateChanged(livekit::ConnectionState state)
 {
   watchdog_.onStateChanged(state);
-  publisher_transport_monitor_.onConnectionStateChanged(state);
-  connection_state_ = state;
   LogEvent(logger_, "connection_state_changed").fieldEnum("state", state).info();
-  publishDiagnostics();
+  std::lock_guard<std::mutex> lock(diagnostics_mutex_);
+  publisher_transport_monitor_.onConnectionStateChanged(state);
+  connection_state_.store(state, std::memory_order_release);
+  publishDiagnosticsLocked();
 }
 
 Runtime::WorkerAgeInfo Runtime::maxWorkerAge() const
@@ -418,20 +434,28 @@ Runtime::WorkerAgeInfo Runtime::maxWorkerAge() const
 
 void Runtime::publishDiagnostics()
 {
-  const auto state = connection_state_.load();
+  std::lock_guard<std::mutex> lock(diagnostics_mutex_);
+  publishDiagnosticsLocked();
+}
+
+void Runtime::publishDiagnosticsLocked()
+{
+  const auto state = connection_state_.load(std::memory_order_acquire);
   const auto worker_age = maxWorkerAge();
   const auto transport = publisher_transport_monitor_.snapshot();
   const std::string connection_state_name(magic_enum::enum_name(state));
   const bool worker_stalled = worker_age.max_age >= config_.worker_stall_threshold;
 
   if (worker_stalled) {
-    if (!worker_stalled_logged_.exchange(true)) {
+    if (!worker_stalled_logged_) {
+      worker_stalled_logged_ = true;
       LogEvent(logger_, "worker_stalled")
         .field("worker", worker_age.worker)
         .field("age_seconds", formatSeconds(std::chrono::duration<double>(worker_age.max_age).count()))
         .error();
     }
-  } else if (worker_stalled_logged_.exchange(false)) {
+  } else if (worker_stalled_logged_) {
+    worker_stalled_logged_ = false;
     LogEvent(logger_, "worker_recovered")
       .field("max_worker_age_seconds", formatSeconds(std::chrono::duration<double>(worker_age.max_age).count()))
       .info();

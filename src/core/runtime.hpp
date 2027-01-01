@@ -107,6 +107,7 @@ private:
   void onConnectionStateChanged(livekit::ConnectionState state);
   WorkerAgeInfo maxWorkerAge() const;
   void publishDiagnostics();
+  void publishDiagnosticsLocked();
   RoomEventCallbacks makeRoomCallbacks();
   template <typename Callback>
   void runGuardedCallback(EventThrottle & throttle, const char * event_name, Callback && callback);
@@ -125,10 +126,13 @@ private:
   SubscriptionLeaseManager subscription_lease_manager_;
   std::unique_ptr<audio::AudioOutputManager> audio_output_manager_;
   RpcRouter rpc_router_;
-  ConnectionWatchdog watchdog_;
   PublisherTransportMonitor publisher_transport_monitor_;
+  ConnectionWatchdog watchdog_;
   std::atomic<livekit::ConnectionState> connection_state_{livekit::ConnectionState::Disconnected};
-  std::atomic<bool> worker_stalled_logged_{false};
+  // Serializes state updates, worker_stalled_logged_, and diagnostic publishing.
+  // Lock order: diagnostics_mutex_ -> PublisherTransportMonitor::mutex_ (leaf).
+  std::mutex diagnostics_mutex_;
+  bool worker_stalled_logged_{false};
   rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diagnostics_publisher_;
   rclcpp::TimerBase::SharedPtr diagnostics_timer_;
   rclcpp::TimerBase::SharedPtr prune_timer_;

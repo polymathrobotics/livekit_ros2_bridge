@@ -168,19 +168,37 @@ void PublisherTransportMonitor::clearFailureLocked()
   failed_ = false;
 }
 
+void PublisherTransportMonitor::releasePendingProbeUnlocked(std::unique_lock<std::mutex> & lock, PendingProbe & pending)
+{
+  if (!pending.future.valid()) {
+    pending.generation = 0;
+    return;
+  }
+  auto dropped = std::move(pending.future);
+  pending.generation = 0;
+  lock.unlock();
+  dropped = {};
+  lock.lock();
+}
+
 void PublisherTransportMonitor::run()
 {
   // Retain an unresolved future within the same connection generation so timeouts do not pile up
-  // overlapping room->getStats() FFI requests.
-  std::future<livekit::SessionStats> pending_future;
+  // overlapping room->getStats() FFI requests. Declared before `lock` so loop exit destroys it unlocked.
+  PendingProbe pending_probe;
 
   std::unique_lock<std::mutex> lock(mutex_);
   while (!stop_requested_) {
-    if (!connected_) {
-      pending_future = {};
-      clearFailureLocked();
-      wake_.wait(lock, [this]() { return stop_requested_ || connected_; });
-      continue;
+    if (!connected_ || (pending_probe.future.valid() && pending_probe.generation != connection_generation_)) {
+      releasePendingProbeUnlocked(lock, pending_probe);
+      if (stop_requested_) {
+        break;
+      }
+      if (!connected_) {
+        clearFailureLocked();
+        wake_.wait(lock, [this]() { return stop_requested_ || connected_; });
+        continue;
+      }
     }
 
     const std::uint64_t wait_generation = connection_generation_;
@@ -191,14 +209,14 @@ void PublisherTransportMonitor::run()
       break;
     }
     if (!connected_ || connection_generation_ != wait_generation) {
-      pending_future = {};
+      releasePendingProbeUnlocked(lock, pending_probe);
       // Restart poll_interval cleanly after entering Connected so startup/reconnect is not rushed.
       continue;
     }
 
     const std::uint64_t generation = wait_generation;
     std::optional<ProbeResult> immediate_result;
-    if (!pending_future.valid()) {
+    if (!pending_probe.future.valid()) {
       lock.unlock();
       std::optional<std::future<livekit::SessionStats>> maybe_future;
       try {
@@ -220,7 +238,8 @@ void PublisherTransportMonitor::run()
           continue;
         }
         if (maybe_future->valid()) {
-          pending_future = std::move(*maybe_future);
+          pending_probe.future = std::move(*maybe_future);
+          pending_probe.generation = generation;
         } else {
           immediate_result = ProbeResult{PublisherTransportHealth::StatsUnavailable, "invalid_future", true};
         }
@@ -229,10 +248,11 @@ void PublisherTransportMonitor::run()
       lock.unlock();
     }
 
-    const ProbeResult result =
-      immediate_result.has_value() ? std::move(*immediate_result) : waitForProbeResult(pending_future, generation);
+    const ProbeResult result = immediate_result.has_value() ? std::move(*immediate_result)
+                                                            : waitForProbeResult(pending_probe.future, generation);
     if (result.resolved) {
-      pending_future = {};
+      pending_probe.future = {};
+      pending_probe.generation = 0;
     }
 
     bool log_unhealthy = false;
@@ -244,7 +264,7 @@ void PublisherTransportMonitor::run()
       break;
     }
     if (!connected_ || generation != connection_generation_) {
-      pending_future = {};
+      releasePendingProbeUnlocked(lock, pending_probe);
       continue;
     }
 
@@ -280,6 +300,12 @@ void PublisherTransportMonitor::run()
         LogEvent(logger_, "publisher_transport_recovered").field("failed_duration_seconds", duration_seconds).info();
       }
       lock.lock();
+      if (stop_requested_) {
+        break;
+      }
+      if (!connected_ || (pending_probe.future.valid() && pending_probe.generation != connection_generation_)) {
+        releasePendingProbeUnlocked(lock, pending_probe);
+      }
     }
   }
 }

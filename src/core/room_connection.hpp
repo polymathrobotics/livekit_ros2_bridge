@@ -190,6 +190,7 @@ public:
     const std::string & destination_identity) = 0;
 
   // Starts an async session-stats probe when connected; returns std::nullopt when not connected.
+  // May throw synchronously or via the returned std::future if the SDK rejects or fails the stats request.
   virtual std::optional<std::future<livekit::SessionStats>> requestSessionStats() = 0;
 };
 
