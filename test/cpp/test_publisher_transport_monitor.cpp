@@ -14,21 +14,26 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdarg>
+#include <cstdio>
 #include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include "core/publisher_transport_monitor.hpp"
 #include "gtest/gtest.h"
 #include "rclcpp/logger.hpp"
+#include "rcutils/logging.h"
 #include "support/detached_task.hpp"
 #include "support/ros_test_support.hpp"
 #include "support/scoped_log_capture.hpp"
+#include "utils/scope_exit.hpp"
 
 namespace livekit_ros2_bridge
 {
@@ -72,6 +77,42 @@ PublisherTransportMonitor::Config fastConfig(
   config.failure_threshold = failure_threshold;
   return config;
 }
+
+struct ReconnectOnLogHook
+{
+  static inline std::atomic<PublisherTransportMonitor *> monitor{nullptr};
+  static inline std::atomic<bool> armed{false};
+  static inline rcutils_logging_output_handler_t previous{nullptr};
+
+  static void handle(
+    const rcutils_log_location_t * location,
+    int severity,
+    const char * name,
+    rcutils_time_point_value_t timestamp,
+    const char * format,
+    va_list * args)
+  {
+    va_list copy;
+    va_copy(copy, *args);
+    char buffer[1024];
+    std::vsnprintf(buffer, sizeof(buffer), format, copy);
+    va_end(copy);
+
+    if (
+      armed.load(std::memory_order_acquire) &&
+      std::string_view(buffer).find("event=publisher_transport_unhealthy") != std::string_view::npos &&
+      armed.exchange(false, std::memory_order_acq_rel))
+    {
+      if (auto * target = monitor.load(std::memory_order_acquire)) {
+        target->onConnectionStateChanged(livekit::ConnectionState::Reconnecting);
+        target->onConnectionStateChanged(livekit::ConnectionState::Connected);
+      }
+    }
+    if (previous != nullptr) {
+      previous(location, severity, name, timestamp, format, args);
+    }
+  }
+};
 
 }  // namespace
 
@@ -287,7 +328,7 @@ TEST(PublisherTransportMonitorTest, DiscardsStaleGenerationProbeResult)
         makeTransportStats(livekit::IceTransportState::Connected, livekit::DtlsTransportState::Connected));
     },
     rclcpp::get_logger("test_publisher_transport_monitor"),
-    fastConfig(std::chrono::milliseconds(10), std::chrono::milliseconds(200), std::chrono::milliseconds(0)));
+    fastConfig(std::chrono::milliseconds(10), std::chrono::seconds(5), std::chrono::milliseconds(0)));
 
   monitor.onConnectionStateChanged(livekit::ConnectionState::Connected);
   ASSERT_TRUE(
@@ -362,6 +403,151 @@ TEST(PublisherTransportMonitorTest, StopsPromptlyWhileProbeIsHung)
   ASSERT_TRUE(test_support::waitUntil([probe_started]() { return probe_started->load(); }, std::chrono::seconds(2)));
 
   ASSERT_TRUE(test_support::finishesWithin(std::chrono::milliseconds(500), [monitor]() { monitor->stop(); }));
+}
+
+TEST(PublisherTransportMonitorTest, RejectsInvalidConfiguration)
+{
+  const auto logger = rclcpp::get_logger("test_publisher_transport_monitor");
+  const auto ok_probe = []() -> std::optional<std::future<livekit::SessionStats>> { return std::nullopt; };
+
+  EXPECT_THROW(PublisherTransportMonitor(nullptr, logger, fastConfig()), std::invalid_argument);
+  EXPECT_THROW(
+    PublisherTransportMonitor(
+      ok_probe,
+      logger,
+      fastConfig(std::chrono::milliseconds::zero(), std::chrono::milliseconds(60), std::chrono::milliseconds(40))),
+    std::invalid_argument);
+  EXPECT_THROW(
+    PublisherTransportMonitor(
+      ok_probe,
+      logger,
+      fastConfig(std::chrono::milliseconds(10), std::chrono::milliseconds::zero(), std::chrono::milliseconds(40))),
+    std::invalid_argument);
+  EXPECT_THROW(
+    PublisherTransportMonitor(
+      ok_probe,
+      logger,
+      fastConfig(std::chrono::milliseconds(10), std::chrono::milliseconds(60), std::chrono::milliseconds(-1))),
+    std::invalid_argument);
+}
+
+TEST(PublisherTransportMonitorTest, RecoversFromTransientFailureBelowThresholdWithoutLogging)
+{
+  test_support::ScopedLogCapture logs;
+  std::atomic<int> probe_calls{0};
+  std::atomic<int> ok_probes{0};
+  std::atomic<bool> saw_failed_snapshot{false};
+
+  PublisherTransportMonitor monitor(
+    [&]() -> std::optional<std::future<livekit::SessionStats>> {
+      const int call = ++probe_calls;
+      if (call <= 2) {
+        return readyFuture(
+          makeTransportStats(livekit::IceTransportState::Failed, livekit::DtlsTransportState::Connected));
+      }
+      ++ok_probes;
+      return readyFuture(
+        makeTransportStats(livekit::IceTransportState::Connected, livekit::DtlsTransportState::Connected));
+    },
+    rclcpp::get_logger("test_publisher_transport_monitor"),
+    fastConfig(std::chrono::milliseconds(10), std::chrono::milliseconds(60), std::chrono::seconds(5)));
+
+  monitor.onConnectionStateChanged(livekit::ConnectionState::Connected);
+  ASSERT_TRUE(test_support::waitUntil(
+    [&]() {
+      if (monitor.snapshot().failed) {
+        saw_failed_snapshot.store(true);
+      }
+      return probe_calls.load() >= 4 && ok_probes.load() >= 2;
+    },
+    std::chrono::seconds(2)));
+  monitor.stop();
+
+  EXPECT_FALSE(saw_failed_snapshot.load());
+  EXPECT_FALSE(monitor.snapshot().failed);
+  EXPECT_EQ(monitor.snapshot().state, PublisherTransportHealth::Ok);
+  EXPECT_EQ(logs.countLines({"event=publisher_transport_unhealthy"}), 0U);
+  EXPECT_EQ(logs.countLines({"event=publisher_transport_recovered"}), 0U);
+}
+
+TEST(PublisherTransportMonitorTest, NulloptProbeClearsActiveFailureWithoutLoggingRecovery)
+{
+  test_support::ScopedLogCapture logs;
+  std::atomic<bool> return_nullopt{false};
+
+  PublisherTransportMonitor monitor(
+    [&return_nullopt]() -> std::optional<std::future<livekit::SessionStats>> {
+      if (return_nullopt.load()) {
+        return std::nullopt;
+      }
+      return readyFuture(
+        makeTransportStats(livekit::IceTransportState::Failed, livekit::DtlsTransportState::Connected));
+    },
+    rclcpp::get_logger("test_publisher_transport_monitor"),
+    fastConfig(std::chrono::milliseconds(10), std::chrono::milliseconds(60), std::chrono::milliseconds(20)));
+
+  monitor.onConnectionStateChanged(livekit::ConnectionState::Connected);
+  ASSERT_TRUE(test_support::waitUntil(
+    [&]() { return monitor.snapshot().failed && logs.countLines({"event=publisher_transport_unhealthy"}) == 1U; },
+    std::chrono::seconds(2)));
+
+  return_nullopt.store(true);
+  ASSERT_TRUE(test_support::waitUntil(
+    [&]() {
+      const auto snap = monitor.snapshot();
+      return !snap.failed && snap.state == PublisherTransportHealth::Ok;
+    },
+    std::chrono::seconds(2)));
+  monitor.stop();
+
+  EXPECT_EQ(logs.countLines({"event=publisher_transport_recovered"}), 0U);
+}
+
+TEST(PublisherTransportMonitorTest, DiscardsStalePendingProbeOnReconnectDuringUnhealthyLog)
+{
+  test_support::ScopedLogCapture logs;
+  // Keep the generation-1 promise alive so its future remains genuinely unresolved.
+  std::mutex promises_mutex;
+  std::vector<std::promise<livekit::SessionStats>> pending_promises;
+  std::atomic<int> probe_calls{0};
+  std::atomic<int> ok_probes{0};
+
+  PublisherTransportMonitor monitor(
+    [&]() -> std::optional<std::future<livekit::SessionStats>> {
+      const int call = ++probe_calls;
+      if (call == 1) {
+        std::lock_guard<std::mutex> lock(promises_mutex);
+        pending_promises.emplace_back();
+        return pending_promises.back().get_future();
+      }
+      ++ok_probes;
+      return readyFuture(
+        makeTransportStats(livekit::IceTransportState::Connected, livekit::DtlsTransportState::Connected));
+    },
+    rclcpp::get_logger("test_publisher_transport_monitor"),
+    fastConfig(std::chrono::milliseconds(10), std::chrono::milliseconds(30), std::chrono::milliseconds(0)));
+
+  ReconnectOnLogHook::previous = rcutils_logging_get_output_handler();
+  ReconnectOnLogHook::monitor.store(&monitor, std::memory_order_release);
+  ReconnectOnLogHook::armed.store(true, std::memory_order_release);
+  rcutils_logging_set_output_handler(&ReconnectOnLogHook::handle);
+  const ScopeExit stop_and_restore([&]() {
+    monitor.stop();
+    ReconnectOnLogHook::armed.store(false, std::memory_order_release);
+    ReconnectOnLogHook::monitor.store(nullptr, std::memory_order_release);
+    rcutils_logging_set_output_handler(ReconnectOnLogHook::previous);
+    ReconnectOnLogHook::previous = nullptr;
+  });
+
+  monitor.onConnectionStateChanged(livekit::ConnectionState::Connected);
+
+  // If the generation-1 hung future leaked past the unlocked unhealthy log, generation 2 would
+  // keep polling the hung future instead of probing again and staying healthy.
+  ASSERT_TRUE(test_support::waitUntil([&]() { return ok_probes.load() >= 2; }, std::chrono::seconds(2)));
+  EXPECT_FALSE(ReconnectOnLogHook::armed.load());
+  EXPECT_FALSE(monitor.snapshot().failed);
+  EXPECT_EQ(monitor.snapshot().state, PublisherTransportHealth::Ok);
+  EXPECT_EQ(logs.countLines({"event=publisher_transport_unhealthy"}), 1U);
 }
 
 }  // namespace livekit_ros2_bridge
