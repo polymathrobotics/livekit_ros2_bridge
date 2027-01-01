@@ -73,13 +73,14 @@ fixed 1 s cadence so it can still force a restart if the bridge hangs or stops m
 Launch both processes together with `launch/livekit_ros2_bridge_with_watchdog.launch.py`, which declares
 `params_file`, `watchdog_startup_grace_seconds`, `watchdog_stale_timeout_seconds`, and
 `watchdog_unhealthy_timeout_seconds`. When the watchdog trips, it logs `bridge_watchdog_trip` and exits non-zero.
-Because emitting `Shutdown()` causes `ros2 launch` to exit `0` even when the watchdog exits non-zero, systemd and
-container supervisors wrapping this launch file must use `Restart=always` (`Restart=on-failure` will not restart
-after a watchdog trip).
+Because emitting `Shutdown()` causes `ros2 launch` to exit `0` even when either process exits non-zero (both watchdog
+trips and bridge crashes trigger `Shutdown()`), systemd and container supervisors wrapping this launch file must use
+`Restart=always` (`Restart=on-failure` will not restart after a watchdog trip or bridge crash).
 
 ### Diagnostics
 
-The bridge publishes its connection and health state on `/diagnostics` once per second and on every change.
+The bridge publishes its connection and health state on `/diagnostics` once per second and on every connection state
+change.
 The status is named `livekit_ros2_bridge: connection` and carries the following keys:
 
 | Key | Values | Notes |

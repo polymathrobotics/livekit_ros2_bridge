@@ -15,10 +15,9 @@
 """Launch livekit_ros2_bridge_node alongside the external watchdog."""
 
 # NOTE: Emitting Shutdown() on OnProcessExit causes `ros2 launch` to exit 0
-# even when livekit_ros2_bridge_watchdog exits non-zero. Supervisors (systemd,
-# containers) wrapping this launch file MUST use `Restart=always` (matching
-# polymath-livekit-bridge.service); `Restart=on-failure` will not restart the
-# service after a watchdog trip.
+# even when either process exits non-zero. Supervisors (systemd, containers)
+# wrapping this launch file MUST use `Restart=always`; `Restart=on-failure`
+# will not restart the service after a watchdog trip.
 
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, OpaqueFunction, RegisterEventHandler, Shutdown
@@ -66,8 +65,6 @@ def _launch_setup(context):
     )
 
     return [
-        bridge_node,
-        watchdog_node,
         RegisterEventHandler(
             OnProcessExit(
                 target_action=bridge_node,
@@ -80,11 +77,13 @@ def _launch_setup(context):
                 on_exit=[Shutdown(reason='livekit_ros2_bridge_watchdog exited')],
             )
         ),
+        bridge_node,
+        watchdog_node,
     ]
 
 
 def generate_launch_description():
-    """Build the Humble- and Jazzy-compatible launch description."""
+    """Build the launch description for the bridge and external watchdog."""
     return LaunchDescription(
         [
             DeclareLaunchArgument(
