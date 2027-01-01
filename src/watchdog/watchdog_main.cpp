@@ -18,7 +18,6 @@
 #include <cstdlib>
 #include <exception>
 #include <memory>
-#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -70,48 +69,53 @@ std::chrono::milliseconds declareTimeoutParameter(
 int main(int argc, char ** argv)
 {
   rclcpp::init(argc, argv);
-  auto node = std::make_shared<rclcpp::Node>("livekit_ros2_bridge_watchdog");
-  const auto logger = node->get_logger();
-
-  livekit_ros2_bridge::BridgeWatchdogConfig config;
-  std::optional<livekit_ros2_bridge::BridgeWatchdogMonitor> monitor;
+  bool tripped = false;
   try {
+    auto node = std::make_shared<rclcpp::Node>("livekit_ros2_bridge_watchdog");
+    const auto logger = node->get_logger();
+
+    livekit_ros2_bridge::BridgeWatchdogConfig config;
     config.target_status_name = node->declare_parameter<std::string>("target_status_name", config.target_status_name);
     config.startup_grace = declareTimeoutParameter(*node, "startup_grace_seconds", config.startup_grace);
     config.stale_timeout = declareTimeoutParameter(*node, "stale_timeout_seconds", config.stale_timeout);
     config.unhealthy_timeout = declareTimeoutParameter(*node, "unhealthy_timeout_seconds", config.unhealthy_timeout);
-    monitor.emplace(config, livekit_ros2_bridge::BridgeWatchdogMonitor::SteadyClock::now());
-  } catch (const std::exception & exc) {
-    livekit_ros2_bridge::LogEvent(logger, "bridge_watchdog_config_invalid").fieldQuoted("error", exc.what()).error();
+    livekit_ros2_bridge::BridgeWatchdogMonitor monitor(
+      config, livekit_ros2_bridge::BridgeWatchdogMonitor::SteadyClock::now());
+
+    auto subscription = node->create_subscription<diagnostic_msgs::msg::DiagnosticArray>(
+      "/diagnostics", rclcpp::QoS(50), [&monitor](const diagnostic_msgs::msg::DiagnosticArray::ConstSharedPtr message) {
+        const auto now = livekit_ros2_bridge::BridgeWatchdogMonitor::SteadyClock::now();
+        for (const auto & status : message->status) {
+          monitor.onDiagnostic(status, now);
+        }
+      });
+
+    auto timer = node->create_wall_timer(kCheckPeriod, [&monitor, &tripped, &logger, &config]() {
+      const auto trip = monitor.evaluate(livekit_ros2_bridge::BridgeWatchdogMonitor::SteadyClock::now());
+      if (!trip.has_value() || tripped) {
+        return;
+      }
+      tripped = true;
+
+      livekit_ros2_bridge::LogEvent(logger, "bridge_watchdog_trip")
+        .field("reason", trip->reason)
+        .field("elapsed_seconds", trip->elapsed_seconds)
+        .field("target_status_name", config.target_status_name)
+        .error();
+      rclcpp::shutdown();
+    });
+
+    rclcpp::spin(node);
+  } catch (const std::exception & error) {
+    if (!rclcpp::ok()) {
+      return EXIT_SUCCESS;
+    }
+    const auto logger = rclcpp::get_logger("livekit_ros2_bridge_watchdog");
+    livekit_ros2_bridge::LogEvent(logger, "bridge_watchdog_config_invalid").fieldQuoted("error", error.what()).error();
     rclcpp::shutdown();
     return EXIT_FAILURE;
   }
 
-  bool tripped = false;
-  auto subscription = node->create_subscription<diagnostic_msgs::msg::DiagnosticArray>(
-    "/diagnostics", rclcpp::QoS(50), [&monitor](const diagnostic_msgs::msg::DiagnosticArray::ConstSharedPtr message) {
-      const auto now = livekit_ros2_bridge::BridgeWatchdogMonitor::SteadyClock::now();
-      for (const auto & status : message->status) {
-        monitor->onDiagnostic(status, now);
-      }
-    });
-
-  auto timer = node->create_wall_timer(kCheckPeriod, [&monitor, &tripped, &logger, &config]() {
-    const auto trip = monitor->evaluate(livekit_ros2_bridge::BridgeWatchdogMonitor::SteadyClock::now());
-    if (!trip.has_value() || tripped) {
-      return;
-    }
-    tripped = true;
-
-    livekit_ros2_bridge::LogEvent(logger, "bridge_watchdog_trip")
-      .field("reason", trip->reason)
-      .field("elapsed_seconds", trip->elapsed_seconds)
-      .field("target_status_name", config.target_status_name)
-      .error();
-    rclcpp::shutdown();
-  });
-
-  rclcpp::spin(node);
   if (rclcpp::ok()) {
     rclcpp::shutdown();
   }

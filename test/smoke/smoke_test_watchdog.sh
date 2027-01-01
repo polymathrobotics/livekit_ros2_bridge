@@ -109,8 +109,23 @@ if [[ "${launch_output}" != *"process[livekit_ros2_bridge_node-"*"was required: 
   echo "${launch_output}"
   exit 1
 fi
-if [[ "${launch_output}" != *"livekit_ros2_bridge_watchdog-"*"process has finished cleanly"* ]]; then
-  echo "[FAIL] ros2 launch exited 0 without watchdog stopping cleanly"
+if ! grep -Eq 'livekit_ros2_bridge_watchdog-.*process started with pid' <<< "${launch_output}"; then
+  echo "[FAIL] ros2 launch exited 0 without watchdog starting"
+  echo "${launch_output}"
+  exit 1
+fi
+if [[ "${launch_output}" == *"event=bridge_watchdog_config_invalid"* ]]; then
+  echo "[FAIL] ros2 launch logged unexpected event=bridge_watchdog_config_invalid"
+  echo "${launch_output}"
+  exit 1
+fi
+if [[ "${launch_output}" == *"event=bridge_watchdog_trip"* ]]; then
+  echo "[FAIL] ros2 launch logged unexpected event=bridge_watchdog_trip"
+  echo "${launch_output}"
+  exit 1
+fi
+if ! grep -Eq 'livekit_ros2_bridge_watchdog-.*(process has finished cleanly|exit code -2([^0-9]|$))' <<< "${launch_output}"; then
+  echo "[FAIL] ros2 launch exited 0 without watchdog stopping cleanly or via early SIGINT"
   echo "${launch_output}"
   exit 1
 fi
