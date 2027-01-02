@@ -18,9 +18,11 @@
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -112,6 +114,7 @@ struct FakeRoomConnectionState
   std::function<void(const std::string & name)> unpublish_video_track_hook;
   std::function<void(const std::string & name)> publish_audio_track_hook;
   std::function<void(const std::string & name)> unpublish_audio_track_hook;
+  std::function<std::optional<std::future<livekit::SessionStats>>()> request_session_stats_hook;
 
   bool throw_on_publish_data = false;
   bool throw_on_unpublish_video = false;
@@ -334,6 +337,19 @@ public:
     state->event_log.push_back("send_byte_stream:" + topic);
     state->sent_byte_streams.push_back(
       {topic, name, content_type, payload ? *payload : std::vector<std::uint8_t>{}, destination_identity});
+  }
+
+  std::optional<std::future<livekit::SessionStats>> requestSessionStats() override
+  {
+    std::function<std::optional<std::future<livekit::SessionStats>>()> hook;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      hook = state->request_session_stats_hook;
+    }
+    if (hook) {
+      return hook();
+    }
+    return std::nullopt;
   }
 
   void unpublishVideoTrack(const std::shared_ptr<livekit::LocalVideoTrack> & track) override

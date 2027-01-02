@@ -14,13 +14,17 @@
 
 #include "core/runtime.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <future>
+#include <iomanip>
+#include <locale>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -34,6 +38,7 @@
 #include "rclcpp/create_timer.hpp"
 #include "ros_interfaces/topic_creation.hpp"
 #include "utils/log_event.hpp"
+#include "utils/scope_exit.hpp"
 
 namespace livekit_ros2_bridge
 {
@@ -43,6 +48,29 @@ namespace
 
 constexpr auto kDiagnosticsPeriod = std::chrono::milliseconds(1000);
 constexpr auto kPruneInterval = std::chrono::seconds(1);
+
+std::int64_t steadyNowNs()
+{
+  return std::max<std::int64_t>(
+    1,
+    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+std::string formatSeconds(double seconds)
+{
+  std::ostringstream stream;
+  stream.imbue(std::locale::classic());
+  stream << std::fixed << std::setprecision(2) << seconds;
+  return stream.str();
+}
+
+diagnostic_msgs::msg::KeyValue makeKeyValue(std::string key, std::string value)
+{
+  diagnostic_msgs::msg::KeyValue pair;
+  pair.key = std::move(key);
+  pair.value = std::move(value);
+  return pair;
+}
 
 template <typename StreamConfig>
 std::vector<std::string> otherSourceIds(const StreamConfig & config)
@@ -62,6 +90,23 @@ CapabilityFeatures makeCapabilityFeatures(const RuntimeConfig & config)
   features.audio_other_ids = otherSourceIds(config.audio_stream);
   features.video_other_ids = otherSourceIds(config.video_stream);
   return features;
+}
+
+RuntimeConfig validateRuntimeConfig(RuntimeConfig config)
+{
+  if (config.worker_stall_threshold <= std::chrono::milliseconds::zero()) {
+    throw std::invalid_argument("Runtime worker_stall_threshold must be positive.");
+  }
+  if (config.publisher_transport_monitor.poll_interval <= std::chrono::milliseconds::zero()) {
+    throw std::invalid_argument("Publisher transport monitor poll_interval must be positive.");
+  }
+  if (config.publisher_transport_monitor.probe_timeout <= std::chrono::milliseconds::zero()) {
+    throw std::invalid_argument("Publisher transport monitor probe_timeout must be positive.");
+  }
+  if (config.publisher_transport_monitor.failure_threshold < std::chrono::milliseconds::zero()) {
+    throw std::invalid_argument("Publisher transport monitor failure_threshold must be non-negative.");
+  }
+  return config;
 }
 
 uint8_t diagnosticLevel(livekit::ConnectionState state)
@@ -86,7 +131,7 @@ Runtime::Runtime(
   SubscriptionLeaseManager::Clock::duration heartbeat_lease_duration)
 : clock_(interfaces.get_node_clock_interface()->get_clock())
 , logger_(interfaces.get_node_logging_interface()->get_logger())
-, config_(std::move(config))
+, config_(validateRuntimeConfig(std::move(config)))
 , room_connection_(std::move(connection))
 , ros_topic_publisher_(
     interfaces.get_node_topics_interface(), interfaces.get_node_graph_interface(), config_.access_policy)
@@ -111,6 +156,8 @@ Runtime::Runtime(
     ros_service_caller_,
     subscription_lease_manager_,
     makeCapabilityFeatures(config_))
+, publisher_transport_monitor_(
+    [this]() { return room_connection_->requestSessionStats(); }, logger_, config_.publisher_transport_monitor)
 , watchdog_(config_.watchdog, logger_)
 {
   try {
@@ -169,6 +216,7 @@ void Runtime::shutdown()
   callback_gate_->close();
   // Recovery callbacks are closed. Teardown can block past the watchdog deadline.
   watchdog_.stop();
+  publisher_transport_monitor_.stop();
   rpc_router_.beginShutdown();
   subscription_lease_manager_.beginShutdown();
   LogEvent(logger_, "node_shutdown_start").info();
@@ -180,8 +228,10 @@ void Runtime::shutdown()
   subscription_lease_manager_.shutdown();
   // No callback can add work now. Releasing the last std::async futures joins
   // the running calls while the manager, room and SDK are all still alive.
-  heartbeat_tasks_ = {};
-  prune_task_ = {};
+  for (auto & slot : heartbeat_slots_) {
+    slot.task = {};
+  }
+  prune_slot_.task = {};
   ros_topic_publisher_.shutdown();
   // Destroy the audio output manager before the room stops: it flips every
   // reader's stop flag and closes the streams so no reader thread outlives
@@ -295,14 +345,30 @@ void Runtime::onUserPacketReceived(const livekit::UserDataPacketEvent & event)
     .warn();
 }
 
+template <typename Callback>
+void Runtime::launchWorker(WorkerSlot & slot, Callback && callback)
+{
+  slot.task = {};
+  slot.started_ns.store(steadyNowNs(), std::memory_order_relaxed);
+  try {
+    slot.task = std::async(std::launch::async, [&slot, callback = std::forward<Callback>(callback)]() mutable {
+      ScopeExit clear_started([&slot]() { slot.started_ns.store(0, std::memory_order_relaxed); });
+      callback();
+    });
+  } catch (...) {
+    slot.started_ns.store(0, std::memory_order_relaxed);
+    throw;
+  }
+}
+
 // Unpublishing can need the same SDK workers that are waiting for ROS service replies.
 void Runtime::startPrune()
 {
-  if (prune_task_.valid() && prune_task_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+  if (prune_slot_.task.valid() && prune_slot_.task.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
     return;
   }
   if (subscription_lease_manager_.needsPrune()) {
-    prune_task_ = std::async(std::launch::async, [this]() {
+    launchWorker(prune_slot_, [this]() {
       runGuardedCallback(prune_failed_throttle_, "subscription_prune_failed", [this]() {
         subscription_lease_manager_.pruneExpiredLeases();
       });
@@ -315,9 +381,9 @@ void Runtime::startPrune()
 void Runtime::startHeartbeat(SubscriptionLeaseManager::AcceptedHeartbeat heartbeat)
 {
   std::lock_guard<std::mutex> lock(heartbeat_tasks_mutex_);
-  for (auto & task : heartbeat_tasks_) {
-    if (!task.valid() || task.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-      task = std::async(std::launch::async, [this, heartbeat = std::move(heartbeat)]() mutable {
+  for (auto & slot : heartbeat_slots_) {
+    if (!slot.task.valid() || slot.task.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+      launchWorker(slot, [this, heartbeat = std::move(heartbeat)]() mutable {
         runGuardedCallback(packet_handler_failed_throttle_, "livekit_packet_handler_failed", [this, &heartbeat]() {
           subscription_lease_manager_.completeHeartbeat(std::move(heartbeat));
         });
@@ -328,7 +394,7 @@ void Runtime::startHeartbeat(SubscriptionLeaseManager::AcceptedHeartbeat heartbe
   if (const auto count = packet_handler_failed_throttle_.record()) {
     LogEvent(logger_, "livekit_packet_handler_failed")
       .field("reason", "too_many_in_flight")
-      .field("limit", heartbeat_tasks_.size())
+      .field("limit", heartbeat_slots_.size())
       .field("count", count)
       .warn();
   }
@@ -337,25 +403,95 @@ void Runtime::startHeartbeat(SubscriptionLeaseManager::AcceptedHeartbeat heartbe
 void Runtime::onConnectionStateChanged(livekit::ConnectionState state)
 {
   watchdog_.onStateChanged(state);
-  connection_state_ = state;
   LogEvent(logger_, "connection_state_changed").fieldEnum("state", state).info();
-  publishDiagnostics();
+  std::lock_guard<std::mutex> lock(diagnostics_mutex_);
+  publisher_transport_monitor_.onConnectionStateChanged(state);
+  connection_state_.store(state, std::memory_order_release);
+  publishDiagnosticsLocked();
+}
+
+Runtime::WorkerAgeInfo Runtime::maxWorkerAge() const
+{
+  const std::int64_t now_ns = steadyNowNs();
+  std::int64_t max_age_ns = 0;
+  const char * worker = "none";
+  const auto consider = [now_ns, &max_age_ns, &worker](const WorkerSlot & slot, const char * name) {
+    const std::int64_t start = slot.started_ns.load(std::memory_order_relaxed);
+    if (start > 0 && now_ns > start) {
+      const std::int64_t age_ns = now_ns - start;
+      if (age_ns > max_age_ns) {
+        max_age_ns = age_ns;
+        worker = name;
+      }
+    }
+  };
+  consider(prune_slot_, "prune");
+  for (const auto & slot : heartbeat_slots_) {
+    consider(slot, "heartbeat");
+  }
+  return {std::chrono::nanoseconds(max_age_ns), worker};
 }
 
 void Runtime::publishDiagnostics()
 {
-  const auto state = connection_state_.load();
+  std::lock_guard<std::mutex> lock(diagnostics_mutex_);
+  publishDiagnosticsLocked();
+}
 
+void Runtime::publishDiagnosticsLocked()
+{
+  const auto state = connection_state_.load(std::memory_order_acquire);
+  const auto worker_age = maxWorkerAge();
+  const auto transport = publisher_transport_monitor_.snapshot();
+  const std::string connection_state_name(magic_enum::enum_name(state));
+  const bool worker_stalled = worker_age.max_age >= config_.worker_stall_threshold;
+
+  if (worker_stalled) {
+    if (!worker_stalled_logged_) {
+      worker_stalled_logged_ = true;
+      LogEvent(logger_, "worker_stalled")
+        .field("worker", worker_age.worker)
+        .field("age_seconds", formatSeconds(std::chrono::duration<double>(worker_age.max_age).count()))
+        .error();
+    }
+  } else if (worker_stalled_logged_) {
+    worker_stalled_logged_ = false;
+    LogEvent(logger_, "worker_recovered")
+      .field("max_worker_age_seconds", formatSeconds(std::chrono::duration<double>(worker_age.max_age).count()))
+      .info();
+  }
+
+  std::string health_state = "healthy";
   diagnostic_msgs::msg::DiagnosticStatus status;
-  status.level = diagnosticLevel(state);
   status.name = "livekit_ros2_bridge: connection";
-  status.message = std::string(magic_enum::enum_name(state));
   status.hardware_id = "livekit";
+  if (state == livekit::ConnectionState::Connected) {
+    if (worker_stalled) {
+      status.level = diagnostic_msgs::msg::DiagnosticStatus::ERROR;
+      status.message = "Connected (worker stalled)";
+      health_state = "worker_stalled";
+    } else if (transport.failed) {
+      status.level = diagnostic_msgs::msg::DiagnosticStatus::ERROR;
+      status.message = "Connected (publisher transport failed)";
+      health_state = "publisher_transport_failed";
+    } else {
+      status.level = diagnostic_msgs::msg::DiagnosticStatus::OK;
+      status.message = "Connected";
+    }
+  } else {
+    // Intentionally keep health_state="healthy" when not Connected so the external watchdog
+    // delegates disconnect/reconnect recovery to the internal ConnectionWatchdog (75s timeout)
+    // instead of competing with it.
+    status.level = diagnosticLevel(state);
+    status.message = connection_state_name;
+  }
 
-  diagnostic_msgs::msg::KeyValue connection_state;
-  connection_state.key = "connection_state";
-  connection_state.value = status.message;
-  status.values.push_back(std::move(connection_state));
+  status.values.push_back(makeKeyValue("connection_state", connection_state_name));
+  status.values.push_back(makeKeyValue("health_state", std::move(health_state)));
+  status.values.push_back(
+    makeKeyValue("max_worker_age_seconds", formatSeconds(std::chrono::duration<double>(worker_age.max_age).count())));
+  status.values.push_back(
+    makeKeyValue("publisher_transport_state", std::string(publisherTransportHealthName(transport.state))));
 
   diagnostic_msgs::msg::DiagnosticArray array;
   array.header.stamp = clock_->now();

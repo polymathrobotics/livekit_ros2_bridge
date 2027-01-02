@@ -15,11 +15,14 @@
 #include "core/room_connection.hpp"
 
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -196,6 +199,13 @@ public:
 
     // Join outside mutex_; the connection task may reacquire it before exit.
     task.join();
+
+    {
+      // Wait for any in-flight requestSessionStats() caller to release its Room handle
+      // before detachRoom() and livekit::shutdown().
+      std::unique_lock<std::mutex> stats_lock(mutex_);
+      stats_requests_done_.wait(stats_lock, [this]() { return active_stats_requests_ == 0U; });
+    }
 
     detachRoom();
 
@@ -588,6 +598,33 @@ public:
           .warn();
       }
     }).detach();
+  }
+
+  std::optional<std::future<livekit::SessionStats>> requestSessionStats() override
+  {
+    std::shared_ptr<livekit::Room> room;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (
+        stopping_ || state_ != livekit::ConnectionState::Connected ||
+        sdk_state_ != livekit::ConnectionState::Connected || room_ == nullptr)
+      {
+        return std::nullopt;
+      }
+      room = room_;
+      ++active_stats_requests_;
+    }
+
+    ScopeExit finish_stats_request([&]() {
+      // Release the Room handle before signaling stop() so ~Room() finishes before livekit::shutdown().
+      room.reset();
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (--active_stats_requests_ == 0U) {
+        stats_requests_done_.notify_all();
+      }
+    });
+
+    return room->getStats();
   }
 
 private:
@@ -1225,6 +1262,8 @@ private:
   const livekit::Room * event_room_ = nullptr;
 
   std::condition_variable stopped_;
+  std::condition_variable stats_requests_done_;
+  std::size_t active_stats_requests_ = 0;
   bool stopping_ = false;
   bool cancel_connect_ = false;
   bool readiness_logged_ = false;

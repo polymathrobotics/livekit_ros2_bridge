@@ -139,6 +139,7 @@ add_library(${PROJECT_NAME} SHARED
   src/core/access_policy.cpp
   src/core/connection_watchdog.cpp
   src/core/data_track_publisher.cpp
+  src/core/publisher_transport_monitor.cpp
   src/core/room_connection.cpp
   src/core/ros_service_caller.cpp
   src/core/ros_topic_publisher.cpp
@@ -182,15 +183,32 @@ rclcpp_components_register_node(${PROJECT_NAME}
   EXECUTABLE ${PROJECT_NAME}_node
 )
 
+add_executable(${PROJECT_NAME}_watchdog
+  src/watchdog/bridge_watchdog.cpp
+  src/watchdog/watchdog_main.cpp
+)
+target_include_directories(${PROJECT_NAME}_watchdog PRIVATE
+  "${livekit_ros2_bridge_private_include_dir}"
+)
+target_link_libraries(${PROJECT_NAME}_watchdog PRIVATE
+  ${diagnostic_msgs_TARGETS}
+  magic_enum::magic_enum
+  rclcpp::rclcpp
+)
+
 target_include_directories(${PROJECT_NAME} PUBLIC
   "$<BUILD_INTERFACE:${livekit_ros2_bridge_public_include_dir}>"
   "$<INSTALL_INTERFACE:include>"
 )
 install(DIRECTORY include/ DESTINATION include)
+install(DIRECTORY launch DESTINATION share/${PROJECT_NAME})
 install(TARGETS ${PROJECT_NAME}
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
   RUNTIME DESTINATION bin
+)
+install(TARGETS ${PROJECT_NAME}_watchdog
+  DESTINATION lib/${PROJECT_NAME}
 )
 
 if(BUILD_TESTING)
@@ -215,8 +233,19 @@ if(BUILD_TESTING)
 
   livekit_ros2_bridge_add_test(test_access_policy test/cpp/test_access_policy.cpp)
   livekit_ros2_bridge_add_test(test_base64 test/cpp/test_base64.cpp)
+  ament_add_gtest(test_bridge_watchdog
+    test/cpp/test_bridge_watchdog.cpp
+    src/watchdog/bridge_watchdog.cpp
+  )
+  target_include_directories(test_bridge_watchdog PRIVATE
+    "${livekit_ros2_bridge_private_include_dir}"
+  )
+  target_link_libraries(test_bridge_watchdog
+    ${diagnostic_msgs_TARGETS}
+  )
   livekit_ros2_bridge_add_test(test_callback_gate test/cpp/test_callback_gate.cpp)
   livekit_ros2_bridge_add_test(test_connection_watchdog test/cpp/test_connection_watchdog.cpp)
+  livekit_ros2_bridge_add_test(test_publisher_transport_monitor test/cpp/test_publisher_transport_monitor.cpp)
   livekit_ros2_bridge_add_test(
     test_echo_once_payloads
     test/cpp/test_echo_once_payloads.cpp
@@ -336,6 +365,13 @@ if(BUILD_TESTING)
       --ros-args --params-file "${CMAKE_CURRENT_SOURCE_DIR}/test/smoke/node.params.yaml"
     WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
     TIMEOUT 60
+  )
+  ament_add_test(
+    smoke_test_${PROJECT_NAME}_watchdog
+    GENERATE_RESULT_FOR_RETURN_CODE_ZERO
+    COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/test/smoke/smoke_test_watchdog.sh"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+    TIMEOUT 30
   )
 endif()
 

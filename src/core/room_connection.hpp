@@ -16,13 +16,16 @@
 
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "livekit/data_track_frame.h"
 #include "livekit/local_participant.h"
 #include "livekit/room_event_types.h"
+#include "livekit/stats.h"
 #include "livekit/track.h"
 
 namespace livekit
@@ -185,6 +188,10 @@ public:
     const std::string & content_type,
     std::shared_ptr<const std::vector<std::uint8_t>> payload,
     const std::string & destination_identity) = 0;
+
+  // Starts an async session-stats probe when connected; returns std::nullopt when not connected.
+  // May throw synchronously or via the returned std::future if the SDK rejects or fails the stats request.
+  virtual std::optional<std::future<livekit::SessionStats>> requestSessionStats() = 0;
 };
 
 std::unique_ptr<RoomConnection> createRoomConnection();

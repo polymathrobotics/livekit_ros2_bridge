@@ -21,6 +21,8 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -222,7 +224,8 @@ template <typename ConfigureConnectionT>
 RuntimeHarness makeRuntimeHarness(
   const rclcpp::NodeOptions & options,
   ConfigureConnectionT configure_room_connection,
-  SubscriptionLeaseManager::Clock::duration heartbeat_lease_duration = SubscriptionLeaseManager::kDefaultLeaseDuration)
+  SubscriptionLeaseManager::Clock::duration heartbeat_lease_duration = SubscriptionLeaseManager::kDefaultLeaseDuration,
+  const std::function<void(RuntimeConfig &)> & configure_config = {})
 {
   RuntimeHarness harness;
   harness.node = std::make_shared<rclcpp::Node>(nextNodeName("runtime_test_node"), options);
@@ -233,9 +236,23 @@ RuntimeHarness makeRuntimeHarness(
   configure_room_connection(*room_connection);
 
   RuntimeConfig config = loadRuntimeConfig(harness.node->get_node_parameters_interface());
+  if (configure_config) {
+    configure_config(config);
+  }
   harness.runtime =
     std::make_unique<Runtime>(*harness.node, std::move(room_connection), std::move(config), heartbeat_lease_duration);
   return harness;
+}
+
+std::optional<std::string> diagnosticValue(
+  const diagnostic_msgs::msg::DiagnosticStatus & status, const std::string & key)
+{
+  for (const auto & pair : status.values) {
+    if (pair.key == key) {
+      return pair.value;
+    }
+  }
+  return std::nullopt;
 }
 
 RuntimeHarness makeRuntimeHarness(const rclcpp::NodeOptions & options)
@@ -309,13 +326,20 @@ TEST_F(RuntimeTest, PublishesConnectionStateDiagnosticsOnStateChange)
   const auto & status = received.back().status.front();
   EXPECT_EQ("livekit_ros2_bridge: connection", status.name);
   EXPECT_EQ("Connected", status.message);
+  EXPECT_EQ(diagnosticValue(status, "connection_state"), "Connected");
+  EXPECT_EQ(diagnosticValue(status, "health_state"), "healthy");
+  EXPECT_EQ(diagnosticValue(status, "publisher_transport_state"), "ok");
+  EXPECT_EQ(diagnosticValue(status, "max_worker_age_seconds"), "0.00");
 
   harness.fake_room_connection->emitDisconnected();
 
   ASSERT_TRUE(spinUntil(executor, [&received]() {
     return diagnostic_msgs::msg::DiagnosticStatus::ERROR == received.back().status.front().level;
   }));
-  EXPECT_EQ("Disconnected", received.back().status.front().message);
+  const auto & disconnected_status = received.back().status.front();
+  EXPECT_EQ("Disconnected", disconnected_status.message);
+  EXPECT_EQ(diagnosticValue(disconnected_status, "connection_state"), "Disconnected");
+  EXPECT_EQ(diagnosticValue(disconnected_status, "health_state"), "healthy");
 }
 
 TEST_F(RuntimeTest, WatchdogDoesNotExitAfterInitialConnectSucceeds)
@@ -1190,6 +1214,496 @@ TEST_F(RuntimeTest, AudioOutputEnabledShutdownUnregistersRpcsBeforeRoomStop)
   harness.runtime.reset();
 
   expectRpcUnregistersBeforeStop(*harness.state);
+}
+
+TEST_F(RuntimeTest, RejectsInvalidRuntimeConfigWithoutArmingWatchdog)
+{
+  test_support::ScopedLogCapture logs;
+  auto options = makeStaticTokenOptions();
+  options.append_parameter_override("health.watchdog.recovery_timeout_seconds", 0.0);
+
+  EXPECT_THROW(
+    makeRuntimeHarness(
+      options,
+      [](FakeRoomConnection &) {},
+      SubscriptionLeaseManager::kDefaultLeaseDuration,
+      [](RuntimeConfig & config) { config.worker_stall_threshold = std::chrono::milliseconds::zero(); }),
+    std::invalid_argument);
+  EXPECT_THROW(
+    makeRuntimeHarness(
+      options,
+      [](FakeRoomConnection &) {},
+      SubscriptionLeaseManager::kDefaultLeaseDuration,
+      [](RuntimeConfig & config) { config.worker_stall_threshold = std::chrono::milliseconds(-1); }),
+    std::invalid_argument);
+  EXPECT_THROW(
+    makeRuntimeHarness(
+      options,
+      [](FakeRoomConnection &) {},
+      SubscriptionLeaseManager::kDefaultLeaseDuration,
+      [](RuntimeConfig & config) {
+        config.publisher_transport_monitor.poll_interval = std::chrono::milliseconds::zero();
+      }),
+    std::invalid_argument);
+  EXPECT_THROW(
+    makeRuntimeHarness(
+      options,
+      [](FakeRoomConnection &) {},
+      SubscriptionLeaseManager::kDefaultLeaseDuration,
+      [](RuntimeConfig & config) {
+        config.publisher_transport_monitor.probe_timeout = std::chrono::milliseconds::zero();
+      }),
+    std::invalid_argument);
+  EXPECT_THROW(
+    makeRuntimeHarness(
+      options,
+      [](FakeRoomConnection &) {},
+      SubscriptionLeaseManager::kDefaultLeaseDuration,
+      [](RuntimeConfig & config) {
+        config.publisher_transport_monitor.failure_threshold = std::chrono::milliseconds(-1);
+      }),
+    std::invalid_argument);
+
+  EXPECT_EQ(logs.countLines({"event=connection_watchdog_unhealthy"}), 0U);
+}
+
+TEST_F(RuntimeTest, DiagnosticsReportWorkerStalledAndRecover)
+{
+  test_support::ScopedLogCapture logs;
+  std::promise<void> worker_started;
+  auto worker_started_future = worker_started.get_future();
+  std::promise<void> release_worker;
+  auto release_worker_future = release_worker.get_future().share();
+  std::atomic<bool> block_once{true};
+
+  auto harness = makeRuntimeHarness(
+    makeStaticTokenOptions(),
+    [&](FakeRoomConnection & connection) {
+      connection.state->publish_data_hook = [&]() {
+        if (block_once.exchange(false)) {
+          worker_started.set_value();
+          release_worker_future.wait();
+        }
+      };
+    },
+    SubscriptionLeaseManager::kDefaultLeaseDuration,
+    [](RuntimeConfig & config) { config.worker_stall_threshold = std::chrono::milliseconds(50); });
+  std::once_flag release_flag;
+  const auto release_once = [&]() { std::call_once(release_flag, [&]() { release_worker.set_value(); }); };
+  // Declared after harness so the blocked worker is released before ~Runtime() joins it.
+  const ScopeExit ensure_released(release_once);
+
+  std::vector<diagnostic_msgs::msg::DiagnosticArray> received;
+  auto subscription = harness.node->create_subscription<diagnostic_msgs::msg::DiagnosticArray>(
+    "/diagnostics", 10, [&received](diagnostic_msgs::msg::DiagnosticArray::ConstSharedPtr message) {
+      received.push_back(*message);
+    });
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(harness.node);
+
+  harness.fake_room_connection->emitConnected();
+
+  // Empty allowlist rejects /battery as forbidden immediately without ROS graph discovery.
+  const std::string heartbeat = R"({"subscriptions":[{"kind":"topic","name":"/battery"}]})";
+  harness.fake_room_connection->emitUserPacket(heartbeat, protocol::kHeartbeatTopic, "participant-1");
+  ASSERT_EQ(worker_started_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+
+  ASSERT_TRUE(spinUntil(
+    executor,
+    [&received]() {
+      if (received.empty() || received.back().status.empty()) {
+        return false;
+      }
+      const auto & status = received.back().status.front();
+      return status.level == diagnostic_msgs::msg::DiagnosticStatus::ERROR &&
+             diagnosticValue(status, "health_state") == "worker_stalled";
+    },
+    std::chrono::seconds(4)));
+  const auto & stalled_status = received.back().status.front();
+  EXPECT_EQ(stalled_status.message, "Connected (worker stalled)");
+  const auto stalled_age = diagnosticValue(stalled_status, "max_worker_age_seconds");
+  ASSERT_TRUE(stalled_age.has_value());
+  EXPECT_NE(*stalled_age, "0.00");
+  EXPECT_GT(std::stod(*stalled_age), 0.0);
+  EXPECT_EQ(logs.countLines({"event=worker_stalled", "worker=heartbeat"}), 1U);
+
+  release_once();
+  ASSERT_TRUE(spinUntil(
+    executor,
+    [&received]() {
+      if (received.empty() || received.back().status.empty()) {
+        return false;
+      }
+      const auto & status = received.back().status.front();
+      return status.level == diagnostic_msgs::msg::DiagnosticStatus::OK &&
+             diagnosticValue(status, "health_state") == "healthy";
+    },
+    std::chrono::seconds(4)));
+  EXPECT_EQ(diagnosticValue(received.back().status.front(), "max_worker_age_seconds"), "0.00");
+  EXPECT_EQ(logs.countLines({"event=worker_recovered"}), 1U);
+}
+
+TEST_F(RuntimeTest, DiagnosticsReportPruneWorkerStalledAndRecover)
+{
+  test_support::ScopedLogCapture logs;
+  std::promise<void> prune_started;
+  auto prune_started_future = prune_started.get_future();
+  std::promise<void> release_prune;
+  auto release_prune_future = release_prune.get_future().share();
+  std::atomic<bool> block_once{true};
+
+  auto options = makeStaticTokenOptions();
+  options.append_parameter_override("access.rules.subscribe.allow", std::vector<std::string>{"/battery"});
+
+  auto harness = makeRuntimeHarness(
+    options,
+    [&](FakeRoomConnection & connection) {
+      connection.state->unpublish_data_track_hook = [&](const std::string &) {
+        if (block_once.exchange(false)) {
+          prune_started.set_value();
+          release_prune_future.wait();
+        }
+      };
+    },
+    std::chrono::milliseconds(500),
+    [](RuntimeConfig & config) { config.worker_stall_threshold = std::chrono::milliseconds(50); });
+  std::once_flag release_flag;
+  const auto release_once = [&]() { std::call_once(release_flag, [&]() { release_prune.set_value(); }); };
+  // Declared after harness so the blocked prune worker is released before ~Runtime() joins it.
+  const ScopeExit ensure_released(release_once);
+
+  auto observer = std::make_shared<rclcpp::Node>(nextNodeName("runtime_prune_worker_observer"));
+  [[maybe_unused]] auto battery_publisher = observer->create_publisher<sensor_msgs::msg::BatteryState>("/battery", 10);
+  std::vector<diagnostic_msgs::msg::DiagnosticArray> received;
+  auto subscription = harness.node->create_subscription<diagnostic_msgs::msg::DiagnosticArray>(
+    "/diagnostics", 10, [&received](diagnostic_msgs::msg::DiagnosticArray::ConstSharedPtr message) {
+      received.push_back(*message);
+    });
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(harness.node);
+  executor.add_node(observer);
+
+  ASSERT_TRUE(waitForTopicType(executor, harness.node, "/battery", "sensor_msgs/msg/BatteryState"));
+  harness.fake_room_connection->emitConnected();
+
+  const std::string heartbeat = R"({"subscriptions":[{"kind":"topic","name":"/battery"}]})";
+  harness.fake_room_connection->emitUserPacket(heartbeat, protocol::kHeartbeatTopic, "participant-1");
+  ASSERT_TRUE(waitUntil([&]() { return harness.fake_room_connection->publishedStatusCount() == 1U; }));
+
+  ASSERT_TRUE(spinUntil(
+    executor,
+    [&prune_started_future]() {
+      return prune_started_future.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
+    },
+    std::chrono::seconds(4)));
+
+  ASSERT_TRUE(spinUntil(
+    executor,
+    [&received]() {
+      if (received.empty() || received.back().status.empty()) {
+        return false;
+      }
+      const auto & status = received.back().status.front();
+      return status.level == diagnostic_msgs::msg::DiagnosticStatus::ERROR &&
+             diagnosticValue(status, "health_state") == "worker_stalled";
+    },
+    std::chrono::seconds(4)));
+  const auto & stalled_prune_status = received.back().status.front();
+  EXPECT_EQ(stalled_prune_status.message, "Connected (worker stalled)");
+  const auto stalled_prune_age = diagnosticValue(stalled_prune_status, "max_worker_age_seconds");
+  ASSERT_TRUE(stalled_prune_age.has_value());
+  EXPECT_NE(*stalled_prune_age, "0.00");
+  EXPECT_GT(std::stod(*stalled_prune_age), 0.0);
+  EXPECT_EQ(logs.countLines({"event=worker_stalled", "worker=prune"}), 1U);
+
+  release_once();
+  ASSERT_TRUE(spinUntil(
+    executor,
+    [&received]() {
+      if (received.empty() || received.back().status.empty()) {
+        return false;
+      }
+      const auto & status = received.back().status.front();
+      return status.level == diagnostic_msgs::msg::DiagnosticStatus::OK &&
+             diagnosticValue(status, "health_state") == "healthy";
+    },
+    std::chrono::seconds(4)));
+  EXPECT_EQ(diagnosticValue(received.back().status.front(), "max_worker_age_seconds"), "0.00");
+  EXPECT_EQ(logs.countLines({"event=worker_recovered"}), 1U);
+}
+
+TEST_F(RuntimeTest, DiagnosticsReportPublisherTransportFailureAndClear)
+{
+  std::atomic<bool> fail_transport{true};
+
+  auto harness = makeRuntimeHarness(
+    makeStaticTokenOptions(),
+    [&fail_transport](FakeRoomConnection & connection) {
+      connection.state->request_session_stats_hook =
+        [&fail_transport]() -> std::optional<std::future<livekit::SessionStats>> {
+        livekit::SessionStats stats;
+        livekit::RtcTransportStats transport;
+        transport.transport.ice_state =
+          fail_transport.load() ? livekit::IceTransportState::Failed : livekit::IceTransportState::Connected;
+        transport.transport.dtls_state = livekit::DtlsTransportState::Connected;
+        stats.publisher_stats.push_back(livekit::RtcStats{transport});
+        std::promise<livekit::SessionStats> promise;
+        promise.set_value(std::move(stats));
+        return promise.get_future();
+      };
+    },
+    SubscriptionLeaseManager::kDefaultLeaseDuration,
+    [](RuntimeConfig & config) {
+      config.publisher_transport_monitor.poll_interval = std::chrono::milliseconds(15);
+      config.publisher_transport_monitor.probe_timeout = std::chrono::milliseconds(50);
+      config.publisher_transport_monitor.failure_threshold = std::chrono::milliseconds(30);
+    });
+
+  std::vector<diagnostic_msgs::msg::DiagnosticArray> received;
+  auto subscription = harness.node->create_subscription<diagnostic_msgs::msg::DiagnosticArray>(
+    "/diagnostics", 10, [&received](diagnostic_msgs::msg::DiagnosticArray::ConstSharedPtr message) {
+      received.push_back(*message);
+    });
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(harness.node);
+
+  harness.fake_room_connection->emitConnected();
+
+  ASSERT_TRUE(spinUntil(
+    executor,
+    [&received]() {
+      if (received.empty() || received.back().status.empty()) {
+        return false;
+      }
+      const auto & status = received.back().status.front();
+      return status.level == diagnostic_msgs::msg::DiagnosticStatus::ERROR &&
+             diagnosticValue(status, "health_state") == "publisher_transport_failed";
+    },
+    std::chrono::seconds(4)));
+  EXPECT_EQ(received.back().status.front().message, "Connected (publisher transport failed)");
+  EXPECT_EQ(diagnosticValue(received.back().status.front(), "publisher_transport_state"), "ice_failed");
+
+  harness.fake_room_connection->emitReconnecting();
+  ASSERT_TRUE(spinUntil(
+    executor,
+    [&received]() {
+      if (received.empty() || received.back().status.empty()) {
+        return false;
+      }
+      const auto & status = received.back().status.front();
+      return status.level == diagnostic_msgs::msg::DiagnosticStatus::WARN &&
+             diagnosticValue(status, "health_state") == "healthy" &&
+             diagnosticValue(status, "publisher_transport_state") == "ok";
+    },
+    std::chrono::seconds(4)));
+
+  fail_transport.store(false);
+  harness.fake_room_connection->emitReconnected();
+  ASSERT_TRUE(spinUntil(
+    executor,
+    [&received]() {
+      if (received.empty() || received.back().status.empty()) {
+        return false;
+      }
+      const auto & status = received.back().status.front();
+      return status.level == diagnostic_msgs::msg::DiagnosticStatus::OK &&
+             diagnosticValue(status, "health_state") == "healthy" &&
+             diagnosticValue(status, "publisher_transport_state") == "ok";
+    },
+    std::chrono::seconds(4)));
+}
+
+TEST_F(RuntimeTest, DiagnosticsHideStalledWorkerWhileDisconnectedAndRestoreOnReconnect)
+{
+  std::promise<void> worker_started;
+  auto worker_started_future = worker_started.get_future();
+  std::promise<void> release_worker;
+  auto release_worker_future = release_worker.get_future().share();
+  std::atomic<bool> block_once{true};
+
+  auto harness = makeRuntimeHarness(
+    makeStaticTokenOptions(),
+    [&](FakeRoomConnection & connection) {
+      connection.state->publish_data_hook = [&]() {
+        if (block_once.exchange(false)) {
+          worker_started.set_value();
+          release_worker_future.wait();
+        }
+      };
+    },
+    SubscriptionLeaseManager::kDefaultLeaseDuration,
+    [](RuntimeConfig & config) { config.worker_stall_threshold = std::chrono::milliseconds(50); });
+  std::once_flag release_flag;
+  const auto release_once = [&]() { std::call_once(release_flag, [&]() { release_worker.set_value(); }); };
+  const ScopeExit ensure_released(release_once);
+
+  std::vector<diagnostic_msgs::msg::DiagnosticArray> received;
+  auto subscription = harness.node->create_subscription<diagnostic_msgs::msg::DiagnosticArray>(
+    "/diagnostics", 10, [&received](diagnostic_msgs::msg::DiagnosticArray::ConstSharedPtr message) {
+      received.push_back(*message);
+    });
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(harness.node);
+
+  harness.fake_room_connection->emitConnected();
+  harness.fake_room_connection->emitUserPacket(
+    R"({"subscriptions":[{"kind":"topic","name":"/battery"}]})", protocol::kHeartbeatTopic, "participant-1");
+  ASSERT_EQ(worker_started_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+
+  ASSERT_TRUE(spinUntil(
+    executor,
+    [&received]() {
+      return !received.empty() && !received.back().status.empty() &&
+             diagnosticValue(received.back().status.front(), "health_state") == "worker_stalled";
+    },
+    std::chrono::seconds(4)));
+
+  harness.fake_room_connection->emitReconnecting();
+  ASSERT_TRUE(spinUntil(
+    executor,
+    [&received]() {
+      if (received.empty() || received.back().status.empty()) {
+        return false;
+      }
+      const auto & status = received.back().status.front();
+      return status.level == diagnostic_msgs::msg::DiagnosticStatus::WARN &&
+             diagnosticValue(status, "connection_state") == "Reconnecting" &&
+             diagnosticValue(status, "health_state") == "healthy";
+    },
+    std::chrono::seconds(4)));
+
+  harness.fake_room_connection->emitDisconnected();
+  ASSERT_TRUE(spinUntil(
+    executor,
+    [&received]() {
+      if (received.empty() || received.back().status.empty()) {
+        return false;
+      }
+      const auto & status = received.back().status.front();
+      return status.level == diagnostic_msgs::msg::DiagnosticStatus::ERROR &&
+             diagnosticValue(status, "connection_state") == "Disconnected" &&
+             diagnosticValue(status, "health_state") == "healthy";
+    },
+    std::chrono::seconds(4)));
+
+  harness.fake_room_connection->emitConnected();
+  ASSERT_TRUE(spinUntil(
+    executor,
+    [&received]() {
+      if (received.empty() || received.back().status.empty()) {
+        return false;
+      }
+      const auto & status = received.back().status.front();
+      return status.level == diagnostic_msgs::msg::DiagnosticStatus::ERROR &&
+             diagnosticValue(status, "connection_state") == "Connected" &&
+             diagnosticValue(status, "health_state") == "worker_stalled";
+    },
+    std::chrono::seconds(4)));
+
+  release_once();
+  ASSERT_TRUE(spinUntil(
+    executor,
+    [&received]() {
+      if (received.empty() || received.back().status.empty()) {
+        return false;
+      }
+      const auto & status = received.back().status.front();
+      return status.level == diagnostic_msgs::msg::DiagnosticStatus::OK &&
+             diagnosticValue(status, "health_state") == "healthy";
+    },
+    std::chrono::seconds(4)));
+}
+
+TEST_F(RuntimeTest, DiagnosticsPrioritizeWorkerStallOverPublisherTransportFailure)
+{
+  std::promise<void> worker_started;
+  auto worker_started_future = worker_started.get_future();
+  std::promise<void> release_worker;
+  auto release_worker_future = release_worker.get_future().share();
+  std::atomic<bool> block_once{true};
+
+  auto harness = makeRuntimeHarness(
+    makeStaticTokenOptions(),
+    [&](FakeRoomConnection & connection) {
+      connection.state->request_session_stats_hook = []() -> std::optional<std::future<livekit::SessionStats>> {
+        livekit::SessionStats stats;
+        livekit::RtcTransportStats transport;
+        transport.transport.ice_state = livekit::IceTransportState::Failed;
+        transport.transport.dtls_state = livekit::DtlsTransportState::Connected;
+        stats.publisher_stats.push_back(livekit::RtcStats{transport});
+        std::promise<livekit::SessionStats> promise;
+        promise.set_value(std::move(stats));
+        return promise.get_future();
+      };
+      connection.state->publish_data_hook = [&]() {
+        if (block_once.exchange(false)) {
+          worker_started.set_value();
+          release_worker_future.wait();
+        }
+      };
+    },
+    SubscriptionLeaseManager::kDefaultLeaseDuration,
+    [](RuntimeConfig & config) {
+      config.worker_stall_threshold = std::chrono::milliseconds(50);
+      config.publisher_transport_monitor.poll_interval = std::chrono::milliseconds(15);
+      config.publisher_transport_monitor.probe_timeout = std::chrono::milliseconds(50);
+      config.publisher_transport_monitor.failure_threshold = std::chrono::milliseconds(30);
+    });
+  std::once_flag release_flag;
+  const auto release_once = [&]() { std::call_once(release_flag, [&]() { release_worker.set_value(); }); };
+  const ScopeExit ensure_released(release_once);
+
+  std::vector<diagnostic_msgs::msg::DiagnosticArray> received;
+  auto subscription = harness.node->create_subscription<diagnostic_msgs::msg::DiagnosticArray>(
+    "/diagnostics", 10, [&received](diagnostic_msgs::msg::DiagnosticArray::ConstSharedPtr message) {
+      received.push_back(*message);
+    });
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(harness.node);
+
+  harness.fake_room_connection->emitConnected();
+  ASSERT_TRUE(spinUntil(
+    executor,
+    [&received]() {
+      if (received.empty() || received.back().status.empty()) {
+        return false;
+      }
+      const auto & status = received.back().status.front();
+      return diagnosticValue(status, "health_state") == "publisher_transport_failed" &&
+             diagnosticValue(status, "publisher_transport_state") == "ice_failed";
+    },
+    std::chrono::seconds(4)));
+
+  harness.fake_room_connection->emitUserPacket(
+    R"({"subscriptions":[{"kind":"topic","name":"/battery"}]})", protocol::kHeartbeatTopic, "participant-1");
+  ASSERT_EQ(worker_started_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+
+  ASSERT_TRUE(spinUntil(
+    executor,
+    [&received]() {
+      if (received.empty() || received.back().status.empty()) {
+        return false;
+      }
+      const auto & status = received.back().status.front();
+      return status.level == diagnostic_msgs::msg::DiagnosticStatus::ERROR &&
+             diagnosticValue(status, "health_state") == "worker_stalled" &&
+             diagnosticValue(status, "publisher_transport_state") == "ice_failed";
+    },
+    std::chrono::seconds(4)));
+
+  release_once();
+  ASSERT_TRUE(spinUntil(
+    executor,
+    [&received]() {
+      if (received.empty() || received.back().status.empty()) {
+        return false;
+      }
+      const auto & status = received.back().status.front();
+      return status.level == diagnostic_msgs::msg::DiagnosticStatus::ERROR &&
+             diagnosticValue(status, "health_state") == "publisher_transport_failed" &&
+             diagnosticValue(status, "publisher_transport_state") == "ice_failed";
+    },
+    std::chrono::seconds(4)));
 }
 
 }  // namespace livekit_ros2_bridge

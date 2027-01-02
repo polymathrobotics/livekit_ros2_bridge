@@ -562,5 +562,38 @@ TEST(RoomConnectionRemoteTrackTest, SubscribeAndSnapshotRefuseOutsideARoomEvent)
   EXPECT_TRUE(connection->remoteTrackSnapshot().empty());
 }
 
+TEST(RoomConnectionStatsTest, ReturnsNulloptOutsideConnectedAndPropagatesGetStatsException)
+{
+  std::promise<std::pair<livekit::Room *, livekit::RoomDelegate *>> handles;
+  std::promise<void> activated;
+  const auto connection =
+    createRoomConnection([&](livekit::Room & sdk_room, livekit::RoomDelegate & listener, const LiveKitConfig &) {
+      handles.set_value({&sdk_room, &listener});
+      activated.set_value_at_thread_exit();
+      return [](const std::string &, livekit::LocalParticipant::RpcHandler) {};
+    });
+
+  EXPECT_FALSE(connection->requestSessionStats().has_value());
+
+  connection->start({}, {});
+  ASSERT_EQ(activated.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  const auto [room, delegate] = handles.get_future().get();
+  // RPC activation succeeded, but the SDK has not reported Connected yet.
+  EXPECT_FALSE(connection->requestSessionStats().has_value());
+
+  delegate->onConnectionStateChanged(*room, {livekit::ConnectionState::Connected});
+  // An unconnected SDK Room rejects getStats(); active_stats_requests_ must still decrement so stop() finishes.
+  EXPECT_THROW(connection->requestSessionStats(), std::exception);
+
+  delegate->onReconnecting(*room, {});
+  EXPECT_FALSE(connection->requestSessionStats().has_value());
+
+  delegate->onDisconnected(*room, {});
+  EXPECT_FALSE(connection->requestSessionStats().has_value());
+
+  ASSERT_TRUE(test_support::finishesWithin(std::chrono::seconds(2), [&]() { connection->stop(); }));
+  EXPECT_FALSE(connection->requestSessionStats().has_value());
+}
+
 }  // namespace
 }  // namespace livekit_ros2_bridge
